@@ -18,3 +18,15 @@ Development is milestone-gated. Each phase ends with a committed scoreboard, so 
 ## Development plan
 
 The full plan, including architecture, pinned oracle and suite checksums, phases, validation criteria, and definitions of done, is in [DEV_PLAN.md](DEV_PLAN.md).
+
+## Workflow
+
+Blood 0.0.23 is pinned in `package.blood`. `./tools/install-blood.sh` installs that release after checking `SHA256SUMS.txt`. The `./dev` driver runs the same commands locally and in CI:
+
+- `./dev check`, `./dev test`, `./dev lint`, `./dev format`
+- `./dev build` produces `build/genesis`
+- `./dev oracle` builds the pinned Genesis Plus GX oracle and fetches every manifest suite
+- `./dev conform` writes the phase scoreboard
+- `./dev screenshots` writes 3x-upscaled side-by-side comparison PNGs
+
+In Phase 0, `genesis --version` prints the version and any ROM exits nonzero with `emulator not implemented yet`.

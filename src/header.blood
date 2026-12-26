@@ -1,0 +1,150 @@
+namespace genesis
+
+/// Mega Drive / Genesis cartridge header starts at this ROM offset.
+priv const HEADER_OFFSET: u64 = 256
+
+/// Smallest ROM that can contain a complete header through the region field.
+priv const HEADER_MIN_SIZE: u64 = 512
+
+@derive(Copy, Eq, Show)
+priv enum HeaderError {
+    TooSmall
+    BadConsole
+}
+
+/// Parsed cartridge header fields used by the Phase 0 unit-test harness.
+@derive(Eq, Show)
+priv struct Header {
+    pub console: str
+    pub copyright: str
+    pub domestic_title: str
+    pub overseas_title: str
+    pub product_code: str
+    pub checksum: u16
+    pub io_support: str
+    pub rom_start: u32
+    pub rom_end: u32
+    pub ram_start: u32
+    pub ram_end: u32
+    pub sram_info: str
+    pub region_codes: str
+}
+
+priv fn byte_at(rom: [u8], at: u64) -> u8 fails { HeaderError } {
+    if at >= rom.len() {
+        fail HeaderError.TooSmall
+    }
+    rom[at]
+}
+
+priv fn read_u16_be(rom: [u8], at: u64) -> u16 fails { HeaderError } {
+    let hi = byte_at(rom, at)?
+    let lo = byte_at(rom, at + 1)?
+    (hi.to_u16() << 8) | lo.to_u16()
+}
+
+priv fn read_u32_be(rom: [u8], at: u64) -> u32 fails { HeaderError } {
+    let b0 = byte_at(rom, at)?
+    let b1 = byte_at(rom, at + 1)?
+    let b2 = byte_at(rom, at + 2)?
+    let b3 = byte_at(rom, at + 3)?
+    (b0.to_u32() << 24) | (b1.to_u32() << 16) | (b2.to_u32() << 8) | b3.to_u32()
+}
+
+priv fn ascii_field(rom: [u8], at: u64, len: u64) -> str fails { HeaderError, std.Malformed } {
+    if at + len > rom.len() {
+        fail HeaderError.TooSmall
+    }
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0..len {
+        let b = rom[at + i]
+        if b >= 32 && b < 127 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(32)
+        }
+    }
+    out.to_str()?
+}
+
+priv fn trim_field(s: str) -> str {
+    s.trim()
+}
+
+/// Parse the standard header at `0x0100`–`0x01FF` from an in-memory ROM image.
+priv fn parse_header(rom: [u8]) -> Header fails { HeaderError, std.Malformed } {
+    if rom.len() < HEADER_MIN_SIZE {
+        fail HeaderError.TooSmall
+    }
+    let console = trim_field(ascii_field(rom, HEADER_OFFSET, 16)?)
+    if !(console.starts_with("SEGA")) {
+        fail HeaderError.BadConsole
+    }
+    Header {
+        console
+        copyright: trim_field(ascii_field(rom, 272, 16)?)
+        domestic_title: trim_field(ascii_field(rom, 288, 48)?)
+        overseas_title: trim_field(ascii_field(rom, 336, 48)?)
+        product_code: trim_field(ascii_field(rom, 384, 14)?)
+        checksum: read_u16_be(rom, 398)?
+        io_support: trim_field(ascii_field(rom, 400, 16)?)
+        rom_start: read_u32_be(rom, 416)?
+        rom_end: read_u32_be(rom, 420)?
+        ram_start: read_u32_be(rom, 424)?
+        ram_end: read_u32_be(rom, 428)?
+        sram_info: trim_field(ascii_field(rom, 432, 12)?)
+        region_codes: trim_field(ascii_field(rom, 496, 16)?)
+    }
+}
+
+priv fn write_bytes(mut rom: Vec<u8>, at: u64, text: str) fails { std.NotFound } {
+    let n = text.len()
+    for i in 0..n {
+        let dst = at + i
+        if dst < rom.len() {
+            let _prev = std.Vec.replace(mut rom, dst, text.byte(i))?
+        }
+    }
+}
+
+priv fn write_u16_be(mut rom: Vec<u8>, at: u64, value: u16) fails { std.NotFound } {
+    let _hi = std.Vec.replace(mut rom, at, (value >> 8).to_u8())?
+    let _lo = std.Vec.replace(mut rom, at + 1, value.to_u8())?
+}
+
+priv fn write_u32_be(mut rom: Vec<u8>, at: u64, value: u32) fails { std.NotFound } {
+    let _b0 = std.Vec.replace(mut rom, at, (value >> 24).to_u8())?
+    let _b1 = std.Vec.replace(mut rom, at + 1, (value >> 16).to_u8())?
+    let _b2 = std.Vec.replace(mut rom, at + 2, (value >> 8).to_u8())?
+    let _b3 = std.Vec.replace(mut rom, at + 3, value.to_u8())?
+}
+
+priv fn pad_field(text: str, width: u64) -> str {
+    let out = text.clone()
+    loop (s: str = out, n: u64 = text.len()) {
+        if n >= width {
+            break s
+        }
+        s.push(" ")
+        continue(s, n + 1)
+    }
+}
+
+/// Build a synthetic Mega Drive ROM image with a complete header in memory.
+priv fn synthetic_rom() -> Vec<u8> fails { std.NotFound } {
+    let rom = Vec.filled(HEADER_MIN_SIZE, 0u8)
+    write_bytes(mut rom, HEADER_OFFSET, pad_field("SEGA MEGA DRIVE", 16))?
+    write_bytes(mut rom, 272, pad_field("(C)BLOOD 2026", 16))?
+    write_bytes(mut rom, 288, pad_field("GENESIS BLOOD SYNTH", 48))?
+    write_bytes(mut rom, 336, pad_field("GENESIS BLOOD SYNTH", 48))?
+    write_bytes(mut rom, 384, pad_field("GM 00000000-00", 14))?
+    write_u16_be(mut rom, 398, 0x1234)?
+    write_bytes(mut rom, 400, pad_field("J", 16))?
+    write_u32_be(mut rom, 416, 0)?
+    write_u32_be(mut rom, 420, 511)?
+    write_u32_be(mut rom, 424, 0x00FF0000)?
+    write_u32_be(mut rom, 428, 0x00FFFFFF)?
+    write_bytes(mut rom, 432, pad_field("RA", 12))?
+    write_bytes(mut rom, 496, pad_field("JUE", 16))?
+    rom
+}

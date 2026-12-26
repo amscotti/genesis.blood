@@ -1,0 +1,21 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  blood:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood 0.0.23
+        run: ./tools/install-blood.sh
+      - name: check
+        run: ./dev check
+      - name: test
+        run: BLOOD_NO_VERDICT_CACHE=1 ./dev test
+      - name: lint
+        run: ./dev lint
+      - name: format
+        run: ./dev format
