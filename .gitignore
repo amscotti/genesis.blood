@@ -3,6 +3,8 @@
 /.blood/
 /build/
 /dist/
+/.toolchain/
+/genesis
 *.o
 *.so
 *.dylib
@@ -29,3 +31,9 @@
 *.wav
 *.raw
 .DS_Store
+
+# Scratch oracle captures (scoreboard and comparison PNGs are committed)
+/conformance/reports/work/
+/conformance/reports/av-test-roms-checksums.txt
+/conformance/reports/phase-0-oracle-self.json
+**/__pycache__/

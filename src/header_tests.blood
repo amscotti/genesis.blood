@@ -1,0 +1,47 @@
+namespace genesis
+
+test "constructs a synthetic Mega Drive ROM header in memory" {
+    let rom = synthetic_rom()?
+    assert rom.len() == HEADER_MIN_SIZE
+    let header = parse_header(rom.view_of())?
+    assert header.console == "SEGA MEGA DRIVE"
+    assert header.copyright == "(C)BLOOD 2026"
+    assert header.domestic_title == "GENESIS BLOOD SYNTH"
+    assert header.overseas_title == "GENESIS BLOOD SYNTH"
+    assert header.product_code == "GM 00000000-00"
+    assert header.checksum == 0x1234
+    assert header.io_support == "J"
+    assert header.rom_start == 0
+    assert header.rom_end == 511
+    assert header.ram_start == 0x00FF0000
+    assert header.ram_end == 0x00FFFFFF
+    assert header.sram_info == "RA"
+    assert header.region_codes == "JUE"
+}
+
+test "rejects a ROM that is too small for a header" {
+    let rom = Vec.filled(16, 0u8)
+    let parsed = try {
+        parse_header(rom.view_of())?
+        true
+    } catch {
+        HeaderError.TooSmall => false,
+        HeaderError.BadConsole => false,
+        std.Malformed { .. } => false,
+    }
+    assert parsed == false
+}
+
+test "rejects a ROM whose console field is not SEGA" {
+    let rom = synthetic_rom()?
+    let _prev = std.Vec.replace(mut rom, HEADER_OFFSET, 'X')?
+    let parsed = try {
+        parse_header(rom.view_of())?
+        true
+    } catch {
+        HeaderError.TooSmall => false,
+        HeaderError.BadConsole => false,
+        std.Malformed { .. } => false,
+    }
+    assert parsed == false
+}

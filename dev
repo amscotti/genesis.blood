@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# genesis.blood workflow driver. Blood 0.0.23 has no separate formatter;
+# `format` runs `blood lint --fix`.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+cd "${ROOT}"
+
+BLOOD_BIN=""
+
+blood_version_ok() {
+  local bin="$1"
+  [[ -x "${bin}" ]] || return 1
+  local ver
+  ver="$("${bin}" version 2>/dev/null || true)"
+  [[ "${ver}" == blood\ 0.0.23* ]]
+}
+
+ensure_blood() {
+  if [[ -n "${BLOOD:-}" ]] && blood_version_ok "${BLOOD}"; then
+    BLOOD_BIN="${BLOOD}"
+    return
+  fi
+  if command -v blood >/dev/null 2>&1 && blood_version_ok "$(command -v blood)"; then
+    BLOOD_BIN="$(command -v blood)"
+    return
+  fi
+  local prefix="${BLOOD_INSTALL_DIR:-${HOME}/.local/share/blood/0.0.23}"
+  if blood_version_ok "${prefix}/blood"; then
+    BLOOD_BIN="${prefix}/blood"
+    return
+  fi
+  echo "dev: installing Blood 0.0.23" >&2
+  BLOOD_BIN="$("${ROOT}/tools/install-blood.sh")"
+}
+
+blood_cmd() {
+  ensure_blood
+  "${BLOOD_BIN}" "$@"
+}
+
+cmd="${1:-}"
+shift || true
+
+case "${cmd}" in
+  check)
+    blood_cmd check "$@"
+    ;;
+  build)
+    mkdir -p "${ROOT}/build"
+    blood_cmd build genesis.main -o "${ROOT}/build/genesis" "$@"
+    ;;
+  test)
+    blood_cmd test "$@"
+    ;;
+  lint)
+    blood_cmd lint "$@"
+    ;;
+  format)
+    blood_cmd lint --fix "$@"
+    blood_cmd lint
+    ;;
+  oracle)
+    bash "${ROOT}/conformance/oracle/build.sh"
+    python3 "${ROOT}/conformance/runner/fetch.py"
+    ;;
+  conform)
+    bash "${ROOT}/conformance/oracle/build.sh"
+    python3 "${ROOT}/conformance/runner/fetch.py"
+    mkdir -p "${ROOT}/build"
+    blood_cmd build genesis.main -o "${ROOT}/build/genesis"
+    python3 "${ROOT}/conformance/runner/conform.py" "$@"
+    ;;
+  screenshots)
+    bash "${ROOT}/conformance/oracle/build.sh"
+    python3 "${ROOT}/conformance/runner/fetch.py"
+    mkdir -p "${ROOT}/build"
+    blood_cmd build genesis.main -o "${ROOT}/build/genesis"
+    python3 "${ROOT}/conformance/runner/screenshots.py" "$@"
+    ;;
+  ""|-h|--help)
+    cat <<'EOF'
+usage: ./dev <command>
+  check        blood check
+  build        build the genesis binary
+  test         blood test
+  lint         blood lint
+  format       blood lint --fix, then blood lint
+  oracle       build the pinned Genesis Plus GX oracle and fetch suites
+  conform      run the conformance scoreboard
+  screenshots  write 3x-upscaled side-by-side comparison PNGs
+EOF
+    ;;
+  *)
+    echo "dev: unknown command '${cmd}'" >&2
+    exit 1
+    ;;
+esac

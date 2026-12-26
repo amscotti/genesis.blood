@@ -1,0 +1,5 @@
+namespace genesis
+
+test "version line names the genesis binary" {
+    assert version_line() == "genesis 0.0.0\n"
+}
