@@ -1,0 +1,31 @@
+# Blood build & toolchain artifacts
+/target/
+/.blood/
+/build/
+/dist/
+*.o
+*.so
+*.dylib
+*.a
+
+# Fetched oracle sources & binaries (never commit non-commercial oracle source)
+/conformance/oracle/src/
+/conformance/oracle/build/
+/conformance/oracle/gpgx_oracle
+/conformance/oracle/*.so
+/conformance/oracle/*.tar.gz
+
+# Fetched CPU suites & unredistributed test ROMs (verified by conformance/manifest.toml)
+/conformance/roms/
+/conformance/cache/
+
+# Local SDL3 source/build cache
+/third_party/
+/vendor/
+
+# Runtime saves, states, and scratch captures
+*.sav
+*.bgen
+*.wav
+*.raw
+.DS_Store

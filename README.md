@@ -1,2 +1,20 @@
 # genesis.blood
-genesis.blood — A Sega Genesis / Mega Drive emulator with SDL3 frontend and MCP server written in Blood
+
+*A Sega Genesis / Mega Drive emulator written in Blood*
+
+genesis.blood is a Sega Genesis / Mega Drive emulator written in Blood 0.0.23. It ships as `genesis`, with an SDL3 desktop front end and a headless MCP server for observation and control.
+
+## Spec-first conformance
+
+The emulator is built against CPU instruction suites, hardware test ROMs, and a reference oracle from the start. Before any emulator code is written, the project sets up its validation system:
+
+- **Reference oracle.** `libretro/Genesis-Plus-GX` (commit `5d0164bc3f6795c84bc1f0035554743d14604acc`), driven headlessly through a small C libretro host, is the authority for canonical RGB888 framebuffer and 44,100 Hz stereo PCM audio checkpoints.
+- **CPU suites.** `SingleStepTests/m68000` for the Motorola 68000, and `SingleStepTests/z80` plus `ZEXDOC` and `ZEXALL` for the Zilog Z80 sound coprocessor.
+- **Hardware test ROMs.** VDP FIFO, sprite masking, DMA speed, CPU/instruction timing, and system sanity ROMs (`vdpfifotesting`, `spritemaskingtestrom`, `dma_speed_test_v2`, `misc_test_v2`, `test_cpu_speed_v10`, `test_inst_speed`, `softchecker`) plus the MIT-licensed `av-test-roms` Mega Drive suite (`testcard`, `inputtest`, `overscan`).
+- **Tiered scoreboard & visual diffs.** Each phase adds the tests for the hardware it implements, and visual phases emit 3x-upscaled side-by-side comparison PNGs (`genesis.blood` vs oracle) with exact pixel-diff counts.
+
+Development is milestone-gated. Each phase ends with a committed scoreboard, so progress can be reviewed and work can pause or continue cleanly between phases.
+
+## Development plan
+
+The full plan, including architecture, pinned oracle and suite checksums, phases, validation criteria, and definitions of done, is in [DEV_PLAN.md](DEV_PLAN.md).
