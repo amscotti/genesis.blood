@@ -12,7 +12,25 @@ priv enum HeaderError {
     BadConsole
 }
 
-/// Parsed cartridge header fields used by the Phase 0 unit-test harness.
+/// SRAM byte-lane wiring declared by header byte `0x1B2`.
+@derive(Copy, Eq, Show)
+priv enum SramLanes {
+    None
+    Word
+    Even
+    Odd
+    Serial
+}
+
+/// Console region decoded from header bytes `0x1F0`–`0x1F2`.
+@derive(Copy, Eq, Show)
+priv enum RegionKind {
+    NtscJ
+    NtscU
+    Pal
+}
+
+/// Parsed cartridge header fields used by the loader and unit tests.
 @derive(Eq, Show)
 priv struct Header {
     pub console: str
@@ -28,6 +46,19 @@ priv struct Header {
     pub ram_end: u32
     pub sram_info: str
     pub region_codes: str
+    pub extra_present: bool
+    pub sram_flags: u8
+    pub sram_device: u8
+    pub sram_start: u32
+    pub sram_end: u32
+    pub sram_lanes: SramLanes
+    pub battery_backed: bool
+    pub eeprom_present: bool
+    pub region_japan: bool
+    pub region_americas: bool
+    pub region_europe: bool
+    pub region_japan_pal: bool
+    pub region_new_style: bool
 }
 
 priv fn byte_at(rom: [u8], at: u64) -> u8 fails { HeaderError } {
@@ -71,6 +102,84 @@ priv fn trim_field(s: str) -> str {
     s.trim()
 }
 
+priv fn lanes_from_flags(flags: u8, device: u8) -> SramLanes {
+    if device == 0x40 {
+        return SramLanes.Serial
+    }
+    let yz = (flags >> 3) & 3
+    if yz == 0 {
+        return SramLanes.Word
+    }
+    if yz == 1 {
+        return SramLanes.Serial
+    }
+    if yz == 2 {
+        return SramLanes.Even
+    }
+    SramLanes.Odd
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'F') || (b >= 'a' && b <= 'f')
+}
+
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        return b - '0'
+    }
+    if b >= 'A' && b <= 'F' {
+        return b - 'A' + 10
+    }
+    if b >= 'a' && b <= 'f' {
+        return b - 'a' + 10
+    }
+    0
+}
+
+priv fn region_has_letter(rom: [u8], letter: u8) -> bool fails { HeaderError } {
+    for i in 0..16 {
+        let b = byte_at(rom, 496 + i)?
+        if b == letter || b == std.text.ascii_lower(letter) {
+            return true
+        }
+    }
+    false
+}
+
+/// Parse old-style `J`/`U`/`E` letters or a new-style hex region nibble.
+priv fn parse_region_flags(rom: [u8]) -> (bool, bool, bool, bool, bool) fails { HeaderError } {
+    let has_j = region_has_letter(rom, 'J')?
+    let has_u = region_has_letter(rom, 'U')?
+    let has_e = region_has_letter(rom, 'E')?
+    if has_j || has_u || has_e {
+        return (has_j, has_u, has_e, false, false)
+    }
+    let first = byte_at(rom, 496)?
+    if is_hex_digit(first) {
+        let bits = hex_nibble(first)
+        let japan = (bits & 1) != 0
+        let japan_pal = (bits & 2) != 0
+        let americas = (bits & 4) != 0
+        let europe = (bits & 8) != 0
+        return (japan, americas, europe, japan_pal, true)
+    }
+    (false, false, false, false, false)
+}
+
+/// Choose NTSC-J, NTSC-U, or PAL from decoded region flags.
+priv fn region_from_header(header: Header) -> RegionKind {
+    if header.region_japan && !(header.region_americas) && !(header.region_europe) && !(header.region_japan_pal) {
+        return RegionKind.NtscJ
+    }
+    if (header.region_europe || header.region_japan_pal) && !(header.region_americas) && !(header.region_japan) {
+        return RegionKind.Pal
+    }
+    if header.region_europe && !(header.region_americas) && !(header.region_japan) {
+        return RegionKind.Pal
+    }
+    RegionKind.NtscU
+}
+
 /// Parse the standard header at `0x0100`–`0x01FF` from an in-memory ROM image.
 priv fn parse_header(rom: [u8]) -> Header fails { HeaderError, std.Malformed } {
     if rom.len() < HEADER_MIN_SIZE {
@@ -80,6 +189,37 @@ priv fn parse_header(rom: [u8]) -> Header fails { HeaderError, std.Malformed } {
     if !(console.starts_with("SEGA")) {
         fail HeaderError.BadConsole
     }
+    let extra_b0 = byte_at(rom, 432)?
+    let extra_b1 = byte_at(rom, 433)?
+    let extra_present = extra_b0 == 'R' && extra_b1 == 'A'
+    let sram_flags = if extra_present {
+        byte_at(rom, 434)?
+    } else {
+        0
+    }
+    let sram_device = if extra_present {
+        byte_at(rom, 435)?
+    } else {
+        0
+    }
+    let sram_start = if extra_present {
+        read_u32_be(rom, 436)?
+    } else {
+        0
+    }
+    let sram_end = if extra_present {
+        read_u32_be(rom, 440)?
+    } else {
+        0
+    }
+    let sram_lanes = if extra_present {
+        lanes_from_flags(sram_flags, sram_device)
+    } else {
+        SramLanes.None
+    }
+    let eeprom_present = extra_present && (sram_device == 0x40 || sram_lanes is SramLanes.Serial)
+    let battery_backed = extra_present && ((sram_flags & 0x40) != 0)
+    let (region_japan, region_americas, region_europe, region_japan_pal, region_new_style) = parse_region_flags(rom)?
     Header {
         console
         copyright: trim_field(ascii_field(rom, 272, 16)?)
@@ -94,6 +234,19 @@ priv fn parse_header(rom: [u8]) -> Header fails { HeaderError, std.Malformed } {
         ram_end: read_u32_be(rom, 428)?
         sram_info: trim_field(ascii_field(rom, 432, 12)?)
         region_codes: trim_field(ascii_field(rom, 496, 16)?)
+        extra_present
+        sram_flags
+        sram_device
+        sram_start
+        sram_end
+        sram_lanes
+        battery_backed
+        eeprom_present
+        region_japan
+        region_americas
+        region_europe
+        region_japan_pal
+        region_new_style
     }
 }
 
@@ -119,6 +272,10 @@ priv fn write_u32_be(mut rom: Vec<u8>, at: u64, value: u32) fails { std.NotFound
     let _b3 = std.Vec.replace(mut rom, at + 3, value.to_u8())?
 }
 
+priv fn write_u8(mut rom: Vec<u8>, at: u64, value: u8) fails { std.NotFound } {
+    let _prev = std.Vec.replace(mut rom, at, value)?
+}
+
 priv fn pad_field(text: str, width: u64) -> str {
     let out = text.clone()
     loop (s: str = out, n: u64 = text.len()) {
@@ -132,7 +289,12 @@ priv fn pad_field(text: str, width: u64) -> str {
 
 /// Build a synthetic Mega Drive ROM image with a complete header in memory.
 priv fn synthetic_rom() -> Vec<u8> fails { std.NotFound } {
-    let rom = Vec.filled(HEADER_MIN_SIZE, 0u8)
+    synthetic_rom_sized(HEADER_MIN_SIZE)?
+}
+
+/// Build a synthetic ROM of `size` bytes with a complete header.
+priv fn synthetic_rom_sized(size: u64) -> Vec<u8> fails { std.NotFound } {
+    let rom = Vec.filled(size, 0u8)
     write_bytes(mut rom, HEADER_OFFSET, pad_field("SEGA MEGA DRIVE", 16))?
     write_bytes(mut rom, 272, pad_field("(C)BLOOD 2026", 16))?
     write_bytes(mut rom, 288, pad_field("GENESIS BLOOD SYNTH", 48))?
@@ -141,10 +303,20 @@ priv fn synthetic_rom() -> Vec<u8> fails { std.NotFound } {
     write_u16_be(mut rom, 398, 0x1234)?
     write_bytes(mut rom, 400, pad_field("J", 16))?
     write_u32_be(mut rom, 416, 0)?
-    write_u32_be(mut rom, 420, 511)?
+    write_u32_be(mut rom, 420, (size - 1).to_u32())?
     write_u32_be(mut rom, 424, 0x00FF0000)?
     write_u32_be(mut rom, 428, 0x00FFFFFF)?
     write_bytes(mut rom, 432, pad_field("RA", 12))?
     write_bytes(mut rom, 496, pad_field("JUE", 16))?
     rom
+}
+
+/// Fill SRAM header fields on a synthetic ROM.
+priv fn write_sram_header(mut rom: Vec<u8>, flags: u8, device: u8, start: u32, end: u32) fails { std.NotFound } {
+    write_u8(mut rom, 432, 'R')?
+    write_u8(mut rom, 433, 'A')?
+    write_u8(mut rom, 434, flags)?
+    write_u8(mut rom, 435, device)?
+    write_u32_be(mut rom, 436, start)?
+    write_u32_be(mut rom, 440, end)?
 }

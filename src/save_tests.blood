@@ -1,0 +1,90 @@
+namespace genesis
+
+test "SRAM writes persist through a temporary file and atomic rename" {
+    provide { std.sys.MemFs } {
+        let rom = synthetic_rom_sized(0x200000)?
+        write_sram_header(mut rom, 0xF8, 0x20, 0x200001, 0x2000FF)?
+        let cart = cartridge_from_rom(move rom)?
+        cart_write8(mut cart, 0x200001, 0x3C)
+        persist_sav_atomic("game.sav", cart.sram.view_of())?
+        let saved = std.sys.Fs.read("game.sav")?
+        assert saved.len() == cart.sram.len()
+        assert saved[0] == 0x3C
+        assert !(std.sys.Fs.exists("game.sav.tmp")?)
+    }
+}
+
+test "EEPROM writes persist to a sav file" {
+    provide { std.sys.MemFs } {
+        let chip = eeprom_new(EepromKind.C02)
+        eeprom_start(mut chip)
+        assert eeprom_write_byte(mut chip, 0xA0)
+        assert eeprom_write_byte(mut chip, 0x02)
+        assert eeprom_write_byte(mut chip, 0x99)
+        eeprom_stop(mut chip)
+        persist_sav_atomic("eeprom.sav", chip.data.view_of())?
+        let saved = std.sys.Fs.read("eeprom.sav")?
+        assert saved[2] == 0x99
+    }
+}
+
+test "failed persist before rename never truncates an existing sav" {
+    provide { std.sys.MemFs } {
+        let good = Vec.filled(16, 0x5Au8)
+        persist_sav_atomic("keep.sav", good.view_of())?
+        let before = std.sys.Fs.read("keep.sav")?
+        assert before[0] == 0x5A
+        let next = Vec.filled(16, 0x11u8)
+        let aborted = try {
+            persist_sav("keep.sav", next.view_of(), true)?
+            true
+        } catch {
+            PersistError.AbortedBeforeRename => false,
+            std.sys.IoError { .. } => false,
+        }
+        assert aborted == false
+        let after = std.sys.Fs.read("keep.sav")?
+        assert after.len() == 16
+        assert after[0] == 0x5A
+        assert after[15] == 0x5A
+    }
+}
+
+test "sav path sits beside the ROM" {
+    assert sav_path_for_rom("sonic.md") == "sonic.sav"
+    assert sav_path_for_rom("game.bin") == "game.sav"
+    assert sav_path_for_rom("pack.zip") == "pack.sav"
+}
+
+test "SRAM sav is restored when the cartridge is loaded again" {
+    provide { std.sys.MemFs } {
+        let rom = synthetic_rom_sized(0x200000)?
+        write_sram_header(mut rom, 0xF8, 0x20, 0x200001, 0x2000FF)?
+        std.sys.Fs.write("game.md", rom)?
+        let cart = load_cartridge_path("game.md")?
+        cart_write8(mut cart, 0x200001, 0x3C)
+        persist_sav_atomic(cart.save_path, cart_battery_bytes(cart).view_of())?
+        let restored = load_cartridge_path("game.md")?
+        assert cart_read8(restored, 0x200001) == 0x3C
+    }
+}
+
+test "EEPROM sav is restored when the cartridge is loaded again" {
+    provide { std.sys.MemFs } {
+        let rom = synthetic_rom_sized(0x200000)?
+        write_sram_header(mut rom, 0xE8, 0x40, 0x200001, 0x200001)?
+        std.sys.Fs.write("eeprom.md", rom)?
+        let cart = load_cartridge_path("eeprom.md")?
+        let control = 5u8 << 1
+        cart_eeprom_start(mut cart)
+        assert cart_eeprom_write_byte(mut cart, control)
+        assert cart_eeprom_write_byte(mut cart, 0x5A)
+        cart_eeprom_stop(mut cart)
+        persist_sav_atomic(cart.save_path, cart_battery_bytes(cart).view_of())?
+        let restored = load_cartridge_path("eeprom.md")?
+        cart_eeprom_start(mut restored)
+        assert cart_eeprom_write_byte(mut restored, control | 1)
+        assert cart_eeprom_read_byte(mut restored, false) == 0x5A
+        cart_eeprom_stop(mut restored)
+    }
+}

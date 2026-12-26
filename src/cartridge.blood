@@ -1,0 +1,399 @@
+namespace genesis
+
+priv const CART_ROM_MAX_FLAT: u64 = 4_194_304
+priv const CART_ROM_MAX_SSF2: u64 = 33_554_432
+priv const CART_SRAM_WINDOW: u32 = 0x200000
+priv const CART_BANK_SIZE: u32 = 0x80000
+
+@derive(Copy, Eq, Show)
+priv enum MapperKind {
+    Flat
+    SramBank
+    Ssf2
+}
+
+@derive(Copy, Eq, Show)
+priv enum CartridgeError {
+    TooSmall
+    TooLarge
+    OddSize
+    BadHeader
+    UnsupportedHardware
+    InterleavedSmd
+}
+
+/// Cartridge image, mapper state, and optional battery RAM.
+priv struct Cartridge {
+    pub rom: Vec<u8>
+    pub header: Header
+    pub mapper: MapperKind
+    pub sram: Vec<u8>
+    pub sram_start: u32
+    pub sram_end: u32
+    pub sram_lanes: SramLanes
+    pub sram_enabled: bool
+    pub sram_locked: bool
+    pub sram_dirty: bool
+    pub banks: [u8; 8]
+    pub eeprom: Option<Eeprom>
+    pub save_path: str
+}
+
+priv fn contains_ascii_ignore_case(hay: str, needle: str) -> bool {
+    std.text.ascii_lower_str(hay).contains(std.text.ascii_lower_str(needle))
+}
+
+priv fn reject_unsupported(header: Header) -> () fails { CartridgeError } {
+    if contains_ascii_ignore_case(header.console, "32X") {
+        fail CartridgeError.UnsupportedHardware
+    }
+    if contains_ascii_ignore_case(header.console, "PICO") {
+        fail CartridgeError.UnsupportedHardware
+    }
+    if contains_ascii_ignore_case(header.console, "SEGA CD") || contains_ascii_ignore_case(header.console, "SEGADISC") {
+        fail CartridgeError.UnsupportedHardware
+    }
+    if contains_ascii_ignore_case(header.domestic_title, "VIRTUA RACING") || contains_ascii_ignore_case(header.overseas_title, "VIRTUA RACING") {
+        fail CartridgeError.UnsupportedHardware
+    }
+    if header.io_support.contains("C") {
+        fail CartridgeError.UnsupportedHardware
+    }
+}
+
+priv fn looks_like_smd(rom: [u8]) -> bool {
+    if rom.len() < 512 + 16_384 {
+        return false
+    }
+    if (rom.len() - 512) % 16_384 != 0 {
+        return false
+    }
+    if rom.len() > 512 && rom[0x100] == 'S' && rom[0x101] == 'E' && rom[0x102] == 'G' && rom[0x103] == 'A' {
+        return false
+    }
+    let even0 = rom[512 + 0x100]
+    even0 == 'S' || rom[0] == 3 || rom[8] == 0xAA
+}
+
+/// Pick an EEPROM part from the header SRAM window. A one-byte window is the
+/// Sega X24C01 default; a wider window selects the matching 24Cxx size.
+priv fn eeprom_kind_from_header(header: Header) -> EepromKind {
+    if header.sram_end < header.sram_start {
+        return EepromKind.X24C01
+    }
+    let span = (header.sram_end - header.sram_start + 1).to_u64()
+    if span <= 1 {
+        return EepromKind.X24C01
+    }
+    if span <= 128 {
+        return EepromKind.C01
+    }
+    if span <= 256 {
+        return EepromKind.C02
+    }
+    if span <= 512 {
+        return EepromKind.C04
+    }
+    if span <= 1024 {
+        return EepromKind.C08
+    }
+    if span <= 2048 {
+        return EepromKind.C16
+    }
+    EepromKind.C64
+}
+
+priv fn choose_mapper(rom_len: u64, header: Header) -> MapperKind fails { CartridgeError } {
+    if rom_len > CART_ROM_MAX_SSF2 {
+        fail CartridgeError.TooLarge
+    }
+    let ssf2 = rom_len > CART_ROM_MAX_FLAT || header.rom_end > 0x3FFFFF || contains_ascii_ignore_case(header.console, "SEGA SSF") || contains_ascii_ignore_case(header.domestic_title, "SUPER STREET FIGHTER")
+    if ssf2 {
+        return MapperKind.Ssf2
+    }
+    if header.extra_present && !(header.eeprom_present) && rom_len > 0x200000 {
+        return MapperKind.SramBank
+    }
+    MapperKind.Flat
+}
+
+priv fn sram_byte_count(lanes: SramLanes, start: u32, end: u32) -> u64 {
+    if end < start {
+        return 0
+    }
+    let span = (end - start + 1).to_u64()
+    match lanes {
+        SramLanes.Word => span,
+        SramLanes.Even => (span + 1) / 2,
+        SramLanes.Odd => (span + 1) / 2,
+        SramLanes.Serial => 0,
+        SramLanes.None => 0,
+    }
+}
+
+priv fn default_banks() -> [u8; 8] {
+    [0, 1, 2, 3, 4, 5, 6, 7]
+}
+
+/// Build a cartridge from a raw ROM image already stripped of ZIP/SMD wrappers.
+priv fn cartridge_from_rom(move rom: Vec<u8>) -> Cartridge fails { CartridgeError } {
+    if rom.len() < HEADER_MIN_SIZE {
+        fail CartridgeError.TooSmall
+    }
+    if rom.len() % 2 != 0 {
+        fail CartridgeError.OddSize
+    }
+    if looks_like_smd(rom.view_of()) {
+        fail CartridgeError.InterleavedSmd
+    }
+    let header = try {
+        parse_header(rom.view_of())?
+    } catch {
+        HeaderError.TooSmall => {
+            fail CartridgeError.TooSmall
+        },
+        HeaderError.BadConsole => {
+            fail CartridgeError.BadHeader
+        },
+        std.Malformed { .. } => {
+            fail CartridgeError.BadHeader
+        },
+    }
+    reject_unsupported(header)?
+    let mapper = choose_mapper(rom.len(), header)?
+    let sram_len = if header.extra_present && !(header.eeprom_present) {
+        sram_byte_count(header.sram_lanes, header.sram_start, header.sram_end)
+    } else {
+        0
+    }
+    let sram_enabled = mapper is MapperKind.Flat && sram_len > 0
+    let eeprom = if header.eeprom_present {
+        Option.Some(eeprom_new(eeprom_kind_from_header(header)))
+    } else {
+        Option<Eeprom>.None
+    }
+    let sram_start = header.sram_start
+    let sram_end = header.sram_end
+    let sram_lanes = header.sram_lanes
+    Cartridge {
+        rom
+        header
+        mapper
+        sram: Vec.filled(sram_len, 0xFFu8)
+        sram_start
+        sram_end
+        sram_lanes
+        sram_enabled
+        sram_locked: false
+        sram_dirty: false
+        banks: default_banks()
+        eeprom
+        save_path: ""
+    }
+}
+
+priv fn cart_rom_byte(cart: Cartridge, addr: u32) -> u8 {
+    if cart.rom.is_empty() {
+        return 0xFF
+    }
+    if cart.mapper is MapperKind.Ssf2 {
+        let slot = (addr / CART_BANK_SIZE).to_u64()
+        if slot >= 8 {
+            return 0xFF
+        }
+        let bank = cart.banks[slot].to_u64()
+        let off = (addr % CART_BANK_SIZE).to_u64()
+        let index = bank * CART_BANK_SIZE.to_u64() + off
+        if index >= cart.rom.len() {
+            return 0xFF
+        }
+        return cart.rom[index]
+    }
+    let index = addr.to_u64()
+    if index < cart.rom.len() {
+        return cart.rom[index]
+    }
+    let mirrored = index % cart.rom.len()
+    cart.rom[mirrored]
+}
+
+priv fn sram_mapped(cart: Cartridge, addr: u32) -> bool {
+    if cart.sram.is_empty() || !(cart.sram_enabled) {
+        return false
+    }
+    addr >= cart.sram_start && addr <= cart.sram_end
+}
+
+priv fn sram_index(cart: Cartridge, addr: u32) -> Option<u64> {
+    if !(sram_mapped(cart, addr)) {
+        return Option.None
+    }
+    match cart.sram_lanes {
+        SramLanes.Word => Option.Some((addr - cart.sram_start).to_u64()),
+        SramLanes.Odd => {
+            if (addr & 1) == 0 {
+                Option.None
+            } else {
+                Option.Some(((addr - cart.sram_start) / 2).to_u64())
+            }
+        },
+        SramLanes.Even => {
+            if (addr & 1) != 0 {
+                Option.None
+            } else {
+                Option.Some(((addr - cart.sram_start) / 2).to_u64())
+            }
+        },
+        SramLanes.Serial => Option.None,
+        SramLanes.None => Option.None,
+    }
+}
+
+priv fn eeprom_in_range(cart: Cartridge, addr: u32) -> bool {
+    if cart.eeprom is Option.None {
+        return false
+    }
+    if cart.header.sram_start == cart.header.sram_end {
+        return addr >= 0x200000 && addr <= 0x3FFFFF
+    }
+    addr >= cart.header.sram_start && addr <= cart.header.sram_end
+}
+
+/// Read one cartridge-bus byte.
+priv fn cart_read8(cart: Cartridge, addr: u32) -> u8 {
+    if eeprom_in_range(cart, addr) {
+        if (addr & 1) == 0 {
+            return cart_rom_byte(cart, addr)
+        }
+        if cart.eeprom is Option.Some(eeprom) {
+            let chip = eeprom.clone()
+            let bit = if eeprom_sda_out(chip) {
+                1u8
+            } else {
+                0u8
+            }
+            return bit
+        }
+    }
+    if cart.sram_enabled {
+        if sram_index(cart, addr) is Option.Some(index) {
+            if index < cart.sram.len() {
+                return cart.sram[index]
+            }
+        }
+        if sram_mapped(cart, addr) {
+            return cart_rom_byte(cart, addr)
+        }
+    }
+    cart_rom_byte(cart, addr)
+}
+
+/// Big-endian word read from the cartridge bus.
+priv fn cart_read16(cart: Cartridge, addr: u32) -> u16 {
+    let hi = cart_read8(cart, addr)
+    let lo = cart_read8(cart, addr + 1)
+    (hi.to_u16() << 8) | lo.to_u16()
+}
+
+/// Big-endian long read from the cartridge bus.
+priv fn cart_read32(cart: Cartridge, addr: u32) -> u32 {
+    let hi = cart_read16(cart, addr)
+    let lo = cart_read16(cart, addr + 2)
+    (hi.to_u32() << 16) | lo.to_u32()
+}
+
+priv fn cart_write_sram(mut cart: Cartridge, addr: u32, value: u8) {
+    if cart.sram_locked {
+        return
+    }
+    if sram_index(cart, addr) is Option.Some(index) {
+        if index < cart.sram.len() {
+            let _prev = std.Vec.replace(mut cart.sram, index, value) ?? 0
+            cart.sram_dirty = true
+        }
+    }
+}
+
+priv fn cart_write_mapper(mut cart: Cartridge, addr: u32, value: u8) {
+    if addr == 0xA130F1 || addr == 0xA130F0 {
+        if cart.mapper is MapperKind.SramBank || cart.mapper is MapperKind.Ssf2 {
+            cart.sram_enabled = (value & 1) != 0
+            cart.sram_locked = (value & 2) != 0
+        }
+        return
+    }
+    if cart.mapper is MapperKind.Ssf2 && addr >= 0xA130F3 && addr <= 0xA130FF && (addr & 1) == 1 {
+        let slot = ((addr - 0xA130F1) >> 1).to_u64()
+        if slot >= 1 && slot < 8 {
+            cart.banks[slot] = value & 0x3F
+        }
+    }
+}
+
+/// Write one cartridge-bus byte, including mapper registers, SRAM, and EEPROM lines.
+priv fn cart_write8(mut cart: Cartridge, addr: u32, value: u8) {
+    if addr >= 0xA13000 && addr <= 0xA130FF {
+        cart_write_mapper(mut cart, addr, value)
+        return
+    }
+    if eeprom_in_range(cart, addr) && (addr & 1) == 1 {
+        if cart.eeprom is Option.Some(eeprom) {
+            let chip = eeprom.clone()
+            let sda = (value & 1) != 0
+            let scl = (value & 2) != 0
+            eeprom_set_lines(mut chip, sda, scl)
+            cart.eeprom = Option.Some(chip)
+        }
+        return
+    }
+    cart_write_sram(mut cart, addr, value)
+}
+
+/// Big-endian word write. Mapper and SRAM consume the low or both bytes as hardware does.
+priv fn cart_write16(mut cart: Cartridge, addr: u32, value: u16) {
+    cart_write8(mut cart, addr, (value >> 8).to_u8())
+    cart_write8(mut cart, addr + 1, value.to_u8())
+}
+
+priv fn cart_battery_bytes(cart: Cartridge) -> Vec<u8> {
+    if cart.eeprom is Option.Some(eeprom) {
+        let chip = eeprom.clone()
+        return chip.data.clone()
+    }
+    cart.sram.clone()
+}
+
+priv fn cart_battery_dirty(cart: Cartridge) -> bool {
+    if cart.eeprom is Option.Some(eeprom) {
+        let chip = eeprom.clone()
+        return chip.dirty
+    }
+    cart.sram_dirty
+}
+
+priv fn cart_load_battery(mut cart: Cartridge, move bytes: Vec<u8>) {
+    if cart.eeprom is Option.Some(eeprom) {
+        let chip = eeprom.clone()
+        if bytes.len() == chip.data.len() {
+            chip.data = bytes
+            chip.dirty = false
+            cart.eeprom = Option.Some(chip)
+        }
+        return
+    }
+    if bytes.len() == cart.sram.len() {
+        cart.sram = bytes
+        cart.sram_dirty = false
+    }
+}
+
+priv fn cartridge_error_message(err: CartridgeError) -> str {
+    match err {
+        CartridgeError.TooSmall => "cartridge ROM is too small for a Mega Drive header",
+        CartridgeError.TooLarge => "cartridge ROM is larger than the supported 32 MB SSF2 mapper",
+        CartridgeError.OddSize => "cartridge ROM size must be even",
+        CartridgeError.BadHeader => "cartridge header is missing a SEGA console signature",
+        CartridgeError.UnsupportedHardware => "cartridge uses unsupported hardware (Sega CD, 32X, SVP, or Pico)",
+        CartridgeError.InterleavedSmd => "interleaved .smd images are not supported; convert to .md, .bin, or .gen",
+    }
+}

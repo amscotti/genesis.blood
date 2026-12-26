@@ -19,7 +19,12 @@ priv fn is_flag(arg: str) -> bool {
     arg.starts_with("-")
 }
 
-/// Phase 0 entry point: `--version` succeeds; every ROM or unimplemented mode fails loudly.
+priv fn region_ok(name: str) -> bool {
+    name == "auto" || name == "ntsc-u" || name == "ntsc-j" || name == "pal"
+}
+
+/// Phase 1 entry point: `--version` succeeds; ROM paths are loaded as cartridges,
+/// then execution fails loudly because the 68000 is not implemented yet.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -49,20 +54,34 @@ pub fn main() -> u8 {
             }
         }
         let rom = ""
-        for arg in args {
+        let region_name = "auto"
+        let i = 0u64
+        loop {
+            if i >= args.len() {
+                break
+            }
+            let arg = args[i]
             if arg == "--mcp" {
-                return write_err("genesis: emulator not implemented yet")
+                return write_err("genesis: MCP server not implemented yet")
             }
             if arg == "--headless" || arg == "--version" || arg == "-V" {
+                i += 1
                 continue
             }
             if arg == "--region" {
-                continue
-            }
-            if arg == "auto" || arg == "ntsc-u" || arg == "ntsc-j" || arg == "pal" {
+                if i + 1 >= args.len() {
+                    return write_err("genesis: --region requires auto, ntsc-u, ntsc-j, or pal")
+                }
+                region_name = args[i + 1].clone()
+                if !(region_ok(region_name)) {
+                    return write_err("genesis: --region must be auto, ntsc-u, ntsc-j, or pal")
+                }
+                i += 2
                 continue
             }
             if arg.starts_with("--region=") {
+                region_name = arg.clone()
+                i += 1
                 continue
             }
             if is_flag(arg) {
@@ -70,11 +89,89 @@ pub fn main() -> u8 {
                 return 1
             }
             rom = arg.clone()
+            i += 1
         }
         if rom.is_empty() {
             std.sys.Stdio.eprintln(usage())
             return 1
         }
-        write_err("genesis: emulator not implemented yet")
+        let loaded = try {
+            let cart = load_cartridge_path(rom)?
+            let detected = region_from_header(cart.header)
+            if region_name == "auto" {
+                if detected is RegionKind.NtscJ {
+                    region_name = "ntsc-j"
+                } else if detected is RegionKind.Pal {
+                    region_name = "pal"
+                } else {
+                    region_name = "ntsc-u"
+                }
+            }
+            if cart_battery_dirty(cart) {
+                persist_sav_atomic(cart.save_path, cart_battery_bytes(cart).view_of())?
+            }
+            true
+        } catch {
+            PersistError.AbortedBeforeRename => {
+                std.sys.Stdio.eprintln("genesis: battery save was aborted before rename")
+                false
+            },
+            LoadError.Unreadable => {
+                std.sys.Stdio.eprintln("genesis: ${load_error_message(.Unreadable)}: $rom")
+                false
+            },
+            LoadError.BadExtension => {
+                std.sys.Stdio.eprintln("genesis: ${load_error_message(.BadExtension)}")
+                false
+            },
+            LoadError.ZipEmpty => {
+                std.sys.Stdio.eprintln("genesis: ${load_error_message(.ZipEmpty)}")
+                false
+            },
+            LoadError.ZipMultiple => {
+                std.sys.Stdio.eprintln("genesis: ${load_error_message(.ZipMultiple)}")
+                false
+            },
+            LoadError.ZipInvalid => {
+                std.sys.Stdio.eprintln("genesis: ${load_error_message(.ZipInvalid)}")
+                false
+            },
+            LoadError.Cartridge => {
+                std.sys.Stdio.eprintln("genesis: ${load_error_message(.Cartridge)}")
+                false
+            },
+            CartridgeError.TooSmall => {
+                std.sys.Stdio.eprintln("genesis: ${cartridge_error_message(.TooSmall)}")
+                false
+            },
+            CartridgeError.TooLarge => {
+                std.sys.Stdio.eprintln("genesis: ${cartridge_error_message(.TooLarge)}")
+                false
+            },
+            CartridgeError.OddSize => {
+                std.sys.Stdio.eprintln("genesis: ${cartridge_error_message(.OddSize)}")
+                false
+            },
+            CartridgeError.BadHeader => {
+                std.sys.Stdio.eprintln("genesis: ${cartridge_error_message(.BadHeader)}")
+                false
+            },
+            CartridgeError.UnsupportedHardware => {
+                std.sys.Stdio.eprintln("genesis: ${cartridge_error_message(.UnsupportedHardware)}")
+                false
+            },
+            CartridgeError.InterleavedSmd => {
+                std.sys.Stdio.eprintln("genesis: ${cartridge_error_message(.InterleavedSmd)}")
+                false
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("genesis: ROM file cannot be read: $rom")
+                false
+            },
+        }
+        if !(loaded) {
+            return 1
+        }
+        write_err("genesis: CPU execution not implemented yet")
     }
 }

@@ -45,3 +45,89 @@ test "rejects a ROM whose console field is not SEGA" {
     }
     assert parsed == false
 }
+
+test "parses SRAM byte-lane mode and battery flag from a synthetic header" {
+    let rom = synthetic_rom()?
+    write_sram_header(mut rom, 0xF8, 0x20, 0x200001, 0x203FFF)?
+    let header = parse_header(rom.view_of())?
+    assert header.extra_present
+    assert header.sram_flags == 0xF8
+    assert header.sram_device == 0x20
+    assert header.sram_start == 0x200001
+    assert header.sram_end == 0x203FFF
+    assert header.sram_lanes is SramLanes.Odd
+    assert header.battery_backed
+    assert !(header.eeprom_present)
+}
+
+test "parses even-byte and 16-bit SRAM modes" {
+    let even = synthetic_rom()?
+    write_sram_header(mut even, 0xF0, 0x20, 0x200000, 0x203FFE)?
+    let even_header = parse_header(even.view_of())?
+    assert even_header.sram_lanes is SramLanes.Even
+    let word = synthetic_rom()?
+    write_sram_header(mut word, 0xE0, 0x20, 0x200000, 0x20FFFF)?
+    let word_header = parse_header(word.view_of())?
+    assert word_header.sram_lanes is SramLanes.Word
+}
+
+test "parses EEPROM extra-memory header fields" {
+    let rom = synthetic_rom()?
+    write_sram_header(mut rom, 0xE8, 0x40, 0x200001, 0x200001)?
+    let header = parse_header(rom.view_of())?
+    assert header.eeprom_present
+    assert header.sram_lanes is SramLanes.Serial
+}
+
+test "parses old-style J U E region letters" {
+    let japan = synthetic_rom()?
+    write_bytes(mut japan, 496, pad_field("J", 16))?
+    let jh = parse_header(japan.view_of())?
+    assert jh.region_japan
+    assert !(jh.region_americas)
+    assert !(jh.region_europe)
+    assert region_from_header(jh) is RegionKind.NtscJ
+
+    let usa = synthetic_rom()?
+    write_bytes(mut usa, 496, pad_field("U", 16))?
+    let uh = parse_header(usa.view_of())?
+    assert uh.region_americas
+    assert region_from_header(uh) is RegionKind.NtscU
+
+    let europe = synthetic_rom()?
+    write_bytes(mut europe, 496, pad_field("E", 16))?
+    let eh = parse_header(europe.view_of())?
+    assert eh.region_europe
+    assert region_from_header(eh) is RegionKind.Pal
+}
+
+test "parses new-style hex region codes" {
+    let japan = synthetic_rom()?
+    write_bytes(mut japan, 496, pad_field("1", 16))?
+    let jh = parse_header(japan.view_of())?
+    assert jh.region_new_style
+    assert jh.region_japan
+    assert region_from_header(jh) is RegionKind.NtscJ
+
+    let usa = synthetic_rom()?
+    write_bytes(mut usa, 496, pad_field("4", 16))?
+    let uh = parse_header(usa.view_of())?
+    assert uh.region_new_style
+    assert uh.region_americas
+    assert region_from_header(uh) is RegionKind.NtscU
+
+    let europe = synthetic_rom()?
+    write_bytes(mut europe, 496, pad_field("8", 16))?
+    let eh = parse_header(europe.view_of())?
+    assert eh.region_new_style
+    assert eh.region_europe
+    assert region_from_header(eh) is RegionKind.Pal
+
+    let all = synthetic_rom()?
+    write_bytes(mut all, 496, pad_field("F", 16))?
+    let fh = parse_header(all.view_of())?
+    assert fh.region_japan
+    assert fh.region_americas
+    assert fh.region_europe
+    assert fh.region_japan_pal
+}
