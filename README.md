@@ -25,7 +25,7 @@ Blood 0.0.23 is pinned in `package.blood`. `./tools/install-blood.sh` installs t
 
 - `./dev check`, `./dev test`, `./dev lint`, `./dev format`
 - `./dev build` produces `build/genesis`
-- `./dev oracle` builds the pinned Genesis Plus GX oracle and fetches every manifest suite
+- `./dev oracle` builds the pinned Genesis Plus GX oracle and fetches every manifest suite. `av-test-roms` is built with the SHA-256-pinned `m68k-elf` toolchain named in `conformance/manifest.toml`. The three ROM binaries are verified against that manifest and are never committed.
 - `./dev conform` writes the phase scoreboard
 - `./dev screenshots` writes 3x-upscaled side-by-side comparison PNGs
 

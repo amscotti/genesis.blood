@@ -112,6 +112,18 @@ def main() -> None:
         'archive_sha256 = "4d827506a3b1f895d102a57bf9747e1e62f456ca83fc39ae3224675ed8846d9e"',
         'license = "MIT"',
         "",
+        "# Pinned m68k-elf GCC used to build av-test-roms on a machine with no cross compiler.",
+        "# Archive hashes match https://newos.org/toolchains/SHA256SUMS.",
+        "[sources.m68k_elf]",
+        'name = "m68k-elf GCC 15.2.0"',
+        'url = "https://newos.org/toolchains/"',
+        'version = "15.2.0"',
+        'linux_x86_64_archive = "m68k-elf-15.2.0-Linux-x86_64.tar.xz"',
+        'linux_x86_64_sha256 = "9ab284834522f4250b4554cde2916269dc27f21fd6139bee19ee773c5051ed07"',
+        'linux_aarch64_archive = "m68k-elf-15.2.0-Linux-aarch64.tar.xz"',
+        'linux_aarch64_sha256 = "7ec135dd99bd5e09a7e015f00ace35143c427306fc58926f0cb77b504bc39bcb"',
+        'license = "GPL-3.0-or-later"',
+        "",
     ]
 
     for name, digest in m68k_files:
@@ -190,7 +202,7 @@ def main() -> None:
 
     av_cases = [
         ("testcard", "testcard.bin", None),
-        ("inputtest", "inputtest.bin", "60:8"),
+        ("inputtest", "inputtest.bin", "1:2"),
         ("overscan", "overscan.bin", None),
     ]
     for case_id, filename, press in av_cases:

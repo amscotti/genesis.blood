@@ -33,6 +33,7 @@ extern "C" {
 #define RETRO_DEVICE_ID_JOYPAD_X 9
 #define RETRO_DEVICE_ID_JOYPAD_L 10
 #define RETRO_DEVICE_ID_JOYPAD_R 11
+#define RETRO_DEVICE_ID_JOYPAD_MASK 256
 
 enum retro_pixel_format {
     RETRO_PIXEL_FORMAT_0RGB1555 = 0,

@@ -39,6 +39,18 @@ archive_url = "https://github.com/stoatworks-labs/av-test-roms/archive/42de55f7a
 archive_sha256 = "4d827506a3b1f895d102a57bf9747e1e62f456ca83fc39ae3224675ed8846d9e"
 license = "MIT"
 
+# Pinned m68k-elf GCC used to build av-test-roms on a machine with no cross compiler.
+# Archive hashes match https://newos.org/toolchains/SHA256SUMS.
+[sources.m68k_elf]
+name = "m68k-elf GCC 15.2.0"
+url = "https://newos.org/toolchains/"
+version = "15.2.0"
+linux_x86_64_archive = "m68k-elf-15.2.0-Linux-x86_64.tar.xz"
+linux_x86_64_sha256 = "9ab284834522f4250b4554cde2916269dc27f21fd6139bee19ee773c5051ed07"
+linux_aarch64_archive = "m68k-elf-15.2.0-Linux-aarch64.tar.xz"
+linux_aarch64_sha256 = "7ec135dd99bd5e09a7e015f00ace35143c427306fc58926f0cb77b504bc39bcb"
+license = "GPL-3.0-or-later"
+
 [[m68000]]
 file = "ABCD.json.bin"
 source = "SingleStepTests/m68000"
@@ -15856,7 +15868,7 @@ tier = "av-rom"
 protocol = "framebuffer-oracle"
 checkpoint_frame = 60
 frames = 60
-sha256 = "0273944dd42ac67d7ba4a99774be6e6dff930adeea7d7882d03929b66acb6d09"
+sha256 = "8be650819f5a20e9d415c1921cbdd1f9784a11fb79127ede7651340c4d944a4e"
 
 [[av_test_roms]]
 id = "inputtest"
@@ -15867,8 +15879,8 @@ tier = "av-rom"
 protocol = "framebuffer-oracle"
 checkpoint_frame = 60
 frames = 60
-sha256 = "e45cada796afc6011a026ed615d23ece0342c94c80a5743fc8e9812882b1750c"
-press = "60:8"
+sha256 = "5493aa609429b139db8ebb9aaac5850db631e3e6094b0e4dd620e698070f9821"
+press = "1:2"
 
 [[av_test_roms]]
 id = "overscan"
@@ -15879,5 +15891,5 @@ tier = "av-rom"
 protocol = "framebuffer-oracle"
 checkpoint_frame = 60
 frames = 60
-sha256 = "10bea1d1e07178e66ea94f6ad472d003f89abcc5a9759b845d4fa62973aa5dce"
+sha256 = "94acc93a1665b2ff0ba422a09368c635054e1c40cd82b15f7efb096b7ccf0420"
 

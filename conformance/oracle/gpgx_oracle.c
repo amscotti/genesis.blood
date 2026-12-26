@@ -227,12 +227,19 @@ static void input_poll(void) {}
 
 static int16_t input_state(unsigned port, unsigned device, unsigned index, unsigned id) {
     (void)index;
-    if (device != RETRO_DEVICE_JOYPAD || port > 1 || id > 15) {
+    if (device != RETRO_DEVICE_JOYPAD || port > 1) {
+        return 0;
+    }
+    /* Genesis Plus GX reads the whole pad with RETRO_DEVICE_ID_JOYPAD_MASK. */
+    if (id != RETRO_DEVICE_ID_JOYPAD_MASK && id > 15) {
         return 0;
     }
     uint16_t mask = g_pad[port];
     if (g_press_enabled && port == 0 && g_frame_index >= g_press_frame) {
         mask = (uint16_t)(mask | g_press_mask);
+    }
+    if (id == RETRO_DEVICE_ID_JOYPAD_MASK) {
+        return (int16_t)mask;
     }
     return (mask & (1u << id)) ? 1 : 0;
 }

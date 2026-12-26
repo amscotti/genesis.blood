@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -34,10 +35,10 @@ def download(url: str, dest: Path) -> None:
     tmp.replace(dest)
 
 
-def extract_tar(archive: Path, dest: Path) -> None:
+def extract_tar(archive: Path, dest: Path, mode: str = "r:gz") -> None:
     dest.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(archive, "r:gz") as tf:
-        tf.extractall(dest)
+    with tarfile.open(archive, mode) as tf:
+        tf.extractall(dest, filter="data")
 
 
 def ensure_archive(url: str, sha: str, name: str) -> Path:
@@ -51,46 +52,55 @@ def ensure_archive(url: str, sha: str, name: str) -> Path:
     return path
 
 
-def find_m68k_toolchain() -> dict[str, str] | None:
-    prefixes = []
-    if shutil.which("m68k-elf-gcc") and shutil.which("m68k-elf-objcopy"):
-        prefixes.append("m68k-elf-")
-    if shutil.which("m68k-linux-gnu-gcc") and shutil.which("m68k-linux-gnu-objcopy"):
-        prefixes.append("m68k-linux-gnu-")
-    if not prefixes:
-        return None
-    prefix = prefixes[0]
-    wrap = CACHE / "m68k-elf-bin"
-    wrap.mkdir(parents=True, exist_ok=True)
-    mapping = {
-        "gcc": f"{prefix}gcc",
-        "objcopy": f"{prefix}objcopy",
-        "as": f"{prefix}as",
-        "ld": f"{prefix}ld",
-    }
-    for tool, real in mapping.items():
-        target = wrap / f"m68k-elf-{tool}"
-        real_path = shutil.which(real)
-        if real_path is None:
-            continue
-        if target.exists() or target.is_symlink():
-            target.unlink()
-        target.symlink_to(real_path)
-    return {"PATH": f"{wrap}:{os.environ.get('PATH', '')}"}
+def host_arch() -> str:
+    machine = platform.machine().lower()
+    if machine in {"x86_64", "amd64"}:
+        return "x86_64"
+    if machine in {"aarch64", "arm64"}:
+        return "aarch64"
+    raise SystemExit(f"fetch: no pinned m68k-elf toolchain for host architecture {machine}")
 
 
-def build_av_test_roms(src_root: Path, dest: Path) -> dict[str, str]:
-    env_extra = find_m68k_toolchain()
+def ensure_m68k_toolchain(source: dict[str, str]) -> Path:
+    arch = host_arch()
+    archive_name = source[f"linux_{arch}_archive"]
+    archive_sha = source[f"linux_{arch}_sha256"]
+    url = source["url"].rstrip("/") + "/" + archive_name
+    archive = ensure_archive(url, archive_sha, archive_name)
+    version = source["version"]
+    root = CACHE / f"m68k-elf-{version}-{arch}"
+    gcc = root / "bin" / "m68k-elf-gcc"
+    objcopy = root / "bin" / "m68k-elf-objcopy"
+    if not gcc.is_file() or not objcopy.is_file():
+        if root.exists():
+            shutil.rmtree(root)
+        extract_dir = CACHE / f"m68k-elf-extract-{arch}"
+        if extract_dir.exists():
+            shutil.rmtree(extract_dir)
+        print(f"fetch: extracting {archive_name}")
+        extract_tar(archive, extract_dir, "r:xz")
+        children = [path for path in extract_dir.iterdir() if path.is_dir()]
+        if len(children) != 1:
+            raise SystemExit(f"fetch: unexpected layout in {archive_name}")
+        children[0].rename(root)
+        shutil.rmtree(extract_dir)
+    if not gcc.is_file() or not objcopy.is_file():
+        raise SystemExit(f"fetch: pinned toolchain is missing m68k-elf-gcc under {root}")
+    print(f"fetch: using pinned m68k-elf toolchain {version} ({arch})")
+    return root / "bin"
+
+
+def build_av_test_roms(src_root: Path, dest: Path, toolchain: dict[str, str]) -> dict[str, str]:
     built: dict[str, str] = {}
     dest.mkdir(parents=True, exist_ok=True)
-    if env_extra is None:
-        print("fetch: m68k compiler not available; cannot build av-test-roms from source")
-        return built
+    bin_dir = ensure_m68k_toolchain(toolchain)
     env = os.environ.copy()
-    env.update(env_extra)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
     md = src_root / "targets" / "md"
+    # The pinned binutils .incbin search needs the generated data directory on the assembler path.
+    asflags = "-m68000 -x assembler-with-cpp -I ../../build/md/gen -Wa,-I../../build/md/gen"
     subprocess.run(["make", "-C", str(md), "clean"], check=False, env=env)
-    subprocess.run(["make", "-C", str(md)], check=True, env=env)
+    subprocess.run(["make", "-C", str(md), f"ASFLAGS={asflags}"], check=True, env=env)
     dist = src_root / "dist" / "md"
     for name in ("testcard.bin", "inputtest.bin", "overscan.bin"):
         src = dist / name
@@ -191,7 +201,7 @@ def main() -> int:
         extracted.rename(extract_dir)
     dest = ROMS / "av_test_roms"
     dest.mkdir(parents=True, exist_ok=True)
-    built = build_av_test_roms(extract_dir, dest)
+    built = build_av_test_roms(extract_dir, dest, sources["m68k_elf"])
     checksum_log = ROOT / "conformance" / "reports" / "av-test-roms-checksums.txt"
     checksum_log.parent.mkdir(parents=True, exist_ok=True)
     lines = []
@@ -205,7 +215,7 @@ def main() -> int:
             print(f"fetch: recorded built checksum {case['file']} {actual}")
         else:
             raise SystemExit(
-                f"fetch: {case['file']} is missing and could not be built; install m68k-elf-gcc"
+                f"fetch: {case['file']} is missing and could not be built with the pinned m68k-elf toolchain"
             )
         if out.exists():
             lines.append(f"{sha256_file(out)}  {case['file']}")
