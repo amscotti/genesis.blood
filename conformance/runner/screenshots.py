@@ -11,6 +11,7 @@ import tomllib
 from pathlib import Path
 
 from audio_roms import write_roms
+from conform import expected_sdl_window
 from mcp_client import mcp_capture_rgb
 from oracle_run import CORE, ORACLE, ROOT, run_oracle
 from pngutil import pixel_diff, render_side_by_side, scale_nn, write_png
@@ -232,6 +233,9 @@ def main() -> int:
             present_rgb, window_rgb, sdl_w, sdl_h, win_w, win_h = capture_sdl(case, work / "sdl")
             if sdl_w != width or sdl_h != height:
                 raise SystemExit(f"screenshots: SDL present size mismatch for {case['id']}")
+            window_diff = pixel_diff(window_rgb, expected_sdl_window(oracle_a["rgb"], width, height, win_w, win_h))
+            if window_diff != 0:
+                raise SystemExit(f"screenshots: SDL window scaled picture differs for {case['id']} ({window_diff}/{win_w * win_h})")
             sdl_path = OUT / f"{safe_name(case['id'])}-sdl-present-vs-oracle.png"
             write_compare(
                 sdl_path,

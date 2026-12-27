@@ -24716,91 +24716,91 @@
         "status": "pass",
         "pixel_diff": 0,
         "total_pixels": 71680,
-        "message": "pixel-diff 0/71680"
+        "message": "pixel-diff 0/71680 window-diff 0/691200"
       },
       {
         "id": "spritemaskingtestrom",
         "status": "pass",
         "pixel_diff": 0,
         "total_pixels": 57344,
-        "message": "pixel-diff 0/57344"
+        "message": "pixel-diff 0/57344 window-diff 0/691200"
       },
       {
         "id": "dma_speed_test_v2",
         "status": "pass",
         "pixel_diff": 0,
         "total_pixels": 71680,
-        "message": "pixel-diff 0/71680"
+        "message": "pixel-diff 0/71680 window-diff 0/691200"
       },
       {
         "id": "misc_test_v2",
         "status": "pass",
         "pixel_diff": 0,
         "total_pixels": 71680,
-        "message": "pixel-diff 0/71680"
+        "message": "pixel-diff 0/71680 window-diff 0/691200"
       },
       {
         "id": "test_cpu_speed_v10",
         "status": "pass",
         "pixel_diff": 0,
         "total_pixels": 71680,
-        "message": "pixel-diff 0/71680"
+        "message": "pixel-diff 0/71680 window-diff 0/691200"
       },
       {
         "id": "test_inst_speed",
         "status": "pass",
         "pixel_diff": 0,
         "total_pixels": 71680,
-        "message": "pixel-diff 0/71680"
+        "message": "pixel-diff 0/71680 window-diff 0/691200"
       },
       {
         "id": "softchecker",
         "status": "pass",
         "pixel_diff": 0,
         "total_pixels": 71680,
-        "message": "pixel-diff 0/71680"
+        "message": "pixel-diff 0/71680 window-diff 0/691200"
       },
       {
         "id": "testcard",
         "status": "pass",
         "pixel_diff": 0,
         "total_pixels": 71680,
-        "message": "pixel-diff 0/71680"
+        "message": "pixel-diff 0/71680 window-diff 0/691200"
       },
       {
         "id": "inputtest",
         "status": "pass",
         "pixel_diff": 0,
         "total_pixels": 71680,
-        "message": "pixel-diff 0/71680"
+        "message": "pixel-diff 0/71680 window-diff 0/691200"
       },
       {
         "id": "inputtest_3b_combo",
         "status": "pass",
         "pixel_diff": 0,
         "total_pixels": 71680,
-        "message": "pixel-diff 0/71680"
+        "message": "pixel-diff 0/71680 window-diff 0/691200"
       },
       {
         "id": "inputtest_6b_xyz",
         "status": "pass",
         "pixel_diff": 0,
         "total_pixels": 71680,
-        "message": "pixel-diff 0/71680"
+        "message": "pixel-diff 0/71680 window-diff 0/691200"
       },
       {
         "id": "inputtest_6b_all",
         "status": "pass",
         "pixel_diff": 0,
         "total_pixels": 71680,
-        "message": "pixel-diff 0/71680"
+        "message": "pixel-diff 0/71680 window-diff 0/691200"
       },
       {
         "id": "overscan",
         "status": "pass",
         "pixel_diff": 0,
         "total_pixels": 71680,
-        "message": "pixel-diff 0/71680"
+        "message": "pixel-diff 0/71680 window-diff 0/691200"
       }
     ],
     "determinism": {
@@ -24810,9 +24810,9 @@
     },
     "memory": {
       "status": "pass",
-      "rss_start_kb": 74076,
-      "rss_end_kb": 74076,
-      "message": "rss_warm_kb=74076 rss_late_kb=74076 growth_kb=0 frames=10000 rewind_limit=120"
+      "rss_start_kb": 73996,
+      "rss_end_kb": 73996,
+      "message": "rss_warm_kb=73996 rss_late_kb=73996 growth_kb=0 frames=10000 rewind_limit=120"
     },
     "ok": true
   }

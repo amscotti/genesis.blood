@@ -198,6 +198,10 @@ int32_t blood_sdl_set_fullscreen(int32_t on) {
         set_error(SDL_GetError());
         return -1;
     }
+    if (!SDL_SyncWindow(g_window)) {
+        set_error(SDL_GetError());
+        return -1;
+    }
     g_fullscreen = on != 0;
     return 0;
 }
@@ -211,6 +215,10 @@ int32_t blood_sdl_resize(int32_t width, int32_t height) {
         return -1;
     }
     if (!SDL_SetWindowSize(g_window, width, height)) {
+        set_error(SDL_GetError());
+        return -1;
+    }
+    if (!SDL_SyncWindow(g_window)) {
         set_error(SDL_GetError());
         return -1;
     }
@@ -293,42 +301,80 @@ int32_t blood_sdl_present(const uint8_t *rgb, size_t nbytes, int32_t width, int3
     SDL_SetRenderDrawColor(g_renderer, 0, 0, 0, 255);
     SDL_RenderClear(g_renderer);
     SDL_RenderTexture(g_renderer, g_texture, NULL, &dst);
-    SDL_RenderPresent(g_renderer);
     {
         SDL_Surface *surf = SDL_RenderReadPixels(g_renderer, NULL);
-        if (surf != NULL) {
-            SDL_Surface *rgb = SDL_ConvertSurface(surf, SDL_PIXELFORMAT_RGB24);
-            SDL_DestroySurface(surf);
-            if (rgb != NULL) {
-                int nbytes = rgb->w * rgb->h * 3;
-                if (g_window_rgb == NULL || g_window_rgb_w != rgb->w || g_window_rgb_h != rgb->h) {
-                    free(g_window_rgb);
-                    g_window_rgb = (uint8_t *)malloc((size_t)nbytes);
-                    g_window_rgb_w = rgb->w;
-                    g_window_rgb_h = rgb->h;
+        if (surf == NULL) {
+            set_error(SDL_GetError());
+            return -1;
+        }
+        SDL_Surface *converted = SDL_ConvertSurface(surf, SDL_PIXELFORMAT_RGB24);
+        SDL_DestroySurface(surf);
+        if (converted == NULL) {
+            set_error(SDL_GetError());
+            return -1;
+        }
+        int win_bytes = converted->w * converted->h * 3;
+        if (g_window_rgb == NULL || g_window_rgb_w != converted->w || g_window_rgb_h != converted->h) {
+            free(g_window_rgb);
+            g_window_rgb = (uint8_t *)malloc((size_t)win_bytes);
+            g_window_rgb_w = converted->w;
+            g_window_rgb_h = converted->h;
+        }
+        if (g_window_rgb == NULL) {
+            SDL_DestroySurface(converted);
+            set_error("window readback allocation failed");
+            return -1;
+        }
+        for (int y = 0; y < converted->h; y++) {
+            memcpy(g_window_rgb + y * converted->w * 3,
+                   (uint8_t *)converted->pixels + y * converted->pitch,
+                   (size_t)converted->w * 3u);
+        }
+        g_window_rgb_n = win_bytes;
+
+        size_t need = (size_t)width * (size_t)height * 3u;
+        if (g_present_rgb == NULL || g_present_w != width || g_present_h != height) {
+            free(g_present_rgb);
+            g_present_rgb = (uint8_t *)malloc(need);
+            g_present_w = width;
+            g_present_h = height;
+        }
+        if (g_present_rgb == NULL) {
+            SDL_DestroySurface(converted);
+            set_error("present readback allocation failed");
+            return -1;
+        }
+        if (dst.w <= 0.0f || dst.h <= 0.0f) {
+            SDL_DestroySurface(converted);
+            set_error("present destination rectangle is empty");
+            return -1;
+        }
+        for (int y = 0; y < height; y++) {
+            int sy = (int)(dst.y + ((float)y + 0.5f) * dst.h / (float)height);
+            if (sy < 0) {
+                sy = 0;
+            }
+            if (sy >= converted->h) {
+                sy = converted->h - 1;
+            }
+            for (int x = 0; x < width; x++) {
+                int sx = (int)(dst.x + ((float)x + 0.5f) * dst.w / (float)width);
+                if (sx < 0) {
+                    sx = 0;
                 }
-                if (g_window_rgb != NULL) {
-                    for (int y = 0; y < rgb->h; y++) {
-                        memcpy(g_window_rgb + y * rgb->w * 3,
-                               (uint8_t *)rgb->pixels + y * rgb->pitch,
-                               (size_t)rgb->w * 3u);
-                    }
-                    g_window_rgb_n = nbytes;
+                if (sx >= converted->w) {
+                    sx = converted->w - 1;
                 }
-                SDL_DestroySurface(rgb);
+                size_t src = ((size_t)sy * (size_t)converted->w + (size_t)sx) * 3u;
+                size_t out = ((size_t)y * (size_t)width + (size_t)x) * 3u;
+                g_present_rgb[out] = g_window_rgb[src];
+                g_present_rgb[out + 1] = g_window_rgb[src + 1];
+                g_present_rgb[out + 2] = g_window_rgb[src + 2];
             }
         }
+        SDL_DestroySurface(converted);
     }
-    size_t need = (size_t)width * (size_t)height * 3u;
-    if (g_present_rgb == NULL || g_present_w != width || g_present_h != height) {
-        free(g_present_rgb);
-        g_present_rgb = (uint8_t *)malloc(need);
-        g_present_w = width;
-        g_present_h = height;
-    }
-    if (g_present_rgb != NULL) {
-        memcpy(g_present_rgb, rgb, need);
-    }
+    SDL_RenderPresent(g_renderer);
     return 0;
 }
 

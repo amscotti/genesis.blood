@@ -754,6 +754,70 @@ def visual_rom_cases(manifest: dict) -> list[dict]:
     return rom_cases(manifest)
 
 
+def f32(value: float) -> float:
+    return struct.unpack("f", struct.pack("f", float(value)))[0]
+
+
+def sdl_dest_rect(fb_w: int, fb_h: int, win_w: int, win_h: int, mode: int = 0, dar_43: bool = True) -> tuple[int, int, int, int]:
+    src_w = f32(f32(fb_h) * f32(4.0) / f32(3.0)) if dar_43 and mode != 2 else f32(fb_w)
+    src_h = f32(fb_h)
+    scale_x = f32(f32(win_w) / src_w)
+    scale_y = f32(f32(win_h) / src_h)
+    scale = scale_x if scale_x < scale_y else scale_y
+    if mode == 0:
+        iscale = int(scale)
+        if iscale < 1:
+            iscale = 1
+        scale = f32(iscale)
+        if f32(src_w * scale) > f32(win_w) or f32(src_h * scale) > f32(win_h):
+            scale = scale_x if scale_x < scale_y else scale_y
+    dst_w = f32(src_w * scale)
+    dst_h = f32(src_h * scale)
+    dst_x = f32(f32(f32(win_w) - dst_w) * f32(0.5))
+    dst_y = f32(f32(f32(win_h) - dst_h) * f32(0.5))
+    return int(dst_x), int(dst_y), int(dst_w), int(dst_h)
+
+
+def expected_sdl_window(oracle_rgb: bytes, fb_w: int, fb_h: int, win_w: int, win_h: int) -> bytes:
+    dst_x, dst_y, dst_w, dst_h = sdl_dest_rect(fb_w, fb_h, win_w, win_h)
+    out = bytearray(win_w * win_h * 3)
+    if dst_w <= 0 or dst_h <= 0:
+        return bytes(out)
+    incx = (fb_w << 16) // dst_w
+    incy = (fb_h << 16) // dst_h
+    posy = incy // 2
+    for y in range(dst_h):
+        sy = posy >> 16
+        if sy >= fb_h:
+            sy = fb_h - 1
+        posy += incy
+        wy = dst_y + y
+        if wy < 0 or wy >= win_h:
+            continue
+        posx = incx // 2
+        for x in range(dst_w):
+            sx = posx >> 16
+            if sx >= fb_w:
+                sx = fb_w - 1
+            posx += incx
+            wx = dst_x + x
+            if wx < 0 or wx >= win_w:
+                continue
+            src = (sy * fb_w + sx) * 3
+            dst = (wy * win_w + wx) * 3
+            out[dst : dst + 3] = oracle_rgb[src : src + 3]
+    return bytes(out)
+
+
+def parse_sdl_meta(stdout: str) -> dict[str, str]:
+    meta: dict[str, str] = {}
+    for line in stdout.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            meta[key] = value
+    return meta
+
+
 def sdl_env() -> dict[str, str]:
     import os
 
@@ -839,15 +903,24 @@ def phase7_release_checks(manifest: dict) -> dict:
         if proc.returncode == 0 and present.exists() and window.exists():
             present_rgb = present.read_bytes()
             window_rgb = window.read_bytes()
+            meta = parse_sdl_meta(proc.stdout)
+            win_w = int(meta.get("window_width", "0"))
+            win_h = int(meta.get("window_height", "0"))
             if len(present_rgb) == len(oracle["rgb"]):
                 sdl_diff = pixel_diff(present_rgb, oracle["rgb"])
-            sdl_ok = sdl_diff == 0 and sum(window_rgb) != 0 and "sdl=3004022" in proc.stdout
-            if sum(window_rgb) == 0:
-                message = "SDL window capture is blank"
+            window_diff = win_w * win_h
+            window_ok = False
+            if win_w > 0 and win_h > 0 and len(window_rgb) == win_w * win_h * 3:
+                expected = expected_sdl_window(oracle["rgb"], oracle["width"], oracle["height"], win_w, win_h)
+                window_diff = pixel_diff(window_rgb, expected)
+                window_ok = window_diff == 0
+            sdl_ok = sdl_diff == 0 and window_ok and "sdl=3004022" in proc.stdout
+            if not window_ok:
+                message = f"SDL window scaled picture differs ({window_diff}/{win_w * win_h})"
             elif "sdl=3004022" not in proc.stdout:
                 message = "SDL linked version is not 3.4.22"
             else:
-                message = f"pixel-diff {sdl_diff}/{oracle['width'] * oracle['height']}"
+                message = f"pixel-diff {sdl_diff}/{oracle['width'] * oracle['height']} window-diff {window_diff}/{win_w * win_h}"
         results["sdl"].append(
             {
                 "id": case["id"],

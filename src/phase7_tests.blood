@@ -90,3 +90,102 @@ test "MCP initialize reports the genesis server" {
         assert reply.contains("2024-11-05")
     }
 }
+
+priv fn phase7_checkerboard() -> Vec<u8> {
+    let rgb = Vec.with_capacity<u8>(320 * 224 * 3)
+    for y in 0..224 {
+        for x in 0..320 {
+            if ((x / 16) + (y / 16)) % 2 == 0 {
+                rgb.push(0xE0)
+                rgb.push(0x20)
+                rgb.push(0x20)
+            } else {
+                rgb.push(0x20)
+                rgb.push(0x20)
+                rgb.push(0xE0)
+            }
+        }
+    }
+    rgb
+}
+
+priv fn phase7_pixel(buf: Vec<u8>, width: i32, x: i32, y: i32) -> u32 {
+    let i = ((y * width + x) * 3).to_u64()
+    (buf[i].to_u32() << 16) | (buf[i + 1].to_u32() << 8) | buf[i + 2].to_u32()
+}
+
+test "SDL3 presents a checkerboard, reads back the window, and keeps the audio queue bounded" {
+    provide { std.sys.Host, HostSdl } {
+        assert HostSdl.init() == 0
+        let title = std.bytes.of_str("genesis-phase7-sdl")
+        assert HostSdl.open(960, 720, title.view_of()) == 0
+        HostSdl.set_scale(0, 1)
+        HostSdl.audio_set_limit(44_100)
+        let src = phase7_checkerboard()
+        assert HostSdl.present(src.view_of(), 320, 224) == 0
+        let mut_present = Vec.filled(320 * 224 * 3, 0u8)
+        let pn = HostSdl.copy_present(mut mut_present)
+        let present = mut_present
+        assert pn == 320 * 224 * 3
+        assert bytes_eq(present, src)
+        let ww = HostSdl.window_rgb_w()
+        let wh = HostSdl.window_rgb_h()
+        assert ww == 960
+        assert wh == 720
+        let mut_win = Vec.filled(ww.to_u64() * wh.to_u64() * 3, 0u8)
+        let wn = HostSdl.copy_window(mut mut_win)
+        let win = mut_win
+        assert wn == 960 * 720 * 3
+        assert phase7_pixel(win, 960, 0, 0) == 0
+        assert phase7_pixel(win, 960, 31, 360) == 0
+        let src_mid = phase7_pixel(src, 320, 0, 112)
+        assert phase7_pixel(win, 960, 32, 360) == src_mid
+        assert phase7_pixel(win, 960, 480, 360) == phase7_pixel(src, 320, 160, 112)
+        assert HostSdl.resize(640, 480) == 0
+        assert HostSdl.present(src.view_of(), 320, 224) == 0
+        assert HostSdl.window_w() == 640
+        assert HostSdl.window_h() == 480
+        assert HostSdl.window_rgb_w() == 640
+        assert HostSdl.window_rgb_h() == 480
+        assert HostSdl.set_fullscreen(1) == 0
+        assert HostSdl.fullscreen() == 1
+        assert HostSdl.set_fullscreen(0) == 0
+        assert HostSdl.fullscreen() == 0
+        let pcm = Vec.filled(80_000, 0x11u8)
+        let _queued = HostSdl.audio_queue(pcm.view_of())
+        assert HostSdl.audio_queued() <= HostSdl.audio_limit()
+        assert HostSdl.linked_version() == 3004022
+        HostSdl.quit()
+    }
+}
+
+test "MCP load, step, screenshot, memory, input, audio, state, and reset drive a live machine" {
+    provide { std.sys.Host } {
+        let rom = phase6_rom()?
+        std.sys.Fs.write("/tmp/phase7-mcp.bin", rom)?
+        let mut_session = mcp_session_new()
+        let missing = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_load\",\"arguments\":{\"path\":\"/no/such.rom\"}}}")
+        assert missing.contains("isError\":true")
+        let loaded = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_load\",\"arguments\":{\"path\":\"/tmp/phase7-mcp.bin\",\"region\":\"ntsc-u\"}}}")
+        assert loaded.contains("loaded /tmp/phase7-mcp.bin")
+        let stepped = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_step\",\"arguments\":{\"frames\":2}}}")
+        assert stepped.contains("frame=2")
+        let shot = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_screenshot\",\"arguments\":{}}}")
+        assert shot.contains("image/png")
+        assert shot.contains("width=")
+        let wrote = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_write_memory\",\"arguments\":{\"address\":16711680,\"hex\":\"5a\"}}}")
+        assert wrote.contains("wrote 1")
+        let peeked = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_read_memory\",\"arguments\":{\"address\":16711680,\"length\":1}}}")
+        assert peeked.contains("5a")
+        let input = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_input\",\"arguments\":{\"port\":0,\"buttons\":64}}}")
+        assert input.contains("buttons=64")
+        let audio = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_audio_capture\",\"arguments\":{\"frames\":1}}}")
+        assert audio.contains("UklGR")
+        let saved = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_state\",\"arguments\":{\"action\":\"save\"}}}")
+        assert saved.contains("isError\":false")
+        let reset = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_reset\",\"arguments\":{}}}")
+        assert reset.contains("reset")
+        let after = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_step\",\"arguments\":{\"frames\":1}}}")
+        assert after.contains("frame=")
+    }
+}

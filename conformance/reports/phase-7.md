@@ -1847,38 +1847,39 @@ Bus arbitration unit tests cover BUSREQ, RESET, `0xA11100` status, 68000 Z80-win
 
 ### SDL3 present
 
-- `vdpfifotesting`: pass (pixel-diff 0/71680) — pixel-diff 0/71680
-- `spritemaskingtestrom`: pass (pixel-diff 0/57344) — pixel-diff 0/57344
-- `dma_speed_test_v2`: pass (pixel-diff 0/71680) — pixel-diff 0/71680
-- `misc_test_v2`: pass (pixel-diff 0/71680) — pixel-diff 0/71680
-- `test_cpu_speed_v10`: pass (pixel-diff 0/71680) — pixel-diff 0/71680
-- `test_inst_speed`: pass (pixel-diff 0/71680) — pixel-diff 0/71680
-- `softchecker`: pass (pixel-diff 0/71680) — pixel-diff 0/71680
-- `testcard`: pass (pixel-diff 0/71680) — pixel-diff 0/71680
-- `inputtest`: pass (pixel-diff 0/71680) — pixel-diff 0/71680
-- `inputtest_3b_combo`: pass (pixel-diff 0/71680) — pixel-diff 0/71680
-- `inputtest_6b_xyz`: pass (pixel-diff 0/71680) — pixel-diff 0/71680
-- `inputtest_6b_all`: pass (pixel-diff 0/71680) — pixel-diff 0/71680
-- `overscan`: pass (pixel-diff 0/71680) — pixel-diff 0/71680
+- `vdpfifotesting`: pass (pixel-diff 0/71680) — pixel-diff 0/71680 window-diff 0/691200
+- `spritemaskingtestrom`: pass (pixel-diff 0/57344) — pixel-diff 0/57344 window-diff 0/691200
+- `dma_speed_test_v2`: pass (pixel-diff 0/71680) — pixel-diff 0/71680 window-diff 0/691200
+- `misc_test_v2`: pass (pixel-diff 0/71680) — pixel-diff 0/71680 window-diff 0/691200
+- `test_cpu_speed_v10`: pass (pixel-diff 0/71680) — pixel-diff 0/71680 window-diff 0/691200
+- `test_inst_speed`: pass (pixel-diff 0/71680) — pixel-diff 0/71680 window-diff 0/691200
+- `softchecker`: pass (pixel-diff 0/71680) — pixel-diff 0/71680 window-diff 0/691200
+- `testcard`: pass (pixel-diff 0/71680) — pixel-diff 0/71680 window-diff 0/691200
+- `inputtest`: pass (pixel-diff 0/71680) — pixel-diff 0/71680 window-diff 0/691200
+- `inputtest_3b_combo`: pass (pixel-diff 0/71680) — pixel-diff 0/71680 window-diff 0/691200
+- `inputtest_6b_xyz`: pass (pixel-diff 0/71680) — pixel-diff 0/71680 window-diff 0/691200
+- `inputtest_6b_all`: pass (pixel-diff 0/71680) — pixel-diff 0/71680 window-diff 0/691200
+- `overscan`: pass (pixel-diff 0/71680) — pixel-diff 0/71680 window-diff 0/691200
 
 ### Determinism and memory
 
 - Repeated headless testcard captures: pass (rgb_identical=True, wav_identical=True)
-- 10,000-frame resident memory: pass — rss_warm_kb=74076 rss_late_kb=74076 growth_kb=0 frames=10000 rewind_limit=120
+- 10,000-frame resident memory: pass — rss_warm_kb=73996 rss_late_kb=73996 growth_kb=0 frames=10000 rewind_limit=120
 
 ### Local gates
 
 - `./dev check`: pass
 - `./dev lint`: pass
 - `./dev format`: pass
-- `BLOOD_NO_VERDICT_CACHE=1 ./dev test`: pass, 102 executed, 0 failed, 0 skipped
+- `BLOOD_NO_VERDICT_CACHE=1 ./dev test`: pass, 104 executed, 0 failed, 0 skipped
 - `./dev build`: pass
 - `./dev oracle`: pass
 - `./dev conform`: pass, 1747 / 1749 recorded cases passing
+- `./build/genesis --version` with `LD_LIBRARY_PATH` unset: pass
 
 ### Comparison screenshots
 
-3x nearest-neighbor side-by-side PNGs, genesis.blood on the left and Genesis Plus GX on the right. MCP and SDL3 present captures are compared the same way. SDL3 window captures are the presented desktop framebuffer.
+3x nearest-neighbor side-by-side PNGs, genesis.blood on the left and Genesis Plus GX on the right. MCP and SDL3 present captures are compared the same way. SDL3 window captures are the presented desktop framebuffer, and conform fails if that scaled picture differs from the oracle.
 
 - `conformance/reports/screenshots/phase-7/dac_pcm-vs-oracle.png` pixel-diff 0/49152
 - `conformance/reports/screenshots/phase-7/dma_speed_test_v2-mcp-vs-oracle.png` pixel-diff 0/71680
@@ -1938,17 +1939,17 @@ Bus arbitration unit tests cover BUSREQ, RESET, `0xA11100` status, 68000 Z80-win
 
 ## Final validation checklist
 
-- [x] Blood 0.0.23 is pinned in `package.blood`, and `./dev check`, `./dev test`, `./dev lint`, and `./dev format` are clean. Result: pass. `package.blood` pins toolchain `0.0.23`. Gates: check pass, lint pass (advice only for large Copy structs), format pass, `BLOOD_NO_VERDICT_CACHE=1 ./dev test` 102/102.
+- [x] Blood 0.0.23 is pinned in `package.blood`, and `./dev check`, `./dev test`, `./dev lint`, and `./dev format` are clean. Result: pass. `package.blood` pins toolchain `0.0.23`. Gates: check pass, lint pass (advice only for large Copy structs), format pass, `BLOOD_NO_VERDICT_CACHE=1 ./dev test` 104/104.
 - [x] The Genesis Plus GX oracle (commit `5d0164bc3f6795c84bc1f0035554743d14604acc`) builds from the verified source archive and passes 100% self-comparison on framebuffers and audio. Result: pass. Oracle self-comparison 13/13 identical.
 - [x] Every manifest entry is fetched or built and matches its recorded SHA-256, and neither Genesis Plus GX source nor unredistributed ROM binaries are committed. Result: pass. `./dev oracle` reported `fetch: all manifest files verified`. `.gitignore` excludes oracle source and `conformance/roms/`.
 - [x] All 125 verified `SingleStepTests/m68000` instruction files pass 100% (`TAS` and `TRAPV` reported separately as documented upstream exceptions, with Genesis `TAS` hardware behavior verified by unit tests). Result: pass. 125/125 verified files; TAS and TRAPV executed separately at 2500/2500.
-- [x] All 1,604 `SingleStepTests/z80` instruction files, `ZEXDOC`, and `ZEXALL` pass 100%, and 68k/Z80 `BUSREQ`/`RESET`/bank arbitration passes all unit tests. Result: pass. 1604/1604 files, 1604000/1604000 cases, ZEXDOC/ZEXALL 2/2, unit tests 102/102.
+- [x] All 1,604 `SingleStepTests/z80` instruction files, `ZEXDOC`, and `ZEXALL` pass 100%, and 68k/Z80 `BUSREQ`/`RESET`/bank arbitration passes all unit tests. Result: pass. 1604/1604 files, 1604000/1604000 cases, ZEXDOC/ZEXALL 2/2, unit tests 104/104.
 - [x] All seven `md_test/` hardware test ROMs (`vdpfifotesting`, `spritemaskingtestrom`, `dma_speed_test_v2`, `misc_test_v2`, `test_cpu_speed_v10`, `test_inst_speed`, `softchecker`) and the `av-test-roms` Mega Drive suite (`testcard`, `inputtest`, `overscan`) match the Genesis Plus GX oracle framebuffers. Result: pass. 13/13 ROM cases at 0 differing pixels, including all four inputtest scripts.
 - [x] 3x-upscaled side-by-side comparison PNGs (`genesis.blood` vs oracle with pixel-diff counts) are generated by `./dev screenshots` and committed for every visual phase. Result: pass. Phase 7 wrote 55 PNGs under `conformance/reports/screenshots/phase-7/`, including inputtest, MCP, and SDL3 present captures, all at 0 differing pixels.
 - [x] YM2612 FM/DAC and SN76489 PSG stereo PCM audio captures match the oracle within manifest tolerance and never silently drop audio. Result: pass. 3/3 audio cases.
 - [x] Flat ROMs, Sega `0xA130F1` SRAM mapping, SSF2 banking, odd/even/16-bit SRAM, I2C EEPROM, and single-ROM `.zip` archives load cleanly; unsupported formats fail loudly. Result: pass. Earlier cartridge gates remain covered by unit tests and loud CLI errors.
-- [x] Battery `.sav` writes are atomic, `.bgen` save states are versioned and round-trip deterministically, and rewind is bounded. Result: pass. Phase 6 save-state and rewind tests remain in the 102-test suite.
-- [x] The SDL3 3.4.22 front end supports resizing, fullscreen, integer and aspect scaling, drag-and-drop, the Open dialog, 3-button/6-button keyboard and gamepad input via `controls.json`, and a bounded audio queue. Result: pass. Linked SDL is 3.4.22 (`sdl=3004022`). Present captures match the oracle for every visual ROM. Audio queue limit is 44100 bytes. `controls.json` remaps keyboard and gamepad buttons.
-- [x] The MCP server exposes load, reset, step, input, memory, screenshot, audio capture, and save-state tools, and repeated headless runs are byte-deterministic with stable resident memory. Result: pass. All nine tools are listed. MCP screenshots match the oracle at 0 differing pixels. Repeated testcard RGB and WAV captures are byte-identical. A 10,000-frame run with rewind stayed at 74076 KB RSS from the warm sample through the late sample.
+- [x] Battery `.sav` writes are atomic, `.bgen` save states are versioned and round-trip deterministically, and rewind is bounded. Result: pass. Phase 6 save-state and rewind tests remain in the 104-test suite.
+- [x] The SDL3 3.4.22 front end supports resizing, fullscreen, integer and aspect scaling, drag-and-drop, the Open dialog, 3-button/6-button keyboard and gamepad input via `controls.json`, and a bounded audio queue. Result: pass. Linked SDL is 3.4.22 (`sdl=3004022`). Present captures are renderer readbacks and match the oracle for every visual ROM. Window captures match the integer 4:3 scaled oracle picture, including letterboxing. Audio queue limit is 44100 bytes. Live unit tests open a window, present a checkerboard, resize, toggle fullscreen, and keep the audio queue bounded. `controls.json` remaps keyboard and gamepad buttons.
+- [x] The MCP server exposes load, reset, step, input, memory, screenshot, audio capture, and save-state tools, and repeated headless runs are byte-deterministic with stable resident memory. Result: pass. All nine tools are listed. A live unit test loads a ROM and exercises step, screenshot, memory, input, audio, state, and reset. MCP screenshots match the oracle at 0 differing pixels. Repeated testcard RGB and WAV captures are byte-identical. A 10,000-frame run with rewind stayed at 73996 KB RSS from the warm sample through the late sample.
 - [x] The code contains no stubs, placeholders, or skipped tests, and unimplemented behavior fails loudly. Result: pass. Search of delivered sources found no TODO/FIXME/stub/placeholder markers. Unsupported ROMs, archives, and save-state versions still exit with explicit errors. Unit tests reported 0 skipped.
-- [x] Each phase scoreboard `conformance/reports/phase-N.md` is committed, and the README documents how to build, run, and validate `genesis`. Result: pass. Phase 0 through Phase 6 reports remain committed; this file is the Phase 7 scoreboard. README documents Blood 0.0.23, desktop, headless, MCP, `./dev oracle`, `./dev conform`, and `./dev screenshots`.
+- [x] Each phase scoreboard `conformance/reports/phase-N.md` is committed, and the README documents how to build, run, and validate `genesis`. Result: pass. Phase 0 through Phase 6 reports remain committed; this file is the Phase 7 scoreboard. README documents Blood 0.0.23, `./build/genesis` desktop/headless/MCP launch without `LD_LIBRARY_PATH`, `./dev oracle`, `./dev conform`, and `./dev screenshots`.

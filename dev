@@ -49,9 +49,30 @@ ensure_sdl() {
   export LD_LIBRARY_PATH="${ROOT}/third_party/sdl3/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 }
 
+ensure_linker() {
+  chmod +x "${ROOT}/tools/compiler-wrap/ld.lld" "${ROOT}/tools/compiler-wrap/clang-18" "${ROOT}/tools/compiler-wrap/clang"
+  export PATH="${ROOT}/tools/compiler-wrap:${PATH}"
+}
+
+ensure_display() {
+  export SDL_AUDIODRIVER="${SDL_AUDIODRIVER:-dummy}"
+  if [[ -z "${DISPLAY:-}" ]]; then
+    if [[ -S /tmp/.X11-unix/X1 ]]; then
+      export DISPLAY=":1"
+    elif command -v Xvfb >/dev/null 2>&1; then
+      if ! [[ -S /tmp/.X11-unix/X99 ]]; then
+        Xvfb :99 -screen 0 1280x800x24 >/tmp/genesis-xvfb.log 2>&1 &
+        sleep 0.3
+      fi
+      export DISPLAY=":99"
+    fi
+  fi
+}
+
 blood_cmd() {
   ensure_blood
   ensure_sdl
+  ensure_linker
   "${BLOOD_BIN}" "$@"
 }
 
@@ -65,11 +86,10 @@ case "${cmd}" in
   build)
     mkdir -p "${ROOT}/build"
     blood_cmd build genesis.main -o "${ROOT}/build/genesis" "$@"
-    if command -v patchelf >/dev/null 2>&1; then
-      patchelf --set-rpath "${ROOT}/third_party/sdl3/lib" "${ROOT}/build/genesis" || true
-    fi
+    cp -a "${ROOT}/third_party/sdl3/lib/libSDL3.so"* "${ROOT}/build/"
     ;;
   test)
+    ensure_display
     blood_cmd test "$@"
     ;;
   lint)
@@ -88,6 +108,7 @@ case "${cmd}" in
     python3 "${ROOT}/conformance/runner/fetch.py"
     mkdir -p "${ROOT}/build"
     blood_cmd build genesis.main -o "${ROOT}/build/genesis"
+    cp -a "${ROOT}/third_party/sdl3/lib/libSDL3.so"* "${ROOT}/build/"
     python3 "${ROOT}/conformance/runner/conform.py" "$@"
     ;;
   screenshots)
@@ -95,6 +116,7 @@ case "${cmd}" in
     python3 "${ROOT}/conformance/runner/fetch.py"
     mkdir -p "${ROOT}/build"
     blood_cmd build genesis.main -o "${ROOT}/build/genesis"
+    cp -a "${ROOT}/third_party/sdl3/lib/libSDL3.so"* "${ROOT}/build/"
     python3 "${ROOT}/conformance/runner/screenshots.py" "$@"
     ;;
   ""|-h|--help)

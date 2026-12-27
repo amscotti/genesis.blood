@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Blood 0.0.23 rejects rpath in package.blood and does not pass LD_LIBRARY_PATH
+# to native test binaries. Inject an SDL3 rpath on every Blood link.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SDL_LIB="${ROOT}/third_party/sdl3/lib"
+REAL="/usr/bin/clang-18"
+if [[ ! -x "${REAL}" ]]; then
+  REAL="/usr/bin/clang"
+fi
+
+compile_only=0
+link=0
+for arg in "$@"; do
+  case "${arg}" in
+    -c|-E|-S|-###|--version)
+      compile_only=1
+      ;;
+    -o)
+      link=1
+      ;;
+  esac
+done
+
+args=("$@")
+if [[ "${compile_only}" -eq 0 && "${link}" -eq 1 && -d "${SDL_LIB}" ]]; then
+  args+=(
+    "-Wl,-rpath,${SDL_LIB}"
+    "-Wl,-rpath,\$ORIGIN"
+    "-Wl,-rpath,\$ORIGIN/../third_party/sdl3/lib"
+  )
+fi
+exec "${REAL}" "${args[@]}"
