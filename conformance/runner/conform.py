@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tiered conformance runner and Phase 0 scoreboard writer."""
+"""Tiered conformance runner and Phase 1 scoreboard writer."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from pngutil import pixel_diff
 MANIFEST = ROOT / "conformance" / "manifest.toml"
 REPORTS = ROOT / "conformance" / "reports"
 GENESIS = ROOT / "build" / "genesis"
-PHASE = 0
+PHASE = 1
 
 
 def load_manifest() -> dict:
@@ -230,9 +230,9 @@ def write_reports(scoreboard: dict, oracle_summary: dict | None) -> None:
     lines = [
         f"# Phase {PHASE} scoreboard",
         "",
-        "Phase 0 builds the validation system before emulator execution exists.",
-        "The `genesis` binary reports its version and exits nonzero with",
-        "`emulator not implemented yet` for any ROM, so the baseline is honestly zero.",
+        "Phase 1 loads cartridges, mappers, and battery persistence.",
+        "The 68000 is not implemented yet, so `genesis` loads a ROM and then exits",
+        "nonzero with `CPU execution not implemented yet`. Conformance stays at zero.",
         "",
         f"- Passing conformance cases: **{scoreboard['passing']}** / {scoreboard['total']}",
         f"- Genesis binary: `{GENESIS}`",
@@ -276,7 +276,7 @@ def write_reports(scoreboard: dict, oracle_summary: dict | None) -> None:
     lines.append("")
     lines.append(
         f"{len(cpu_fails)} CPU suite files are fetched, checksum-verified, and listed as failing "
-        "because the emulator is not implemented yet."
+        "because the 68000 and Z80 are not implemented yet."
     )
     lines.append("")
     md_path.write_text("\n".join(lines) + "\n")
@@ -299,7 +299,7 @@ def main() -> int:
 
     if args.engine == "oracle":
         summary = oracle_self_compare(roms)
-        out = REPORTS / "phase-0-oracle-self.json"
+        out = REPORTS / "phase-1-oracle-self.json"
         REPORTS.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(summary, indent=2) + "\n")
         if not summary["all_identical"]:
@@ -324,9 +324,21 @@ def main() -> int:
     scoreboard = genesis_scoreboard(manifest)
     write_reports(scoreboard, oracle_summary)
     if scoreboard["passing"] != 0:
-        print("conform: Phase 0 expected zero passing cases", file=sys.stderr)
+        print("conform: Phase 1 expected zero passing cases until the 68000 exists", file=sys.stderr)
         return 1
-    print(f"conform: Phase 0 scoreboard passing={scoreboard['passing']} total={scoreboard['total']}")
+    load_failures = [
+        case["id"]
+        for case in scoreboard["cases"]
+        if case["kind"] == "rom" and "CPU execution not implemented yet" not in case["message"]
+    ]
+    if load_failures:
+        print(
+            "conform: Phase 1 ROM cases must load, then fail on unimplemented CPU: "
+            + ", ".join(load_failures),
+            file=sys.stderr,
+        )
+        return 1
+    print(f"conform: Phase 1 scoreboard passing={scoreboard['passing']} total={scoreboard['total']}")
     return 0
 
 

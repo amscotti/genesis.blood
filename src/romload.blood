@@ -1,0 +1,97 @@
+namespace genesis
+
+@derive(Copy, Eq, Show)
+priv enum LoadError {
+    Unreadable
+    BadExtension
+    ZipEmpty
+    ZipMultiple
+    ZipInvalid
+    Cartridge
+}
+
+priv fn path_extension(path: str) -> str {
+    try {
+        std.text.ascii_lower_str(std.path.extension(path)?)
+    } catch {
+        std.NotFound => "none",
+    }
+}
+
+/// Decode a ROM file image: raw `.md`/`.bin`/`.gen`, a single-ROM `.zip`, or a rejected `.smd`.
+priv fn decode_rom_image(path: str, move bytes: Vec<u8>) -> Vec<u8> fails { LoadError, CartridgeError } {
+    let ext = path_extension(path)
+    if ext == "smd" || looks_like_smd(bytes.view_of()) {
+        fail CartridgeError.InterleavedSmd
+    }
+    if ext == "zip" || (bytes.len() >= 4 && bytes[0] == 0x50 && bytes[1] == 0x4B) {
+        let extracted = try {
+            zip_extract_rom(bytes.view_of())?
+        } catch {
+            ZipError.Unsupported => {
+                fail LoadError.ZipMultiple
+            },
+            ZipError.Truncated => {
+                fail LoadError.ZipInvalid
+            },
+            ZipError.Malformed => {
+                fail LoadError.ZipEmpty
+            },
+            ZipError.CrcMismatch => {
+                fail LoadError.ZipInvalid
+            },
+            ZipError.TooLarge => {
+                fail LoadError.ZipInvalid
+            },
+            std.Malformed { .. } => {
+                fail LoadError.ZipInvalid
+            },
+        }
+        if looks_like_smd(extracted.bytes.view_of()) {
+            fail CartridgeError.InterleavedSmd
+        }
+        return extracted.bytes
+    }
+    if ext == "md" || ext == "bin" || ext == "gen" || ext.is_empty() {
+        return bytes
+    }
+    fail LoadError.BadExtension
+}
+
+/// Load a cartridge from bytes already read from disk or a test fixture.
+priv fn load_cartridge_bytes(path: str, move bytes: Vec<u8>) -> Cartridge fails { LoadError, CartridgeError } {
+    let rom = decode_rom_image(path, move bytes)?
+    let cart = cartridge_from_rom(move rom)?
+    cart.save_path = sav_path_for_rom(path)
+    cart
+}
+
+/// Load a cartridge from a host path and restore a matching `.sav` when present.
+priv fn load_cartridge_path(path: str) -> Cartridge needs { std.sys.Fs } fails { LoadError, CartridgeError, std.sys.IoError } {
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail LoadError.Unreadable
+        },
+    }
+    let cart = load_cartridge_bytes(path, move bytes)?
+    let expected = cart_battery_bytes(cart).len()
+    if expected > 0 {
+        if load_sav_if_present(cart.save_path, expected)? is Option.Some(saved) {
+            cart_load_battery(mut cart, move saved)
+        }
+    }
+    cart
+}
+
+priv fn load_error_message(err: LoadError) -> str {
+    match err {
+        LoadError.Unreadable => "ROM file cannot be read",
+        LoadError.BadExtension => "ROM must be a .md, .bin, .gen, or .zip file",
+        LoadError.ZipEmpty => "ZIP archive contains no supported .md, .bin, or .gen ROM",
+        LoadError.ZipMultiple => "ZIP archive must contain exactly one supported ROM image",
+        LoadError.ZipInvalid => "ZIP archive is truncated, corrupt, or uses an unsupported compression method",
+        LoadError.Cartridge => "cartridge image is invalid",
+    }
+}

@@ -1,0 +1,376 @@
+namespace genesis
+
+/// I2C EEPROM chip kinds required by Phase 1, plus the X24C01 7-bit variant.
+@derive(Copy, Eq, Show)
+priv enum EepromKind {
+    X24C01
+    C01
+    C02
+    C04
+    C08
+    C16
+    C64
+}
+
+@derive(Copy, Eq, Show)
+priv enum I2cState {
+    StandBy
+    WaitStop
+    DeviceAddress
+    WordAddress7
+    WordAddressHigh
+    WordAddressLow
+    WriteData
+    ReadData
+}
+
+/// Serial I2C EEPROM with SDA/SCL line state and storage.
+priv struct Eeprom {
+    pub kind: EepromKind
+    pub data: Vec<u8>
+    pub dirty: bool
+    sda: bool
+    scl: bool
+    old_sda: bool
+    old_scl: bool
+    cycles: u8
+    reading: bool
+    device_address: u16
+    word_address: u16
+    buffer: u8
+    state: I2cState
+}
+
+priv fn eeprom_size(kind: EepromKind) -> u64 {
+    match kind {
+        EepromKind.X24C01 => 128,
+        EepromKind.C01 => 128,
+        EepromKind.C02 => 256,
+        EepromKind.C04 => 512,
+        EepromKind.C08 => 1024,
+        EepromKind.C16 => 2048,
+        EepromKind.C64 => 8192,
+    }
+}
+
+priv fn eeprom_address_bits(kind: EepromKind) -> u8 {
+    match kind {
+        EepromKind.X24C01 => 7,
+        EepromKind.C64 => 16,
+        EepromKind.C01 => 8,
+        EepromKind.C02 => 8,
+        EepromKind.C04 => 8,
+        EepromKind.C08 => 8,
+        EepromKind.C16 => 8,
+    }
+}
+
+priv fn eeprom_size_mask(kind: EepromKind) -> u16 {
+    (eeprom_size(kind) - 1).to_u16()
+}
+
+priv fn eeprom_page_mask(kind: EepromKind) -> u16 {
+    match kind {
+        EepromKind.X24C01 => 0x03,
+        EepromKind.C01 => 0x07,
+        EepromKind.C02 => 0x07,
+        EepromKind.C04 => 0x0F,
+        EepromKind.C08 => 0x0F,
+        EepromKind.C16 => 0x0F,
+        EepromKind.C64 => 0x1F,
+    }
+}
+
+/// Create an erased EEPROM (`0xFF` fill) of the requested kind.
+priv fn eeprom_new(kind: EepromKind) -> Eeprom {
+    Eeprom {
+        kind
+        data: Vec.filled(eeprom_size(kind), 0xFFu8)
+        dirty: false
+        sda: true
+        scl: true
+        old_sda: true
+        old_scl: true
+        cycles: 0
+        reading: false
+        device_address: 0
+        word_address: 0
+        buffer: 0
+        state: I2cState.StandBy
+    }
+}
+
+priv fn eeprom_index(eeprom: Eeprom) -> u64 {
+    let addr = (eeprom.device_address | eeprom.word_address) & eeprom_size_mask(eeprom.kind)
+    addr.to_u64()
+}
+
+priv fn eeprom_detect_start(mut eeprom: Eeprom) {
+    if eeprom.old_scl && eeprom.scl && eeprom.old_sda && !(eeprom.sda) {
+        eeprom.cycles = 0
+        if eeprom_address_bits(eeprom.kind) == 7 {
+            eeprom.word_address = 0
+            eeprom.state = I2cState.WordAddress7
+        } else {
+            eeprom.device_address = 0
+            eeprom.state = I2cState.DeviceAddress
+        }
+    }
+}
+
+priv fn eeprom_detect_stop(mut eeprom: Eeprom) {
+    if eeprom.old_scl && eeprom.scl && !(eeprom.old_sda) && eeprom.sda {
+        eeprom.state = I2cState.StandBy
+    }
+}
+
+priv fn eeprom_shift_device(mut eeprom: Eeprom) {
+    let bits = eeprom_address_bits(eeprom.kind)
+    if bits < 16 {
+        eeprom.device_address = eeprom.device_address << bits
+    }
+}
+
+/// Drive SDA/SCL and advance the I2C state machine by one line update.
+priv fn eeprom_set_lines(mut eeprom: Eeprom, sda: bool, scl: bool) {
+    eeprom.sda = sda
+    eeprom.scl = scl
+    match eeprom.state {
+        I2cState.StandBy => {
+            eeprom_detect_start(mut eeprom)
+        },
+        I2cState.WaitStop => {
+            eeprom_detect_stop(mut eeprom)
+        },
+        I2cState.WordAddress7 => {
+            eeprom_detect_start(mut eeprom)
+            eeprom_detect_stop(mut eeprom)
+            if eeprom.old_scl && !(eeprom.scl) {
+                if eeprom.cycles < 9 {
+                    eeprom.cycles += 1
+                } else {
+                    eeprom.cycles = 1
+                    if eeprom.reading {
+                        eeprom.state = I2cState.ReadData
+                    } else {
+                        eeprom.state = I2cState.WriteData
+                    }
+                    eeprom.buffer = 0
+                }
+            } else if !(eeprom.old_scl) && eeprom.scl {
+                if eeprom.cycles < 8 {
+                    let bit = if eeprom.sda {
+                        1u16
+                    } else {
+                        0u16
+                    }
+                    eeprom.word_address = eeprom.word_address | (bit << (7 - eeprom.cycles))
+                } else if eeprom.cycles == 8 {
+                    eeprom.reading = eeprom.sda
+                }
+            }
+        },
+        I2cState.DeviceAddress => {
+            eeprom_detect_start(mut eeprom)
+            eeprom_detect_stop(mut eeprom)
+            if eeprom.old_scl && !(eeprom.scl) {
+                if eeprom.cycles < 9 {
+                    eeprom.cycles += 1
+                } else {
+                    eeprom_shift_device(mut eeprom)
+                    eeprom.cycles = 1
+                    if eeprom.reading {
+                        eeprom.state = I2cState.ReadData
+                    } else {
+                        eeprom.word_address = 0
+                        if eeprom_address_bits(eeprom.kind) == 16 {
+                            eeprom.state = I2cState.WordAddressHigh
+                        } else {
+                            eeprom.state = I2cState.WordAddressLow
+                        }
+                    }
+                }
+            } else if !(eeprom.old_scl) && eeprom.scl {
+                if eeprom.cycles > 4 && eeprom.cycles < 8 {
+                    let bit = if eeprom.sda {
+                        1u16
+                    } else {
+                        0u16
+                    }
+                    eeprom.device_address = eeprom.device_address | (bit << (7 - eeprom.cycles))
+                } else if eeprom.cycles == 8 {
+                    eeprom.reading = eeprom.sda
+                }
+            }
+        },
+        I2cState.WordAddressHigh => {
+            eeprom_detect_start(mut eeprom)
+            eeprom_detect_stop(mut eeprom)
+            if eeprom.old_scl && !(eeprom.scl) {
+                if eeprom.cycles < 9 {
+                    eeprom.cycles += 1
+                } else {
+                    eeprom.cycles = 1
+                    eeprom.state = I2cState.WordAddressLow
+                }
+            } else if !(eeprom.old_scl) && eeprom.scl {
+                if eeprom.cycles < 9 {
+                    let mask = eeprom_size_mask(eeprom.kind)
+                    if mask < (1u16 << (16 - eeprom.cycles)) {
+                        eeprom.device_address = eeprom.device_address >> 1
+                    } else {
+                        let bit = if eeprom.sda {
+                            1u16
+                        } else {
+                            0u16
+                        }
+                        eeprom.word_address = eeprom.word_address | (bit << (16 - eeprom.cycles))
+                    }
+                }
+            }
+        },
+        I2cState.WordAddressLow => {
+            eeprom_detect_start(mut eeprom)
+            eeprom_detect_stop(mut eeprom)
+            if eeprom.old_scl && !(eeprom.scl) {
+                if eeprom.cycles < 9 {
+                    eeprom.cycles += 1
+                } else {
+                    eeprom.cycles = 1
+                    eeprom.state = I2cState.WriteData
+                    eeprom.buffer = 0
+                }
+            } else if !(eeprom.old_scl) && eeprom.scl {
+                if eeprom.cycles < 9 {
+                    let mask = eeprom_size_mask(eeprom.kind)
+                    if mask < (1u16 << (8 - eeprom.cycles)) {
+                        eeprom.device_address = eeprom.device_address >> 1
+                    } else {
+                        let bit = if eeprom.sda {
+                            1u16
+                        } else {
+                            0u16
+                        }
+                        eeprom.word_address = eeprom.word_address | (bit << (8 - eeprom.cycles))
+                    }
+                }
+            }
+        },
+        I2cState.ReadData => {
+            eeprom_detect_start(mut eeprom)
+            eeprom_detect_stop(mut eeprom)
+            if eeprom.old_scl && !(eeprom.scl) {
+                if eeprom.cycles < 9 {
+                    eeprom.cycles += 1
+                } else {
+                    eeprom.cycles = 1
+                }
+            } else if !(eeprom.old_scl) && eeprom.scl {
+                if eeprom.cycles == 9 {
+                    if eeprom.sda {
+                        eeprom.state = I2cState.WaitStop
+                    } else {
+                        eeprom.word_address = (eeprom.word_address + 1) & eeprom_size_mask(eeprom.kind)
+                    }
+                }
+            }
+        },
+        I2cState.WriteData => {
+            eeprom_detect_start(mut eeprom)
+            eeprom_detect_stop(mut eeprom)
+            if eeprom.old_scl && !(eeprom.scl) {
+                if eeprom.cycles < 9 {
+                    eeprom.cycles += 1
+                } else {
+                    eeprom.cycles = 1
+                }
+            } else if !(eeprom.old_scl) && eeprom.scl {
+                if eeprom.cycles < 9 {
+                    let bit = if eeprom.sda {
+                        1u8
+                    } else {
+                        0u8
+                    }
+                    eeprom.buffer = eeprom.buffer | (bit << (8 - eeprom.cycles))
+                } else {
+                    let at = eeprom_index(eeprom)
+                    if at < eeprom.data.len() {
+                        let _prev = std.Vec.replace(mut eeprom.data, at, eeprom.buffer) ?? 0
+                        eeprom.dirty = true
+                    }
+                    eeprom.buffer = 0
+                    let page = eeprom_page_mask(eeprom.kind)
+                    eeprom.word_address = (eeprom.word_address & ~page) | ((eeprom.word_address + 1) & page)
+                }
+            }
+        },
+    }
+    eeprom.old_scl = eeprom.scl
+    eeprom.old_sda = eeprom.sda
+}
+
+/// Current SDA level driven by the EEPROM (ACK is low).
+priv fn eeprom_sda_out(eeprom: Eeprom) -> bool {
+    if eeprom.state is I2cState.ReadData {
+        if eeprom.cycles < 9 {
+            let at = eeprom_index(eeprom)
+            if at < eeprom.data.len() {
+                let shift = 8 - eeprom.cycles
+                return ((eeprom.data[at] >> shift) & 1) != 0
+            }
+        }
+        return true
+    }
+    if eeprom.cycles == 9 {
+        return false
+    }
+    eeprom.sda
+}
+
+/// Clock one bit onto the bus: set SDA while SCL is low, then raise SCL, then drop SCL.
+priv fn eeprom_clock_bit(mut eeprom: Eeprom, sda: bool) {
+    eeprom_set_lines(mut eeprom, sda, false)
+    eeprom_set_lines(mut eeprom, sda, true)
+    eeprom_set_lines(mut eeprom, sda, false)
+}
+
+priv fn eeprom_start(mut eeprom: Eeprom) {
+    eeprom_set_lines(mut eeprom, true, true)
+    eeprom_set_lines(mut eeprom, false, true)
+    eeprom_set_lines(mut eeprom, false, false)
+}
+
+priv fn eeprom_stop(mut eeprom: Eeprom) {
+    eeprom_set_lines(mut eeprom, false, false)
+    eeprom_set_lines(mut eeprom, false, true)
+    eeprom_set_lines(mut eeprom, true, true)
+}
+
+priv fn eeprom_write_byte(mut eeprom: Eeprom, value: u8) -> bool {
+    for i in 0..8 {
+        let bit = ((value >> (7 - i).to_u8()) & 1) != 0
+        eeprom_clock_bit(mut eeprom, bit)
+    }
+    eeprom_set_lines(mut eeprom, true, false)
+    eeprom_set_lines(mut eeprom, true, true)
+    let ack = !(eeprom_sda_out(eeprom))
+    eeprom_set_lines(mut eeprom, true, false)
+    ack
+}
+
+priv fn eeprom_read_byte(mut eeprom: Eeprom, ack: bool) -> u8 {
+    let value = 0u8
+    for i in 0..8 {
+        eeprom_set_lines(mut eeprom, true, false)
+        eeprom_set_lines(mut eeprom, true, true)
+        let bit = if eeprom_sda_out(eeprom) {
+            1u8
+        } else {
+            0u8
+        }
+        value = value | (bit << (7 - i).to_u8())
+        eeprom_set_lines(mut eeprom, true, false)
+    }
+    eeprom_clock_bit(mut eeprom, !(ack))
+    value
+}

@@ -1,0 +1,220 @@
+namespace genesis
+
+test "X24C01 7-bit addressing writes and reads a byte over I2C" {
+    let chip = eeprom_new(EepromKind.X24C01)
+    eeprom_start(mut chip)
+    let control = 5u8 << 1
+    assert eeprom_write_byte(mut chip, control)
+    assert eeprom_write_byte(mut chip, 0xA5)
+    eeprom_stop(mut chip)
+
+    eeprom_start(mut chip)
+    let read_ctl = control | 1
+    assert eeprom_write_byte(mut chip, read_ctl)
+    let value = eeprom_read_byte(mut chip, false)
+    eeprom_stop(mut chip)
+    assert value == 0xA5
+}
+
+test "24C02 device address ACK and sequential read" {
+    let chip = eeprom_new(EepromKind.C02)
+    eeprom_start(mut chip)
+    assert eeprom_write_byte(mut chip, 0xA0)
+    assert eeprom_write_byte(mut chip, 0x10)
+    assert eeprom_write_byte(mut chip, 0x11)
+    assert eeprom_write_byte(mut chip, 0x22)
+    eeprom_stop(mut chip)
+
+    eeprom_start(mut chip)
+    assert eeprom_write_byte(mut chip, 0xA0)
+    assert eeprom_write_byte(mut chip, 0x10)
+    eeprom_start(mut chip)
+    assert eeprom_write_byte(mut chip, 0xA1)
+    let first = eeprom_read_byte(mut chip, true)
+    let second = eeprom_read_byte(mut chip, false)
+    eeprom_stop(mut chip)
+    assert first == 0x11
+    assert second == 0x22
+}
+
+test "24C64 16-bit addressing writes and reads a byte" {
+    let chip = eeprom_new(EepromKind.C64)
+    eeprom_start(mut chip)
+    assert eeprom_write_byte(mut chip, 0xA0)
+    assert eeprom_write_byte(mut chip, 0x01)
+    assert eeprom_write_byte(mut chip, 0x23)
+    assert eeprom_write_byte(mut chip, 0x5A)
+    eeprom_stop(mut chip)
+
+    eeprom_start(mut chip)
+    assert eeprom_write_byte(mut chip, 0xA0)
+    assert eeprom_write_byte(mut chip, 0x01)
+    assert eeprom_write_byte(mut chip, 0x23)
+    eeprom_start(mut chip)
+    assert eeprom_write_byte(mut chip, 0xA1)
+    let value = eeprom_read_byte(mut chip, false)
+    eeprom_stop(mut chip)
+    assert value == 0x5A
+}
+
+test "EEPROM START and STOP return the chip to standby" {
+    let chip = eeprom_new(EepromKind.C02)
+    eeprom_start(mut chip)
+    assert chip.state is I2cState.DeviceAddress
+    eeprom_stop(mut chip)
+    assert chip.state is I2cState.StandBy
+}
+
+priv fn cart_eeprom_lines(mut cart: Cartridge, sda: bool, scl: bool) {
+    let value = (if sda {
+        1u8
+    } else {
+        0u8
+    }) | (if scl {
+        2u8
+    } else {
+        0u8
+    })
+    cart_write8(mut cart, 0x200001, value)
+}
+
+priv fn cart_eeprom_clock(mut cart: Cartridge, sda: bool) {
+    cart_eeprom_lines(mut cart, sda, false)
+    cart_eeprom_lines(mut cart, sda, true)
+    cart_eeprom_lines(mut cart, sda, false)
+}
+
+priv fn cart_eeprom_start(mut cart: Cartridge) {
+    cart_eeprom_lines(mut cart, true, true)
+    cart_eeprom_lines(mut cart, false, true)
+    cart_eeprom_lines(mut cart, false, false)
+}
+
+priv fn cart_eeprom_stop(mut cart: Cartridge) {
+    cart_eeprom_lines(mut cart, false, false)
+    cart_eeprom_lines(mut cart, false, true)
+    cart_eeprom_lines(mut cart, true, true)
+}
+
+priv fn cart_eeprom_write_byte(mut cart: Cartridge, value: u8) -> bool {
+    for i in 0..8 {
+        let bit = ((value >> (7 - i).to_u8()) & 1) != 0
+        cart_eeprom_clock(mut cart, bit)
+    }
+    cart_eeprom_lines(mut cart, true, false)
+    cart_eeprom_lines(mut cart, true, true)
+    let ack = (cart_read8(cart, 0x200001) & 1) == 0
+    cart_eeprom_lines(mut cart, true, false)
+    ack
+}
+
+priv fn cart_eeprom_read_byte(mut cart: Cartridge, ack: bool) -> u8 {
+    let value = 0u8
+    for i in 0..8 {
+        cart_eeprom_lines(mut cart, true, false)
+        cart_eeprom_lines(mut cart, true, true)
+        let bit = cart_read8(cart, 0x200001) & 1
+        value = value | (bit << (7 - i).to_u8())
+        cart_eeprom_lines(mut cart, true, false)
+    }
+    cart_eeprom_clock(mut cart, !(ack))
+    value
+}
+
+test "cartridge EEPROM bus uses Sega SDA/SCL wiring" {
+    let rom = synthetic_rom_sized(0x200000)?
+    write_sram_header(mut rom, 0xE8, 0x40, 0x200001, 0x200001)?
+    let cart = cartridge_from_rom(move rom)?
+    assert cart.eeprom is Option.Some(_)
+    if cart.eeprom is Option.Some(chip) {
+        assert chip.kind is EepromKind.X24C01
+    }
+    let control = 5u8 << 1
+    cart_eeprom_start(mut cart)
+    assert cart_eeprom_write_byte(mut cart, control)
+    assert cart_eeprom_write_byte(mut cart, 0xA5)
+    cart_eeprom_stop(mut cart)
+    cart_eeprom_start(mut cart)
+    assert cart_eeprom_write_byte(mut cart, control | 1)
+    let value = cart_eeprom_read_byte(mut cart, false)
+    cart_eeprom_stop(mut cart)
+    assert value == 0xA5
+}
+
+test "EEPROM header window selects 24C02 and 24C64 sizes" {
+    let c02 = synthetic_rom_sized(0x200000)?
+    write_sram_header(mut c02, 0xE8, 0x40, 0x200000, 0x2000FF)?
+    let cart02 = cartridge_from_rom(move c02)?
+    assert cart02.eeprom is Option.Some(_)
+    if cart02.eeprom is Option.Some(chip02) {
+        assert chip02.kind is EepromKind.C02
+        assert chip02.data.len() == 256
+    }
+
+    let c64 = synthetic_rom_sized(0x200000)?
+    write_sram_header(mut c64, 0xE8, 0x40, 0x200000, 0x201FFF)?
+    let cart64 = cartridge_from_rom(move c64)?
+    assert cart64.eeprom is Option.Some(_)
+    if cart64.eeprom is Option.Some(chip64) {
+        assert chip64.kind is EepromKind.C64
+        assert chip64.data.len() == 8192
+    }
+}
+
+test "24C01 24C04 24C08 and 24C16 write and read a byte" {
+    let c01 = eeprom_new(EepromKind.C01)
+    eeprom_start(mut c01)
+    assert eeprom_write_byte(mut c01, 0xA0)
+    assert eeprom_write_byte(mut c01, 0x02)
+    assert eeprom_write_byte(mut c01, 0xC1)
+    eeprom_stop(mut c01)
+    eeprom_start(mut c01)
+    assert eeprom_write_byte(mut c01, 0xA0)
+    assert eeprom_write_byte(mut c01, 0x02)
+    eeprom_start(mut c01)
+    assert eeprom_write_byte(mut c01, 0xA1)
+    assert eeprom_read_byte(mut c01, false) == 0xC1
+    eeprom_stop(mut c01)
+
+    let c04 = eeprom_new(EepromKind.C04)
+    eeprom_start(mut c04)
+    assert eeprom_write_byte(mut c04, 0xA0)
+    assert eeprom_write_byte(mut c04, 0x04)
+    assert eeprom_write_byte(mut c04, 0xC4)
+    eeprom_stop(mut c04)
+    eeprom_start(mut c04)
+    assert eeprom_write_byte(mut c04, 0xA0)
+    assert eeprom_write_byte(mut c04, 0x04)
+    eeprom_start(mut c04)
+    assert eeprom_write_byte(mut c04, 0xA1)
+    assert eeprom_read_byte(mut c04, false) == 0xC4
+    eeprom_stop(mut c04)
+
+    let c08 = eeprom_new(EepromKind.C08)
+    eeprom_start(mut c08)
+    assert eeprom_write_byte(mut c08, 0xA0)
+    assert eeprom_write_byte(mut c08, 0x08)
+    assert eeprom_write_byte(mut c08, 0xC8)
+    eeprom_stop(mut c08)
+    eeprom_start(mut c08)
+    assert eeprom_write_byte(mut c08, 0xA0)
+    assert eeprom_write_byte(mut c08, 0x08)
+    eeprom_start(mut c08)
+    assert eeprom_write_byte(mut c08, 0xA1)
+    assert eeprom_read_byte(mut c08, false) == 0xC8
+    eeprom_stop(mut c08)
+
+    let c16 = eeprom_new(EepromKind.C16)
+    eeprom_start(mut c16)
+    assert eeprom_write_byte(mut c16, 0xA0)
+    assert eeprom_write_byte(mut c16, 0x10)
+    assert eeprom_write_byte(mut c16, 0xD6)
+    eeprom_stop(mut c16)
+    eeprom_start(mut c16)
+    assert eeprom_write_byte(mut c16, 0xA0)
+    assert eeprom_write_byte(mut c16, 0x10)
+    eeprom_start(mut c16)
+    assert eeprom_write_byte(mut c16, 0xA1)
+    assert eeprom_read_byte(mut c16, false) == 0xD6
+    eeprom_stop(mut c16)
+}

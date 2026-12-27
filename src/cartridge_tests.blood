@@ -1,0 +1,153 @@
+namespace genesis
+
+priv fn poke_rom(mut rom: Vec<u8>, at: u64, value: u8) fails { std.NotFound } {
+    let _prev = std.Vec.replace(mut rom, at, value)?
+}
+
+test "flat ROM reads preserve big-endian byte word and long alignment" {
+    let rom = synthetic_rom_sized(1024)?
+    poke_rom(mut rom, 0x200, 0x12)?
+    poke_rom(mut rom, 0x201, 0x34)?
+    poke_rom(mut rom, 0x202, 0x56)?
+    poke_rom(mut rom, 0x203, 0x78)?
+    let cart = cartridge_from_rom(move rom)?
+    assert cart.mapper is MapperKind.Flat
+    assert cart_read8(cart, 0x200) == 0x12
+    assert cart_read8(cart, 0x201) == 0x34
+    assert cart_read16(cart, 0x200) == 0x1234
+    assert cart_read16(cart, 0x202) == 0x5678
+    assert cart_read32(cart, 0x200) == 0x12345678
+}
+
+test "odd-byte SRAM stores data on odd addresses only" {
+    let rom = synthetic_rom_sized(0x200000)?
+    write_sram_header(mut rom, 0xF8, 0x20, 0x200001, 0x2000FF)?
+    poke_rom(mut rom, 0x100, 'S')?
+    let cart = cartridge_from_rom(move rom)?
+    assert cart.sram_lanes is SramLanes.Odd
+    cart_write8(mut cart, 0x200001, 0xAB)
+    cart_write8(mut cart, 0x200000, 0xCD)
+    assert cart_read8(cart, 0x200001) == 0xAB
+    assert cart_read8(cart, 0x200003) == 0xFF
+}
+
+test "even-byte SRAM stores data on even addresses only" {
+    let rom = synthetic_rom_sized(0x200000)?
+    write_sram_header(mut rom, 0xF0, 0x20, 0x200000, 0x2000FE)?
+    let cart = cartridge_from_rom(move rom)?
+    assert cart.sram_lanes is SramLanes.Even
+    cart_write8(mut cart, 0x200000, 0x5A)
+    cart_write8(mut cart, 0x200001, 0xA5)
+    assert cart_read8(cart, 0x200000) == 0x5A
+}
+
+test "16-bit SRAM accepts consecutive even and odd bytes" {
+    let rom = synthetic_rom_sized(0x200000)?
+    write_sram_header(mut rom, 0xE0, 0x20, 0x200000, 0x2000FF)?
+    let cart = cartridge_from_rom(move rom)?
+    assert cart.sram_lanes is SramLanes.Word
+    cart_write16(mut cart, 0x200000, 0xBEEF)
+    assert cart_read16(cart, 0x200000) == 0xBEEF
+    assert cart_read8(cart, 0x200000) == 0xBE
+    assert cart_read8(cart, 0x200001) == 0xEF
+}
+
+test "A130F1 enables and locks SRAM on ROMs larger than 2 MB" {
+    let rom = synthetic_rom_sized(0x300000)?
+    write_sram_header(mut rom, 0xF8, 0x20, 0x200001, 0x2000FF)?
+    poke_rom(mut rom, 0x200001, 0x91)?
+    let cart = cartridge_from_rom(move rom)?
+    assert cart.mapper is MapperKind.SramBank
+    assert !(cart.sram_enabled)
+    assert cart_read8(cart, 0x200001) == 0x91
+    cart_write8(mut cart, 0xA130F1, 0x01)
+    assert cart.sram_enabled
+    cart_write8(mut cart, 0x200001, 0x44)
+    assert cart_read8(cart, 0x200001) == 0x44
+    cart_write8(mut cart, 0xA130F1, 0x03)
+    assert cart.sram_locked
+    cart_write8(mut cart, 0x200001, 0x55)
+    assert cart_read8(cart, 0x200001) == 0x44
+    cart_write8(mut cart, 0xA130F1, 0x00)
+    assert !(cart.sram_enabled)
+    assert cart_read8(cart, 0x200001) == 0x91
+}
+
+test "SSF2 mapper switches 512 KB banks through A130F3-A130FF" {
+    let size = 0x500000u64
+    let rom = synthetic_rom_sized(size)?
+    write_bytes(mut rom, 288, pad_field("SUPER STREET FIGHTER2", 48))?
+    for bank in 0..10 {
+        let at = bank * 0x80000
+        poke_rom(mut rom, at, (0xA0 + bank).to_u8())?
+        poke_rom(mut rom, at + 1, bank.to_u8())?
+    }
+    let cart = cartridge_from_rom(move rom)?
+    assert cart.mapper is MapperKind.Ssf2
+    assert cart_read8(cart, 0x080000) == 0xA1
+    cart_write8(mut cart, 0xA130F3, 9)
+    assert cart_read8(cart, 0x080000) == 0xA9
+    assert cart_read8(cart, 0x080001) == 9
+    cart_write8(mut cart, 0xA130F5, 8)
+    assert cart_read8(cart, 0x100000) == 0xA8
+    cart_write8(mut cart, 0xA130F7, 6)
+    assert cart_read8(cart, 0x180000) == 0xA6
+    cart_write8(mut cart, 0xA130F9, 5)
+    assert cart_read8(cart, 0x200000) == 0xA5
+    cart_write8(mut cart, 0xA130FB, 4)
+    assert cart_read8(cart, 0x280000) == 0xA4
+    cart_write8(mut cart, 0xA130FD, 3)
+    assert cart_read8(cart, 0x300000) == 0xA3
+    cart_write8(mut cart, 0xA130FF, 7)
+    assert cart_read8(cart, 0x380000) == 0xA7
+    assert cart_read8(cart, 0x000000) == 0xA0
+    cart_write8(mut cart, 0xA130F2, 1)
+    assert cart_read8(cart, 0x080000) == 0xA9
+}
+
+test "rejects unsupported 32X Pico and SVP cartridges" {
+    let cart32 = synthetic_rom()?
+    write_bytes(mut cart32, HEADER_OFFSET, pad_field("SEGA 32X", 16))?
+    let bad32 = try {
+        cartridge_from_rom(move cart32)?
+        true
+    } catch {
+        CartridgeError.TooSmall => false,
+        CartridgeError.TooLarge => false,
+        CartridgeError.OddSize => false,
+        CartridgeError.BadHeader => false,
+        CartridgeError.UnsupportedHardware => false,
+        CartridgeError.InterleavedSmd => false,
+    }
+    assert bad32 == false
+
+    let pico = synthetic_rom()?
+    write_bytes(mut pico, HEADER_OFFSET, pad_field("SEGA PICO", 16))?
+    let bad_pico = try {
+        cartridge_from_rom(move pico)?
+        true
+    } catch {
+        CartridgeError.UnsupportedHardware => false,
+        CartridgeError.TooSmall => false,
+        CartridgeError.TooLarge => false,
+        CartridgeError.OddSize => false,
+        CartridgeError.BadHeader => false,
+        CartridgeError.InterleavedSmd => false,
+    }
+    assert bad_pico == false
+
+    let svp = synthetic_rom()?
+    write_bytes(mut svp, 288, pad_field("VIRTUA RACING", 48))?
+    let bad_svp = try {
+        cartridge_from_rom(move svp)?
+        true
+    } catch {
+        CartridgeError.UnsupportedHardware => false,
+        CartridgeError.TooSmall => false,
+        CartridgeError.TooLarge => false,
+        CartridgeError.OddSize => false,
+        CartridgeError.BadHeader => false,
+        CartridgeError.InterleavedSmd => false,
+    }
+    assert bad_svp == false
+}

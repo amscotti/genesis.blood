@@ -1,0 +1,292 @@
+namespace genesis
+
+@derive(Copy, Eq, Show)
+priv enum ZipError {
+    Truncated
+    Malformed
+    Unsupported
+    CrcMismatch
+    TooLarge
+}
+
+priv const ZIP_MAX_ROM: u64 = 33_554_432
+
+priv fn zip_u16_le(data: [u8], at: u64) -> u16 fails { ZipError } {
+    if at + 2 > data.len() {
+        fail ZipError.Truncated
+    }
+    data[at].to_u16() | (data[at + 1].to_u16() << 8)
+}
+
+priv fn zip_u32_le(data: [u8], at: u64) -> u32 fails { ZipError } {
+    if at + 4 > data.len() {
+        fail ZipError.Truncated
+    }
+    data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16) | (data[at + 3].to_u32() << 24)
+}
+
+priv fn zip_name_at(data: [u8], at: u64, len: u64) -> str fails { ZipError, std.Malformed } {
+    if at + len > data.len() {
+        fail ZipError.Truncated
+    }
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0..len {
+        out.push_byte(data[at + i])
+    }
+    out.to_str()?
+}
+
+priv fn zip_find_eocd(data: [u8]) -> u64 fails { ZipError } {
+    if data.len() < 22 {
+        fail ZipError.Truncated
+    }
+    let max_back = if data.len() > 65_557 {
+        65_557
+    } else {
+        data.len()
+    }
+    loop (i: u64 = 0) {
+        if i + 22 > max_back {
+            break
+        }
+        let at = data.len() - 22 - i
+        if data[at] == 0x50 && data[at + 1] == 0x4B && data[at + 2] == 0x05 && data[at + 3] == 0x06 {
+            return at
+        }
+        continue(i + 1)
+    }
+    fail ZipError.Malformed
+}
+
+priv fn zip_supported_rom_name(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.ends_with("/") {
+        return false
+    }
+    lower.ends_with(".md") || lower.ends_with(".bin") || lower.ends_with(".gen")
+}
+
+priv fn zip_is_smd_name(name: str) -> bool {
+    std.text.ascii_lower_str(name).ends_with(".smd")
+}
+
+priv struct ZipRom {
+    pub name: str
+    pub bytes: Vec<u8>
+}
+
+/// Extract the single supported ROM image from a ZIP archive.
+priv fn zip_extract_rom(data: [u8]) -> ZipRom fails { ZipError, std.Malformed } {
+    let eocd = zip_find_eocd(data)?
+    let entries = zip_u16_le(data, eocd + 10)?
+    let cd_size = zip_u32_le(data, eocd + 12)?
+    let cd_off = zip_u32_le(data, eocd + 16)?
+    if cd_off.to_u64() + cd_size.to_u64() > data.len() {
+        fail ZipError.Truncated
+    }
+    let found = 0u64
+    let chosen_name = ""
+    let chosen = Vec.new<u8>()
+    let saw_smd = false
+    let cursor = cd_off.to_u64()
+    for _i in 0..entries.to_u64() {
+        if cursor + 46 > data.len() {
+            fail ZipError.Truncated
+        }
+        if !(data[cursor] == 0x50 && data[cursor + 1] == 0x4B && data[cursor + 2] == 0x01 && data[cursor + 3] == 0x02) {
+            fail ZipError.Malformed
+        }
+        let flags = zip_u16_le(data, cursor + 8)?
+        let method = zip_u16_le(data, cursor + 10)?
+        let crc = zip_u32_le(data, cursor + 16)?
+        let comp_size = zip_u32_le(data, cursor + 20)?
+        let uncomp_size = zip_u32_le(data, cursor + 24)?
+        let name_len = zip_u16_le(data, cursor + 28)?
+        let extra_len = zip_u16_le(data, cursor + 30)?
+        let comment_len = zip_u16_le(data, cursor + 32)?
+        let local_off = zip_u32_le(data, cursor + 42)?
+        let name = zip_name_at(data, cursor + 46, name_len.to_u64())?
+        cursor = cursor + 46 + name_len.to_u64() + extra_len.to_u64() + comment_len.to_u64()
+        if zip_is_smd_name(name) {
+            saw_smd = true
+        }
+        if !(zip_supported_rom_name(name)) {
+            continue
+        }
+        if (flags & 1) != 0 {
+            fail ZipError.Unsupported
+        }
+        if uncomp_size.to_u64() > ZIP_MAX_ROM {
+            fail ZipError.TooLarge
+        }
+        let local = local_off.to_u64()
+        if local + 30 > data.len() {
+            fail ZipError.Truncated
+        }
+        if !(data[local] == 0x50 && data[local + 1] == 0x4B && data[local + 2] == 0x03 && data[local + 3] == 0x04) {
+            fail ZipError.Malformed
+        }
+        let local_name_len = zip_u16_le(data, local + 26)?
+        let local_extra_len = zip_u16_le(data, local + 28)?
+        let payload_at = local + 30 + local_name_len.to_u64() + local_extra_len.to_u64()
+        if payload_at + comp_size.to_u64() > data.len() {
+            fail ZipError.Truncated
+        }
+        let payload = data[payload_at..payload_at + comp_size.to_u64()]
+        let plain = if method == 0 {
+            let out = Vec.with_capacity<u8>(payload.len())
+            for b in payload {
+                out.push(b)
+            }
+            out
+        } else if method == 8 {
+            try {
+                std.compress.deflate.inflate_raw(payload, ZIP_MAX_ROM)?
+            } catch {
+                std.compress.deflate.Error.Malformed => {
+                    fail ZipError.Malformed
+                },
+                std.compress.deflate.Error.Truncated => {
+                    fail ZipError.Truncated
+                },
+                std.compress.deflate.Error.OutputTooLarge => {
+                    fail ZipError.TooLarge
+                },
+                std.compress.deflate.Error.ChecksumMismatch => {
+                    fail ZipError.CrcMismatch
+                },
+                std.compress.deflate.Error.BlockLimit => {
+                    fail ZipError.Malformed
+                },
+                std.compress.deflate.Error.UnsupportedDictionary => {
+                    fail ZipError.Unsupported
+                },
+            }
+        } else {
+            fail ZipError.Unsupported
+        }
+        if plain.len() != uncomp_size.to_u64() {
+            fail ZipError.Malformed
+        }
+        if std.hash.crc32(plain.view_of()) != crc {
+            fail ZipError.CrcMismatch
+        }
+        found += 1
+        chosen_name = name
+        chosen = plain
+    }
+    if saw_smd && found == 0 {
+        fail ZipError.Unsupported
+    }
+    if found == 0 {
+        fail ZipError.Malformed
+    }
+    if found > 1 {
+        fail ZipError.Unsupported
+    }
+    ZipRom { name: chosen_name, bytes: chosen }
+}
+
+priv fn zip_push_u16_le(mut out: Vec<u8>, value: u16) {
+    out.push(value.to_u8())
+    out.push((value >> 8).to_u8())
+}
+
+priv fn zip_push_u32_le(mut out: Vec<u8>, value: u32) {
+    out.push(value.to_u8())
+    out.push((value >> 8).to_u8())
+    out.push((value >> 16).to_u8())
+    out.push((value >> 24).to_u8())
+}
+
+priv fn zip_push_name(mut out: Vec<u8>, name: str) {
+    for i in 0..name.len() {
+        out.push(name.byte(i))
+    }
+}
+
+/// Build a stored or deflated ZIP with one or more named entries, for unit tests.
+priv fn zip_build(names: [str], payloads: [Vec<u8>], deflate: bool) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let offsets = Vec.new<u32>()
+    let crcs = Vec.new<u32>()
+    let comp_sizes = Vec.new<u32>()
+    let plains = Vec.new<u32>()
+    let bodies = Vec.new<Vec<u8>>()
+    for i in 0..names.len() {
+        let plain = payloads[i].clone()
+        let body = if deflate {
+            std.compress.deflate.deflate(plain.view_of())
+        } else {
+            plain.clone()
+        }
+        offsets.push(out.len().to_u32())
+        crcs.push(std.hash.crc32(plain.view_of()))
+        comp_sizes.push(body.len().to_u32())
+        plains.push(plain.len().to_u32())
+        bodies.push(body.clone())
+        out.push(0x50)
+        out.push(0x4B)
+        out.push(0x03)
+        out.push(0x04)
+        zip_push_u16_le(mut out, 20)
+        zip_push_u16_le(mut out, 0)
+        zip_push_u16_le(mut out, if deflate {
+            8
+        } else {
+            0
+        })
+        zip_push_u16_le(mut out, 0)
+        zip_push_u16_le(mut out, 0)
+        zip_push_u32_le(mut out, crcs[i])
+        zip_push_u32_le(mut out, comp_sizes[i])
+        zip_push_u32_le(mut out, plains[i])
+        zip_push_u16_le(mut out, names[i].len().to_u16())
+        zip_push_u16_le(mut out, 0)
+        zip_push_name(mut out, names[i])
+        for b in body {
+            out.push(b)
+        }
+    }
+    let cd_off = out.len().to_u32()
+    for i in 0..names.len() {
+        out.push(0x50)
+        out.push(0x4B)
+        out.push(0x01)
+        out.push(0x02)
+        zip_push_u16_le(mut out, 20)
+        zip_push_u16_le(mut out, 20)
+        zip_push_u16_le(mut out, 0)
+        zip_push_u16_le(mut out, if deflate {
+            8
+        } else {
+            0
+        })
+        zip_push_u16_le(mut out, 0)
+        zip_push_u16_le(mut out, 0)
+        zip_push_u32_le(mut out, crcs[i])
+        zip_push_u32_le(mut out, comp_sizes[i])
+        zip_push_u32_le(mut out, plains[i])
+        zip_push_u16_le(mut out, names[i].len().to_u16())
+        zip_push_u16_le(mut out, 0)
+        zip_push_u16_le(mut out, 0)
+        zip_push_u16_le(mut out, 0)
+        zip_push_u16_le(mut out, 0)
+        zip_push_u32_le(mut out, 0)
+        zip_push_u32_le(mut out, offsets[i])
+        zip_push_name(mut out, names[i])
+    }
+    let cd_size = out.len().to_u32() - cd_off
+    out.push(0x50)
+    out.push(0x4B)
+    out.push(0x05)
+    out.push(0x06)
+    zip_push_u16_le(mut out, 0)
+    zip_push_u16_le(mut out, 0)
+    zip_push_u16_le(mut out, names.len().to_u16())
+    zip_push_u16_le(mut out, names.len().to_u16())
+    zip_push_u32_le(mut out, cd_size)
+    zip_push_u32_le(mut out, cd_off)
+    zip_push_u16_le(mut out, 0)
+    out
+}
