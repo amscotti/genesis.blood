@@ -1,0 +1,966 @@
+namespace genesis
+
+priv const VDP_VRAM_SIZE: u64 = 65_536
+priv const VDP_CRAM_WORDS: u64 = 64
+priv const VDP_VSRAM_SIZE: u64 = 128
+priv const VDP_SAT_SIZE: u64 = 1_024
+priv const MCYCLES_PER_LINE: u32 = 3_420
+priv const VINT_H32: u32 = 770
+priv const VINT_H40: u32 = 788
+priv const HBLANK_H32_START: u32 = 280
+priv const HBLANK_H32_END: u32 = 860
+priv const HBLANK_H40_START: u32 = 228
+priv const HBLANK_H40_END: u32 = 872
+
+@derive(Copy, Eq, Show)
+priv enum DmaKind {
+    BusCramVsram
+    BusVram
+    Fill
+    Copy
+}
+
+@derive(Copy, Eq, Show)
+priv struct SpriteObj {
+    attr: u16
+    xpos: u16
+    ypos: u16
+    size: u8
+}
+
+@derive(Copy, Eq, Show)
+priv struct WindowClip {
+    left: u16
+    right: u16
+    enable: bool
+}
+
+/// YM7101 register file, VRAM/CRAM/VSRAM, FIFO, DMA, and scanline state.
+priv struct Vdp {
+    vram: Vec<u8>
+    cram: Vec<u16>
+    vsram: Vec<u8>
+    sat: Vec<u8>
+    regs: Vec<u8>
+    fifo: Vec<u16>
+    fifo_cycles: Vec<u32>
+    fifo_idx: u64
+    fifo_byte_access: bool
+    addr: u16
+    addr_latch: u16
+    code: u8
+    pending: bool
+    status: u16
+    dma_length: u32
+    dma_end: u32
+    dma_kind: DmaKind
+    dma_src: u16
+    dmafill: bool
+    cached_write: i32
+    hint_pending: bool
+    vint_pending: bool
+    irq_delay: bool
+    h_counter: u8
+    v_counter: u16
+    vc_max: u16
+    lines_per_frame: u16
+    viewport_w: u16
+    viewport_h: u16
+    pal: bool
+    odd_frame: bool
+    interlaced: bool
+    im2: bool
+    ntab: u16
+    ntbb: u16
+    ntwb: u16
+    satb: u16
+    hscb: u16
+    sat_base_mask: u16
+    sat_addr_mask: u16
+    hscroll_mask: u8
+    playfield_shift: u8
+    playfield_col_mask: u8
+    playfield_row_mask: u16
+    border: u8
+    max_sprite_pixels: u16
+    vint_cycle: u32
+    hblank_start: u32
+    hblank_end: u32
+    hvc_latch: u32
+    spr_ovr: bool
+    spr_col: bool
+    clip_a: WindowClip
+    clip_w: WindowClip
+    obj0: Vec<SpriteObj>
+    obj1: Vec<SpriteObj>
+    obj_count0: u8
+    obj_count1: u8
+    linebuf_b: Vec<u8>
+    linebuf_a: Vec<u8>
+    framebuffer: Vec<u8>
+    mcycles_vdp: u32
+    master: u32
+    stall_until: u32
+    fifo_stalled: bool
+    rendered_line: i32
+}
+
+priv fn vdp_u8(value: u16) -> u8 {
+    (value & 0xFF).to_u8()
+}
+
+priv fn vdp_new(pal: bool) -> Vdp {
+    let lines = if pal { 313u16 } else { 262u16 }
+    let vc = if pal { 0x102u16 } else { 0xEAu16 }
+    Vdp {
+        vram: Vec.filled(VDP_VRAM_SIZE, 0u8)
+        cram: Vec.filled(VDP_CRAM_WORDS, 0u16)
+        vsram: Vec.filled(VDP_VSRAM_SIZE, 0u8)
+        sat: Vec.filled(VDP_SAT_SIZE, 0u8)
+        regs: Vec.filled(32, 0u8)
+        fifo: Vec.filled(4, 0u16)
+        fifo_cycles: Vec.filled(4, 0u32)
+        fifo_idx: 0
+        fifo_byte_access: true
+        addr: 0
+        addr_latch: 0
+        code: 0
+        pending: false
+        status: if pal { 1u16 } else { 0u16 }
+        dma_length: 0
+        dma_end: 0
+        dma_kind: DmaKind.BusVram
+        dma_src: 0
+        dmafill: false
+        cached_write: -1
+        hint_pending: false
+        vint_pending: false
+        irq_delay: false
+        h_counter: 0xFF
+        v_counter: 192
+        vc_max: vc
+        lines_per_frame: lines
+        viewport_w: 256
+        viewport_h: 192
+        pal
+        odd_frame: false
+        interlaced: false
+        im2: false
+        ntab: 0
+        ntbb: 0
+        ntwb: 0
+        satb: 0
+        hscb: 0
+        sat_base_mask: 0xFE00
+        sat_addr_mask: 0x01FF
+        hscroll_mask: 0
+        playfield_shift: 6
+        playfield_col_mask: 0x0F
+        playfield_row_mask: 0x0FF
+        border: 0
+        max_sprite_pixels: 256
+        vint_cycle: VINT_H32
+        hblank_start: HBLANK_H32_START
+        hblank_end: HBLANK_H32_END
+        hvc_latch: 0x10000
+        spr_ovr: false
+        spr_col: false
+        clip_a: WindowClip { left: 0, right: 16, enable: true }
+        clip_w: WindowClip { left: 0, right: 0, enable: false }
+        obj0: []
+        obj1: []
+        obj_count0: 0
+        obj_count1: 0
+        linebuf_b: Vec.filled(384, 0u8)
+        linebuf_a: Vec.filled(384, 0u8)
+        framebuffer: Vec.filled(320 * 240 * 3, 0u8)
+        mcycles_vdp: 0
+        master: 0
+        stall_until: 0
+        fifo_stalled: false
+        rendered_line: -1
+    }
+}
+
+priv fn vdp_h40(vdp: Vdp) -> bool {
+    (vdp.regs[12] & 1) != 0
+}
+
+priv fn vdp_mode5(vdp: Vdp) -> bool {
+    (vdp.regs[1] & 4) != 0
+}
+
+priv fn vdp_display_on(vdp: Vdp) -> bool {
+    (vdp.regs[1] & 0x40) != 0
+}
+
+priv fn vdp_vram_byte(vdp: Vdp, addr: u16) -> u8 {
+    vdp.vram[(addr & 0xFFFF).to_u64()]
+}
+
+priv fn vdp_vram_word(vdp: Vdp, addr: u16) -> u16 {
+    let a = (addr & 0xFFFE).to_u64()
+    (vdp.vram[a].to_u16() << 8) | vdp.vram[a + 1].to_u16()
+}
+
+priv fn vdp_vram_set_word(mut vdp: Vdp, addr: u16, value: u16) {
+    let a = (addr & 0xFFFE).to_u64()
+    vdp.vram[a] = (value >> 8).to_u8()
+    vdp.vram[a + 1] = (value & 0xFF).to_u8()
+}
+
+priv fn vdp_sat_word(vdp: Vdp, addr: u16) -> u16 {
+    let a = (addr & 0x3FE).to_u64()
+    (vdp.sat[a].to_u16() << 8) | vdp.sat[a + 1].to_u16()
+}
+
+priv fn vdp_sat_set_word(mut vdp: Vdp, addr: u16, value: u16) {
+    let a = (addr & 0x3FE).to_u64()
+    vdp.sat[a] = (value >> 8).to_u8()
+    vdp.sat[a + 1] = (value & 0xFF).to_u8()
+}
+
+priv fn vdp_vsram_word(vdp: Vdp, addr: u16) -> u16 {
+    let a = (addr & 0x7E).to_u64()
+    (vdp.vsram[a].to_u16() << 8) | vdp.vsram[a + 1].to_u16()
+}
+
+priv fn vdp_vsram_set_word(mut vdp: Vdp, addr: u16, value: u16) {
+    let a = (addr & 0x7E).to_u64()
+    vdp.vsram[a] = (value >> 8).to_u8()
+    vdp.vsram[a + 1] = (value & 0xFF).to_u8()
+    if (vdp.regs[11] & 0x04) != 0 {
+        vdp_redraw_active_line(mut vdp)
+    }
+}
+
+priv fn vdp_cram_pack(data: u16) -> u16 {
+    ((data & 0xE00) >> 3) | ((data & 0x0E0) >> 2) | ((data & 0x00E) >> 1)
+}
+
+priv fn vdp_cram_unpack(data: u16) -> u16 {
+    ((data & 0x1C0) << 3) | ((data & 0x038) << 2) | ((data & 0x007) << 1)
+}
+
+priv fn vdp_fifo_timing(h40: bool, slot: u64) -> u32 {
+    if h40 {
+        let table = [
+            352u32, 820, 948, 1076, 1332, 1460, 1588, 1844, 1972, 2100, 2356, 2484, 2612, 2868, 2996, 3124, 3364, 3380,
+            3772, 4240, 4368, 4496, 4752, 4880, 5008, 5264, 5392, 5520, 5776, 5904,
+        ]
+        if slot < 30 {
+            table[slot]
+        } else {
+            5904
+        }
+    } else {
+        let table = [
+            230u32, 510, 810, 970, 1130, 1450, 1610, 1770, 2090, 2250, 2410, 2730, 2890, 3050, 3350, 3370,
+            3650, 3930, 4230, 4390, 4550, 4870, 5030, 5190, 5510, 5670, 5830, 6150,
+        ]
+        if slot < 28 {
+            table[slot]
+        } else {
+            6150
+        }
+    }
+}
+
+priv fn vdp_hc32(cycle: u32) -> u8 {
+    let idx = cycle / 20
+    if idx < 15 {
+        (0x85 + idx).to_u8()
+    } else if idx < 38 {
+        (0xE9 + (idx - 15)).to_u8()
+    } else {
+        (idx - 38).to_u8()
+    }
+}
+
+priv fn vdp_hc40(cycle: u32) -> u8 {
+    if cycle < 272 {
+        return (0xA5 + cycle / 16).to_u8()
+    }
+    if cycle < 280 {
+        return 0xB6
+    }
+    if cycle < 288 {
+        return 0xE4
+    }
+    if cycle < 304 {
+        return 0xE5
+    }
+    if cycle < 321 {
+        return 0xE6
+    }
+    if cycle < 341 {
+        return 0xE7
+    }
+    if cycle < 361 {
+        return 0xE8
+    }
+    if cycle < 381 {
+        return 0xE9
+    }
+    if cycle < 399 {
+        return 0xEA
+    }
+    if cycle < 419 {
+        return 0xEB
+    }
+    if cycle < 439 {
+        return 0xEC
+    }
+    if cycle < 459 {
+        return 0xED
+    }
+    if cycle < 478 {
+        return 0xEE
+    }
+    if cycle < 497 {
+        return 0xEF
+    }
+    if cycle < 517 {
+        return 0xF0
+    }
+    if cycle < 537 {
+        return 0xF1
+    }
+    if cycle < 557 {
+        return 0xF2
+    }
+    if cycle < 575 {
+        return 0xF3
+    }
+    if cycle < 595 {
+        return 0xF4
+    }
+    if cycle < 615 {
+        return 0xF5
+    }
+    if cycle < 635 {
+        return 0xF6
+    }
+    if cycle < 652 {
+        return 0xF7
+    }
+    let idx = (cycle - 652) / 16
+    if idx < 8 {
+        (0xF8 + idx).to_u8()
+    } else {
+        (idx - 8).to_u8()
+    }
+}
+
+priv fn vdp_hcounter(vdp: Vdp, cycles: u32) -> u8 {
+    let line_cycle = cycles % MCYCLES_PER_LINE
+    if vdp_h40(vdp) {
+        vdp_hc40(line_cycle)
+    } else {
+        vdp_hc32(line_cycle)
+    }
+}
+
+priv fn vdp_hvc_read(vdp: Vdp, cycles: u32) -> u16 {
+    let mut_data = vdp.hvc_latch
+    let mut_hc = 0u8
+    if mut_data != 0 {
+        if vdp_mode5(vdp) {
+            return (mut_data & 0xFFFF).to_u16()
+        }
+        mut_hc = (mut_data & 0xFF).to_u8()
+    } else {
+        mut_hc = vdp_hcounter(vdp, cycles)
+    }
+    let mut_vc = vdp.v_counter.to_u32()
+    if cycles.wrapping_sub(vdp.mcycles_vdp) >= MCYCLES_PER_LINE {
+        mut_vc = (mut_vc + 1) % vdp.lines_per_frame.to_u32()
+    }
+    if mut_vc > vdp.vc_max.to_u32() {
+        mut_vc = mut_vc.wrapping_sub(vdp.lines_per_frame.to_u32())
+    }
+    if vdp.interlaced {
+        if vdp.im2 {
+            mut_vc = mut_vc << 1
+        }
+        mut_vc = (mut_vc & ~1) | ((mut_vc >> 8) & 1)
+    }
+    ((mut_vc & 0xFF) << 8).to_u16() | mut_hc.to_u16()
+}
+
+priv fn vdp_window_clip(mut vdp: Vdp, data: u8, h40: bool) {
+    let hp = (data & 0x1F).to_u16()
+    let hf = ((data >> 7) & 1) != 0
+    let mut_a = if hf { 1u8 } else { 0u8 }
+    let mut_w = if hf { 0u8 } else { 1u8 }
+    let sw = if h40 { 20u16 } else { 16u16 }
+    let mut_clip0 = WindowClip { left: 0, right: 0, enable: false }
+    let mut_clip1 = WindowClip { left: 0, right: 0, enable: false }
+    if hp != 0 {
+        if hp > sw {
+            if mut_w == 0 {
+                mut_clip0 = WindowClip { left: 0, right: sw, enable: true }
+            } else {
+                mut_clip1 = WindowClip { left: 0, right: sw, enable: true }
+            }
+        } else if mut_w == 0 {
+            mut_clip0 = WindowClip { left: 0, right: hp, enable: true }
+            mut_clip1 = WindowClip { left: hp, right: sw, enable: true }
+        } else {
+            mut_clip1 = WindowClip { left: 0, right: hp, enable: true }
+            mut_clip0 = WindowClip { left: hp, right: sw, enable: true }
+        }
+    } else if mut_a == 0 {
+        mut_clip0 = WindowClip { left: 0, right: sw, enable: true }
+    } else {
+        mut_clip1 = WindowClip { left: 0, right: sw, enable: true }
+    }
+    vdp.clip_a = mut_clip0
+    vdp.clip_w = mut_clip1
+}
+
+priv fn vdp_apply_width(mut vdp: Vdp) {
+    if vdp_h40(vdp) {
+        vdp.ntwb = (vdp.regs[3].to_u16() << 10) & 0xF000
+        vdp.satb = (vdp.regs[5].to_u16() << 9) & 0xFC00
+        vdp.sat_base_mask = 0xFC00
+        vdp.sat_addr_mask = 0x03FF
+        vdp.max_sprite_pixels = 320
+        vdp.vint_cycle = VINT_H40
+        vdp.hblank_start = HBLANK_H40_START
+        vdp.hblank_end = HBLANK_H40_END
+        vdp.viewport_w = 320
+    } else {
+        vdp.ntwb = (vdp.regs[3].to_u16() << 10) & 0xF800
+        vdp.satb = (vdp.regs[5].to_u16() << 9) & 0xFE00
+        vdp.sat_base_mask = 0xFE00
+        vdp.sat_addr_mask = 0x01FF
+        vdp.max_sprite_pixels = 256
+        vdp.vint_cycle = VINT_H32
+        vdp.hblank_start = HBLANK_H32_START
+        vdp.hblank_end = HBLANK_H32_END
+        vdp.viewport_w = 256
+    }
+    vdp_window_clip(mut vdp, vdp.regs[17], vdp_h40(vdp))
+}
+
+priv fn vdp_fifo_empty(vdp: Vdp, cycles: u32) -> bool {
+    cycles >= vdp.fifo_cycles[((vdp.fifo_idx + 3) & 3)]
+}
+
+priv fn vdp_fifo_full(vdp: Vdp, cycles: u32) -> bool {
+    cycles < vdp.fifo_cycles[vdp.fifo_idx]
+}
+
+priv fn vdp_round7(cycles: u32) -> u32 {
+    ((cycles + 6) / 7) * 7
+}
+
+priv fn vdp_fifo_schedule(mut vdp: Vdp, cycles: u32) -> u32 {
+    let mut_cycles = cycles
+    if !((vdp.status & 8) != 0) && vdp_display_on(vdp) {
+        if mut_cycles < vdp.fifo_cycles[((vdp.fifo_idx + 3) & 3)] {
+            if mut_cycles < vdp.fifo_cycles[vdp.fifo_idx] {
+                vdp.stall_until = vdp_round7(vdp.fifo_cycles[vdp.fifo_idx])
+                vdp.fifo_stalled = true
+                mut_cycles = vdp.stall_until
+            }
+            mut_cycles = vdp.fifo_cycles[((vdp.fifo_idx + 3) & 3)]
+        }
+        let mut_rel = mut_cycles.wrapping_sub(vdp.mcycles_vdp)
+        let mut_slot = 0u64
+        loop {
+            if mut_rel < vdp_fifo_timing(vdp_h40(vdp), mut_slot) {
+                break
+            }
+            mut_slot += 1
+            if mut_slot > 28 {
+                break
+            }
+        }
+        let extra = if vdp.fifo_byte_access { 1u64 } else { 0u64 }
+        vdp.fifo_cycles[vdp.fifo_idx] = vdp.mcycles_vdp.wrapping_add(vdp_fifo_timing(vdp_h40(vdp), mut_slot + extra))
+    }
+    mut_cycles
+}
+
+priv fn vdp_sat_touch_word(mut vdp: Vdp, index: u16, data: u16) {
+    if (index & vdp.sat_base_mask) == vdp.satb {
+        vdp_sat_set_word(mut vdp, index & vdp.sat_addr_mask, data)
+    }
+}
+
+priv fn vdp_sat_touch_byte(mut vdp: Vdp, addr: u16, data: u8) {
+    if (addr & vdp.sat_base_mask) == vdp.satb {
+        vdp.sat[((addr & vdp.sat_addr_mask) ^ 1).to_u64()] = data
+    }
+}
+
+priv fn vdp_bus_write(mut vdp: Vdp, data: u16) {
+    vdp.fifo[vdp.fifo_idx] = data
+    vdp.fifo_idx = (vdp.fifo_idx + 1) & 3
+    match vdp.code & 0x0F {
+        0x01 => {
+            let index = vdp.addr & 0xFFFE
+            let mut_data = data
+            if (vdp.addr & 1) != 0 {
+                mut_data = ((data >> 8) | (data << 8)) & 0xFFFF
+            }
+            vdp_sat_touch_word(mut vdp, index, mut_data)
+            vdp_vram_set_word(mut vdp, index, mut_data)
+        },
+        0x03 => {
+            let packed = vdp_cram_pack(data)
+            let slot = ((vdp.addr & 0x7E) >> 1).to_u64()
+            vdp.cram[slot] = packed
+        },
+        0x05 => {
+            vdp_vsram_set_word(mut vdp, vdp.addr, data)
+        },
+        _ => {},
+    }
+    vdp.addr = vdp.addr.wrapping_add(vdp.regs[15].to_u16())
+}
+
+priv fn vdp_data_write(mut vdp: Vdp, data: u16) {
+    vdp.pending = false
+    let _scheduled = vdp_fifo_schedule(mut vdp, vdp.master)
+    vdp_bus_write(mut vdp, data)
+}
+
+priv fn vdp_data_read(mut vdp: Vdp) -> u16 {
+    vdp.pending = false
+    let mut_data = 0u16
+    match vdp.code & 0x1F {
+        0x00 => {
+            mut_data = vdp_vram_word(vdp, vdp.addr)
+        },
+        0x04 => {
+            let mut_index = vdp.addr & 0x7E
+            if mut_index >= 0x50 {
+                mut_index = 0
+            }
+            mut_data = vdp_vsram_word(vdp, mut_index) & 0x7FF
+            mut_data = mut_data | (vdp.fifo[vdp.fifo_idx] & ~0x7FF)
+        },
+        0x08 => {
+            let packed = vdp.cram[((vdp.addr & 0x7E) >> 1).to_u64()]
+            mut_data = vdp_cram_unpack(packed)
+            mut_data = mut_data | (vdp.fifo[vdp.fifo_idx] & ~0xEEE)
+        },
+        0x0C => {
+            mut_data = vdp_vram_byte(vdp, vdp.addr ^ 1).to_u16()
+            mut_data = mut_data | (vdp.fifo[vdp.fifo_idx] & ~0xFF)
+        },
+        _ => {},
+    }
+    vdp.addr = vdp.addr.wrapping_add(vdp.regs[15].to_u16())
+    mut_data
+}
+
+priv fn vdp_dma_length_regs(vdp: Vdp) -> u32 {
+    let length = ((vdp.regs[20].to_u32() << 8) | vdp.regs[19].to_u32())
+    if length == 0 {
+        0x10000
+    } else {
+        length
+    }
+}
+
+priv fn vdp_reg_write(mut vdp: Vdp, r: u8, d: u8) {
+    if !(vdp_mode5(vdp)) && r > 10 {
+        return
+    }
+    match r {
+        0 => {
+            let changed = d ^ vdp.regs[0]
+            vdp.regs[0] = d
+            if (changed & 0x10) != 0 && vdp.hint_pending && (d & 0x10) != 0 && !(vdp.vint_pending && (vdp.regs[1] & 0x20) != 0) {
+                vdp.irq_delay = true
+            }
+            if (d & 0x02) != 0 && vdp_mode5(vdp) {
+                vdp.hvc_latch = vdp_hvc_read(vdp, vdp.master).to_u32() | 0x10000
+            } else if vdp_mode5(vdp) {
+                vdp.hvc_latch = 0
+            }
+        },
+        1 => {
+            let changed = d ^ vdp.regs[1]
+            vdp.regs[1] = d
+            if (changed & 0x20) != 0 && vdp.vint_pending && (d & 0x20) != 0 {
+                vdp.irq_delay = true
+            }
+            if vdp_mode5(vdp) {
+                if (d & 0x08) != 0 {
+                    vdp.vc_max = if vdp.pal { 0x10A } else { 0x106 }
+                } else {
+                    vdp.vc_max = if vdp.pal { 0x102 } else { 0xEA }
+                }
+            } else {
+                vdp.regs[1] = d & ~0x04
+                vdp.vc_max = if vdp.pal { 0x102 } else { 0xEA }
+            }
+            if (changed & 0x40) != 0 && vdp.v_counter < vdp.viewport_h {
+                let offset = vdp_line_cycle(vdp)
+                if offset <= 860 {
+                    if (d & 0x40) != 0 && offset > 360 {
+                        vdp.max_sprite_pixels = 128
+                    }
+                    vdp_render_line(mut vdp, vdp.v_counter)
+                    vdp.max_sprite_pixels = 256 + (if vdp_h40(vdp) { 64u16 } else { 0u16 })
+                } else {
+                    let dot = if vdp_h40(vdp) { 8u32 } else { 10u32 }
+                    let pix = ((offset - 860) / dot) + 16
+                    if pix < vdp.viewport_w.to_u32() {
+                        if (d & 0x40) != 0 {
+                            vdp_render_line(mut vdp, vdp.v_counter)
+                            vdp_blank_span(mut vdp, vdp.v_counter, 0, pix.to_u16())
+                        } else {
+                            vdp_blank_span(mut vdp, vdp.v_counter, pix.to_u16(), vdp.viewport_w - pix.to_u16())
+                        }
+                    }
+                }
+            }
+        },
+        2 => {
+            vdp.regs[2] = d
+            vdp.ntab = (d.to_u16() << 10) & 0xE000
+            vdp_redraw_active_line(mut vdp)
+        },
+        3 => {
+            vdp.regs[3] = d
+            if vdp_h40(vdp) {
+                vdp.ntwb = (d.to_u16() << 10) & 0xF000
+            } else {
+                vdp.ntwb = (d.to_u16() << 10) & 0xF800
+            }
+            vdp_redraw_active_line(mut vdp)
+        },
+        4 => {
+            vdp.regs[4] = d
+            vdp.ntbb = (d.to_u16() << 13) & 0xE000
+            vdp_redraw_active_line(mut vdp)
+        },
+        5 => {
+            vdp.regs[5] = d
+            if vdp_h40(vdp) {
+                vdp.satb = (d.to_u16() << 9) & 0xFC00
+            } else {
+                vdp.satb = (d.to_u16() << 9) & 0xFE00
+            }
+            if vdp.v_counter < vdp.viewport_h && vdp_display_on(vdp) && vdp.master.wrapping_sub(vdp.mcycles_vdp) <= 860 {
+                vdp_parse_satb(mut vdp, vdp.v_counter.to_i32())
+            }
+        },
+        7 => {
+            vdp.regs[7] = d
+            vdp.border = d & 0x3F
+        },
+        11 => {
+            vdp.regs[11] = d
+            match d & 3 {
+                0 => {
+                    vdp.hscroll_mask = 0x00
+                },
+                1 => {
+                    vdp.hscroll_mask = 0x07
+                },
+                2 => {
+                    vdp.hscroll_mask = 0xF8
+                },
+                _ => {
+                    vdp.hscroll_mask = 0xFF
+                },
+            }
+        },
+        12 => {
+            let changed = d ^ vdp.regs[12]
+            vdp.regs[12] = d
+            if (changed & 0x01) != 0 && vdp.v_counter >= vdp.viewport_h {
+                vdp_apply_width(mut vdp)
+            }
+        },
+        13 => {
+            vdp.regs[13] = d
+            vdp.hscb = (d.to_u16() << 10) & 0xFC00
+        },
+        16 => {
+            vdp.regs[16] = d
+            match d & 3 {
+                0 => {
+                    vdp.playfield_shift = 6
+                    vdp.playfield_col_mask = 0x0F
+                },
+                1 => {
+                    vdp.playfield_shift = 7
+                    vdp.playfield_col_mask = 0x1F
+                },
+                3 => {
+                    vdp.playfield_shift = 8
+                    vdp.playfield_col_mask = 0x3F
+                },
+                _ => {
+                    vdp.playfield_shift = 7
+                    vdp.playfield_col_mask = 0x1F
+                },
+            }
+            match (d >> 4) & 3 {
+                0 => {
+                    vdp.playfield_row_mask = 0x0FF
+                },
+                1 => {
+                    vdp.playfield_row_mask = 0x1FF
+                },
+                3 => {
+                    vdp.playfield_row_mask = 0x3FF
+                },
+                _ => {
+                    vdp.playfield_row_mask = 0x1FF
+                },
+            }
+        },
+        17 => {
+            vdp.regs[17] = d
+            vdp_window_clip(mut vdp, d, vdp_h40(vdp))
+        },
+        _ => {
+            if r < 32 {
+                vdp.regs[r.to_u64()] = d
+            }
+        },
+    }
+}
+
+priv fn vdp_ctrl_write(mut vdp: Vdp, data: u16) -> bool {
+    let mut_kick = false
+    if !(vdp.pending) {
+        if vdp.dma_length != 0 && (vdp.dma_kind is DmaKind.BusCramVsram || vdp.dma_kind is DmaKind.BusVram) {
+            vdp.cached_write = data.to_i32()
+            return false
+        }
+        vdp.addr = vdp.addr_latch | (data & 0x3FFF)
+        vdp.code = (vdp.code & 0x3C) | ((data >> 14) & 0x03).to_u8()
+        if (data & 0xC000) == 0x8000 {
+            vdp_reg_write(mut vdp, ((data >> 8) & 0x1F).to_u8(), (data & 0xFF).to_u8())
+        } else {
+            vdp.pending = vdp_mode5(vdp)
+        }
+    } else {
+        vdp.pending = false
+        vdp.addr_latch = (data & 3) << 14
+        vdp.addr = vdp.addr_latch | (vdp.addr & 0x3FFF)
+        vdp.code = (vdp.code & 0x03) | ((data >> 2) & 0x3C).to_u8()
+        if (vdp.code & 0x20) != 0 && (vdp.regs[1] & 0x10) != 0 {
+            match vdp.regs[23] >> 6 {
+                2 => {
+                    vdp.dma_kind = DmaKind.Fill
+                    vdp.dmafill = true
+                    vdp.status = vdp.status | 0x02
+                    vdp.dma_end = 0xFFFFFFFF
+                },
+                3 => {
+                    vdp.dma_kind = DmaKind.Copy
+                    vdp.dma_length = vdp_dma_length_regs(vdp)
+                    vdp.dma_src = (vdp.regs[22].to_u16() << 8) | vdp.regs[21].to_u16()
+                    mut_kick = true
+                },
+                _ => {
+                    if (vdp.code & 0x06) != 0 {
+                        vdp.dma_kind = DmaKind.BusCramVsram
+                    } else {
+                        vdp.dma_kind = DmaKind.BusVram
+                    }
+                    vdp.dma_length = vdp_dma_length_regs(vdp)
+                    vdp.dma_src = (vdp.regs[22].to_u16() << 8) | vdp.regs[21].to_u16()
+                    mut_kick = true
+                },
+            }
+        }
+    }
+    vdp.fifo_byte_access = (vdp.code & 0x06) == 0
+    mut_kick
+}
+
+priv fn vdp_status_read(mut vdp: Vdp, cycles: u32) -> u16 {
+    if (vdp.status & 2) != 0 {
+        if vdp.dma_length == 0 && cycles >= vdp.dma_end {
+            vdp.status = vdp.status & 0xFFFD
+        }
+    }
+    let mut_temp = vdp.status
+    vdp.pending = false
+    vdp.status = vdp.status & 0xFF9F
+    if vdp_fifo_empty(vdp, cycles) {
+        mut_temp = mut_temp | 0x200
+    } else if vdp_fifo_full(vdp, cycles) {
+        mut_temp = mut_temp | 0x100
+    }
+    if !(vdp_display_on(vdp)) {
+        mut_temp = mut_temp | 0x08
+    }
+    let line_cycle = cycles.wrapping_sub(vdp.mcycles_vdp)
+    if vdp.v_counter == vdp.viewport_h && line_cycle >= vdp.vint_cycle {
+        mut_temp = mut_temp | 0x80
+    }
+    if line_cycle >= vdp.hblank_start && line_cycle < vdp.hblank_end {
+        mut_temp = mut_temp | 0x04
+    }
+    mut_temp
+}
+
+priv fn vdp_irq_level(vdp: Vdp) -> u8 {
+    if vdp.vint_pending && (vdp.regs[1] & 0x20) != 0 {
+        6
+    } else if vdp.hint_pending && (vdp.regs[0] & 0x10) != 0 {
+        4
+    } else {
+        0
+    }
+}
+
+priv fn vdp_irq_ack(mut vdp: Vdp) {
+    if vdp.vint_pending && (vdp.regs[1] & 0x20) != 0 {
+        vdp.vint_pending = false
+        vdp.status = vdp.status & ~0x80
+    } else {
+        vdp.hint_pending = false
+    }
+}
+
+priv fn vdp_dma_rate(vdp: Vdp) -> u32 {
+    let blank = (vdp.status & 8) != 0 || !(vdp_display_on(vdp))
+    let mut_rate = if blank {
+        if vdp_h40(vdp) { 204u32 } else { 166u32 }
+    } else if vdp_h40(vdp) {
+        18u32
+    } else {
+        16u32
+    }
+    if vdp.dma_kind is DmaKind.BusVram || vdp.dma_kind is DmaKind.Copy {
+        mut_rate = mut_rate >> 1
+    }
+    if vdp.dma_kind is DmaKind.BusCramVsram {
+        if mut_rate == 166 {
+            mut_rate = 161
+        } else if mut_rate == 204 {
+            mut_rate = 198
+        }
+    }
+    mut_rate
+}
+
+priv fn vdp_fill_byte(vdp: Vdp) -> u8 {
+    (vdp.fifo[(vdp.fifo_idx + 3) & 3] >> 8).to_u8()
+}
+
+priv fn vdp_dma_fill_step(mut vdp: Vdp, length: u32) {
+    let mut_left = length
+    match vdp.code & 0x0F {
+        0x01 => {
+            let data = vdp_fill_byte(vdp)
+            loop {
+                if mut_left == 0 {
+                    break
+                }
+                vdp_sat_touch_byte(mut vdp, vdp.addr, data)
+                vdp.vram[(vdp.addr ^ 1).to_u64()] = data
+                vdp.addr = vdp.addr.wrapping_add(vdp.regs[15].to_u16())
+                mut_left -= 1
+            }
+        },
+        0x03 => {
+            let packed = vdp_cram_pack(vdp.fifo[vdp.fifo_idx])
+            loop {
+                if mut_left == 0 {
+                    break
+                }
+                vdp.cram[((vdp.addr & 0x7E) >> 1).to_u64()] = packed
+                vdp.addr = vdp.addr.wrapping_add(vdp.regs[15].to_u16())
+                mut_left -= 1
+            }
+        },
+        0x05 => {
+            let data = vdp.fifo[vdp.fifo_idx]
+            loop {
+                if mut_left == 0 {
+                    break
+                }
+                vdp_vsram_set_word(mut vdp, vdp.addr, data)
+                vdp.addr = vdp.addr.wrapping_add(vdp.regs[15].to_u16())
+                mut_left -= 1
+            }
+        },
+        _ => {
+            vdp.addr = vdp.addr.wrapping_add(vdp.regs[15].to_u16().wrapping_mul(length.to_u16()))
+        },
+    }
+}
+
+priv fn vdp_dma_copy_step(mut vdp: Vdp, length: u32) {
+    if (vdp.code & 0x10) == 0 {
+        return
+    }
+    let mut_left = length
+    let mut_source = vdp.dma_src
+    loop {
+        if mut_left == 0 {
+            break
+        }
+        let data = vdp_vram_byte(vdp, mut_source ^ 1)
+        vdp_sat_touch_byte(mut vdp, vdp.addr, data)
+        vdp.vram[(vdp.addr ^ 1).to_u64()] = data
+        mut_source = mut_source.wrapping_add(1)
+        vdp.addr = vdp.addr.wrapping_add(vdp.regs[15].to_u16())
+        mut_left -= 1
+    }
+    vdp.dma_src = mut_source
+}
+
+priv fn vdp_dma_finish_regs(mut vdp: Vdp) {
+    let end = vdp.regs[21].to_u16().wrapping_add(vdp.regs[22].to_u16() << 8).wrapping_add(vdp.regs[19].to_u16()).wrapping_add(vdp.regs[20].to_u16() << 8)
+    vdp.regs[21] = (end & 0xFF).to_u8()
+    vdp.regs[22] = (end >> 8).to_u8()
+    vdp.regs[19] = 0
+    vdp.regs[20] = 0
+}
+
+priv fn vdp_make_rgb565(r: u8, g: u8, b: u8) -> u16 {
+    (r.to_u16() << 12) | ((r.to_u16() >> 3) << 11) | (g.to_u16() << 7) | ((g.to_u16() >> 2) << 5) | (b.to_u16() << 1) | (b.to_u16() >> 3)
+}
+
+priv fn vdp_expand5(v: u16) -> u8 {
+    ((v << 3) | (v >> 2)).to_u8()
+}
+
+priv fn vdp_expand6(v: u16) -> u8 {
+    ((v << 2) | (v >> 4)).to_u8()
+}
+
+priv fn vdp_rgb565_to_888(pix: u16) -> (u8, u8, u8) {
+    let r = vdp_expand5((pix >> 11) & 0x1F)
+    let g = vdp_expand6((pix >> 5) & 0x3F)
+    let b = vdp_expand5(pix & 0x1F)
+    (r, g, b)
+}
+
+priv fn vdp_cram_rgb(vdp: Vdp, index: u8, intensity: u8) -> (u8, u8, u8) {
+    let mut_data = vdp.cram[index.to_u64()]
+    if (vdp.regs[0] & 0x04) == 0 {
+        mut_data = mut_data & 0x49
+    }
+    let r = (mut_data & 7).to_u8()
+    let g = ((mut_data >> 3) & 7).to_u8()
+    let b = ((mut_data >> 6) & 7).to_u8()
+    let pix = if (vdp.regs[12] & 0x08) != 0 {
+        if intensity == 0 {
+            vdp_make_rgb565(r, g, b)
+        } else if intensity == 2 {
+            vdp_make_rgb565(r + 7, g + 7, b + 7)
+        } else {
+            vdp_make_rgb565(r << 1, g << 1, b << 1)
+        }
+    } else {
+        vdp_make_rgb565(r << 1, g << 1, b << 1)
+    }
+    vdp_rgb565_to_888(pix)
+}

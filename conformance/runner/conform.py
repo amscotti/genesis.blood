@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tiered conformance runner and Phase 3 scoreboard writer."""
+"""Tiered conformance runner and Phase 4 scoreboard writer."""
 
 from __future__ import annotations
 
@@ -16,7 +16,18 @@ from pngutil import pixel_diff
 MANIFEST = ROOT / "conformance" / "manifest.toml"
 REPORTS = ROOT / "conformance" / "reports"
 GENESIS = ROOT / "build" / "genesis"
-PHASE = 3
+PHASE = 4
+PHASE4_ROMS = {
+    "vdpfifotesting",
+    "spritemaskingtestrom",
+    "dma_speed_test_v2",
+    "misc_test_v2",
+    "test_cpu_speed_v10",
+    "test_inst_speed",
+    "softchecker",
+    "testcard",
+    "overscan",
+}
 
 
 def load_manifest() -> dict:
@@ -97,9 +108,22 @@ def cpu_cases(manifest: dict) -> list[dict]:
     return cases
 
 
-def run_genesis(rom: Path) -> subprocess.CompletedProcess:
+def run_genesis(case: dict, rgb_path: Path) -> subprocess.CompletedProcess:
+    rgb_path.parent.mkdir(parents=True, exist_ok=True)
     return subprocess.run(
-        [str(GENESIS), "--headless", str(rom)],
+        [
+            str(GENESIS),
+            "--headless",
+            "--region",
+            case["region"],
+            "--frames",
+            str(case["frames"]),
+            "--checkpoint",
+            str(case["checkpoint_frame"]),
+            "--rgb",
+            str(rgb_path),
+            str(case["path"]),
+        ],
         check=False,
         capture_output=True,
         text=True,
@@ -198,11 +222,38 @@ def genesis_scoreboard(manifest: dict) -> dict:
     zex_total = 0
     exception_reports = []
     for case in rom_cases(manifest):
-        proc = run_genesis(case["path"])
+        work = REPORTS / "work" / "genesis" / case["id"]
+        rgb_path = work / "frame.rgb"
+        proc = run_genesis(case, rgb_path)
         message = (proc.stderr or proc.stdout).strip()
-        implemented = proc.returncode == 0
-        status = "pass" if implemented else "fail"
-        if implemented:
+        pixel_diff_count = None
+        total_pixels = None
+        if case["id"] not in PHASE4_ROMS:
+            status = "phase-6"
+            message = "inputtest button checkpoints are Phase 6"
+        elif proc.returncode != 0 or not rgb_path.exists():
+            status = "fail"
+        else:
+            oracle = run_oracle(
+                case["path"],
+                case["region"],
+                case["frames"],
+                case["checkpoint_frame"],
+                REPORTS / "work" / "oracle-genesis" / case["id"],
+                case.get("press"),
+            )
+            ours = rgb_path.read_bytes()
+            if oracle["width"] * oracle["height"] * 3 != len(ours):
+                pixel_diff_count = oracle["width"] * oracle["height"]
+                total_pixels = oracle["width"] * oracle["height"]
+                status = "fail"
+                message = f"framebuffer size mismatch genesis={len(ours)} oracle={len(oracle['rgb'])}"
+            else:
+                pixel_diff_count = pixel_diff(oracle["rgb"], ours)
+                total_pixels = oracle["width"] * oracle["height"]
+                status = "pass" if pixel_diff_count == 0 else "fail"
+                message = f"pixel-diff {pixel_diff_count}/{total_pixels}"
+        if status == "pass":
             passing += 1
         results.append(
             {
@@ -213,9 +264,12 @@ def genesis_scoreboard(manifest: dict) -> dict:
                 "status": status,
                 "genesis_exit": proc.returncode,
                 "message": message,
+                "pixel_diff": pixel_diff_count,
+                "total_pixels": total_pixels,
+                "checkpoint_frame": case["checkpoint_frame"],
             }
         )
-        print(f"genesis {case['id']}: exit={proc.returncode} {message}")
+        print(f"genesis {case['id']}: {status} {message}")
     for case in cpu_cases(manifest):
         if case["suite"] == "m68000":
             proc = subprocess.run(
@@ -396,11 +450,11 @@ def write_reports(scoreboard: dict, oracle_summary: dict | None) -> None:
     lines = [
         f"# Phase {PHASE} scoreboard",
         "",
-        "Phase 3 implements the Z80 coprocessor and 68000/Z80 bus arbitration.",
-        "Each `SingleStepTests/z80` file must pass 1000/1000 on registers, RAM, and",
-        "per-cycle bus traces. `zexdoc.com` and `zexall.com` must report OK for every",
-        "instruction group. Earlier `SingleStepTests/m68000` gates still apply.",
-        "Hardware ROM framebuffers remain unimplemented until the VDP phase.",
+        "Phase 4 implements YM7101 VDP rendering and DMA.",
+        "VDP, DMA, sprite, and timing hardware test ROMs must match the Genesis Plus GX",
+        "oracle framebuffer at the manifest checkpoint with 0 differing pixels.",
+        "Earlier `SingleStepTests/m68000`, `SingleStepTests/z80`, ZEXDOC, and ZEXALL gates still apply.",
+        "`inputtest.bin` button checkpoints remain Phase 6.",
         "",
         f"- Passing conformance cases: **{scoreboard['passing']}** / {scoreboard['total']}",
         f"- Verified m68000 files: **{scoreboard.get('verified_m68000_passed')}** / {scoreboard.get('verified_m68000_total')}",
@@ -433,6 +487,9 @@ def write_reports(scoreboard: dict, oracle_summary: dict | None) -> None:
     z80_cases = [c for c in scoreboard["cases"] if c.get("suite") == "z80"]
     zex_cases = [c for c in scoreboard["cases"] if c.get("suite") == "zexall"]
     rom_passing = sum(1 for c in rom_cases_out if c["status"] == "pass")
+    phase4_roms = [c for c in rom_cases_out if c["id"] in PHASE4_ROMS]
+    phase4_passing = sum(1 for c in phase4_roms if c["status"] == "pass")
+    lines.append(f"- Phase 4 ROM cases: {phase4_passing} / {len(phase4_roms)} passing")
     lines.append(f"- ROM cases: {len(rom_cases_out)} recorded, {rom_passing} passing")
     lines.append(
         f"- Verified m68000 files: {scoreboard.get('verified_m68000_passed')} / "
@@ -520,7 +577,7 @@ def main() -> int:
 
     if args.engine == "oracle":
         summary = oracle_self_compare(roms)
-        out = REPORTS / "phase-3-oracle-self.json"
+        out = REPORTS / "phase-4-oracle-self.json"
         REPORTS.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(summary, indent=2) + "\n")
         if not summary["all_identical"]:
@@ -546,7 +603,7 @@ def main() -> int:
     write_reports(scoreboard, oracle_summary)
     if scoreboard.get("verified_m68000_total") != 125 or scoreboard.get("verified_m68000_passed") != 125:
         print(
-            "conform: Phase 3 requires 125/125 verified SingleStepTests/m68000 files",
+            "conform: Phase 4 requires 125/125 verified SingleStepTests/m68000 files",
             file=sys.stderr,
         )
         return 1
@@ -559,32 +616,32 @@ def main() -> int:
     load_failures = [
         case["id"]
         for case in scoreboard["cases"]
-        if case["kind"] == "rom" and "VDP execution not implemented yet" not in case["message"]
+        if case["kind"] == "rom" and case["id"] in PHASE4_ROMS and case["status"] != "pass"
     ]
     if load_failures:
         print(
-            "conform: Phase 3 ROM cases must load, then fail on unimplemented VDP: "
+            "conform: Phase 4 ROM framebuffers must match the oracle: "
             + ", ".join(load_failures),
             file=sys.stderr,
         )
         return 1
     if scoreboard.get("verified_z80_total") != 1604 or scoreboard.get("verified_z80_passed") != 1604:
         print(
-            "conform: Phase 3 requires 1604/1604 SingleStepTests/z80 files",
+            "conform: Phase 4 requires 1604/1604 SingleStepTests/z80 files",
             file=sys.stderr,
         )
         return 1
     if scoreboard.get("verified_z80_cases_passed") != 1_604_000 or scoreboard.get("verified_z80_cases_total") != 1_604_000:
         print(
-            "conform: Phase 3 requires 1604000/1604000 SingleStepTests/z80 cases",
+            "conform: Phase 4 requires 1604000/1604000 SingleStepTests/z80 cases",
             file=sys.stderr,
         )
         return 1
     if scoreboard.get("zex_total") != 2 or scoreboard.get("zex_passed") != 2:
-        print("conform: Phase 3 requires zexdoc.com and zexall.com to report OK", file=sys.stderr)
+        print("conform: Phase 4 requires zexdoc.com and zexall.com to report OK", file=sys.stderr)
         return 1
     print(
-        f"conform: Phase 3 scoreboard passing={scoreboard['passing']} "
+        f"conform: Phase 4 scoreboard passing={scoreboard['passing']} "
         f"verified_m68000={scoreboard['verified_m68000_passed']}/"
         f"{scoreboard['verified_m68000_total']} "
         f"verified_z80={scoreboard['verified_z80_passed']}/"

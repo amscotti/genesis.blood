@@ -69,13 +69,42 @@ priv struct M68kTxn {
     word: bool
 }
 
+@derive(Copy, Eq, Show)
+priv enum M68kBusKind {
+    Suite
+    Genesis
+}
+
 /// Host bus used by the CPU. The suite host is 16 MiB of RAM; the Genesis
-/// host is wired in later phases.
+/// host maps cartridge, work RAM, Z80, I/O, and the YM7101 VDP.
 priv struct M68kBus {
+    kind: M68kBusKind
     ram: Vec<u8>
     log: Vec<M68kTxn>
     logging: bool
     tas_writes_back: bool
+    cart: Cartridge
+    wram: Vec<u8>
+    zram: Vec<u8>
+    vdp: Vdp
+    machine: GenesisMachine
+    z80: Z80
+    z80_bus: Z80Bus
+    io_regs: Vec<u8>
+    pad0: GenesisPad
+    pad1: GenesisPad
+    open_bus: u16
+    tmss: u16
+    cpu_pc: u32
+    fm_busy_until: u32
+    live_on: bool
+    slice_master: u32
+    slice_clock: u64
+    live_clock: u64
+    stall_cycles: u32
+    insn_master: u32
+    insn_mcycles: u32
+    dma_insn_stall: bool
 }
 
 /// Motorola 68000 register file, prefetch queue, and exception state.
@@ -98,6 +127,9 @@ priv struct M68k {
     processing_exception: bool
     stopped: bool
     halted: bool
+    refresh_at: u64
+    refresh_master: u32
+    refresh_skip: bool
 }
 
 priv fn m68k_new() -> M68k {
@@ -120,15 +152,41 @@ priv fn m68k_new() -> M68k {
         processing_exception: false
         stopped: false
         halted: false
+        refresh_at: 0
+        refresh_master: 0
+        refresh_skip: false
     }
 }
 
 priv fn bus_new(logging: bool, tas_writes_back: bool) -> M68kBus {
     M68kBus {
+        kind: M68kBusKind.Suite
         ram: Vec.filled(16_777_216, 0u8)
         log: []
         logging
         tas_writes_back
+        cart: cartridge_blank()
+        wram: []
+        zram: []
+        vdp: vdp_new(false)
+        machine: genesis_new()
+        z80: z80_new()
+        z80_bus: z80_bus_suite(false)
+        io_regs: Vec.filled(16, 0u8)
+        pad0: pad_new()
+        pad1: pad_new()
+        open_bus: 0
+        tmss: 0
+        cpu_pc: 0
+        fm_busy_until: 0
+        live_on: false
+        slice_master: 0
+        slice_clock: 0
+        live_clock: 0
+        stall_cycles: 0
+        insn_master: 0
+        insn_mcycles: 0
+        dma_insn_stall: false
     }
 }
 
@@ -203,17 +261,35 @@ priv fn bus_log(mut bus: M68kBus, kind: TxnKind, fc: u8, addr: u32, data: u16, u
 }
 
 priv fn bus_host_read_word(mut bus: M68kBus, addr: u32, fc: u8) -> u16 {
-    let value = bus_word(bus, addr)
+    let value = if bus.kind is M68kBusKind.Genesis {
+        genesis_read16(mut bus, addr)
+    } else {
+        bus_word(bus, addr)
+    }
     bus_log(mut bus, TxnKind.Read, fc, addr & ~1, value, 1, 1, true)
     value
 }
 
 priv fn bus_host_write_word(mut bus: M68kBus, addr: u32, value: u16, fc: u8) {
-    bus_set_word(mut bus, addr, value)
+    if bus.kind is M68kBusKind.Genesis {
+        genesis_write16(mut bus, addr, value)
+    } else {
+        bus_set_word(mut bus, addr, value)
+    }
     bus_log(mut bus, TxnKind.Write, fc, addr & ~1, value, 1, 1, true)
 }
 
 priv fn bus_host_read_byte(mut bus: M68kBus, addr: u32, fc: u8) -> u8 {
+    if bus.kind is M68kBusKind.Genesis {
+        let value = genesis_read8(mut bus, addr)
+        let even = addr & ~1
+        if (addr & 1) != 0 {
+            bus_log(mut bus, TxnKind.Read, fc, even, value.to_u16(), 0, 1, false)
+        } else {
+            bus_log(mut bus, TxnKind.Read, fc, even, value.to_u16() << 8, 1, 0, false)
+        }
+        return value
+    }
     let even = addr & ~1
     let word = bus_word(bus, even)
     if (addr & 1) != 0 {
@@ -226,6 +302,16 @@ priv fn bus_host_read_byte(mut bus: M68kBus, addr: u32, fc: u8) -> u8 {
 }
 
 priv fn bus_host_write_byte(mut bus: M68kBus, addr: u32, value: u8, fc: u8) {
+    if bus.kind is M68kBusKind.Genesis {
+        genesis_write8(mut bus, addr, value)
+        let even = addr & ~1
+        if (addr & 1) != 0 {
+            bus_log(mut bus, TxnKind.Write, fc, even, value.to_u16(), 0, 1, false)
+        } else {
+            bus_log(mut bus, TxnKind.Write, fc, even, value.to_u16() << 8, 1, 0, false)
+        }
+        return
+    }
     let even = addr & ~1
     let word = bus_word(bus, even)
     if (addr & 1) != 0 {
@@ -301,16 +387,32 @@ priv fn m68k_fault(vector: u8, address: u32, write: bool, program: bool) -> Grou
     GroupZero { vector, address, write, program }
 }
 
+priv fn m68k_bus_sync(mut cpu: M68k, mut bus: M68kBus) {
+    if !(bus.kind is M68kBusKind.Genesis) {
+        return
+    }
+    bus.live_clock = cpu.clock + cpu.cycles.to_u64()
+    if bus.live_on {
+        let delta = bus.live_clock.wrapping_sub(bus.slice_clock) + bus.stall_cycles.to_u64()
+        let master = bus.slice_master.wrapping_add((delta * 7).to_u32())
+        if master > bus.vdp.master {
+            bus.vdp.master = master
+        }
+    }
+}
+
 priv fn m68k_read_word(mut cpu: M68k, mut bus: M68kBus, address: u32) -> u16 fails { GroupZero } {
     if (address & 1) != 0 {
         fail m68k_fault(VEC_ADDR, address, false, false)
     }
     cpu.cycles += 4
+    m68k_bus_sync(mut cpu, mut bus)
     bus_host_read_word(mut bus, address, m68k_fc(cpu, false))
 }
 
 priv fn m68k_read_byte(mut cpu: M68k, mut bus: M68kBus, address: u32) -> u8 {
     cpu.cycles += 4
+    m68k_bus_sync(mut cpu, mut bus)
     bus_host_read_byte(mut bus, address, m68k_fc(cpu, false))
 }
 
@@ -325,11 +427,13 @@ priv fn m68k_write_word(mut cpu: M68k, mut bus: M68kBus, address: u32, value: u3
         fail m68k_fault(VEC_ADDR, address, true, false)
     }
     cpu.cycles += 4
+    m68k_bus_sync(mut cpu, mut bus)
     bus_host_write_word(mut bus, address, (value & 0xFFFF).to_u16(), m68k_fc(cpu, false))
 }
 
 priv fn m68k_write_byte(mut cpu: M68k, mut bus: M68kBus, address: u32, value: u32) {
     cpu.cycles += 4
+    m68k_bus_sync(mut cpu, mut bus)
     bus_host_write_byte(mut bus, address, (value & 0xFF).to_u8(), m68k_fc(cpu, false))
 }
 
@@ -369,12 +473,14 @@ priv fn m68k_read_program_word(mut cpu: M68k, mut bus: M68kBus, address: u32) ->
         fail m68k_fault(VEC_ADDR, address, false, true)
     }
     cpu.cycles += 4
+    m68k_bus_sync(mut cpu, mut bus)
     bus_host_read_word(mut bus, address, m68k_fc(cpu, true))
 }
 
 priv fn m68k_read_program_operand(mut cpu: M68k, mut bus: M68kBus, size: u64, address: u32) -> u32 fails { GroupZero } {
     if size == 1 {
         cpu.cycles += 4
+        m68k_bus_sync(mut cpu, mut bus)
         return bus_host_read_byte(mut bus, address, m68k_fc(cpu, true)).to_u32()
     }
     let high = m68k_read_program_word(mut cpu, mut bus, address)?
@@ -396,6 +502,7 @@ priv fn m68k_extension(mut cpu: M68k, mut bus: M68kBus) -> u16 fails { GroupZero
         fail m68k_fault(VEC_ADDR, address, false, true)
     }
     cpu.cycles += 4
+    m68k_bus_sync(mut cpu, mut bus)
     cpu.irc = bus_host_read_word(mut bus, address, m68k_fc(cpu, true))
     cpu.pc = u32_add(address, 2)
     value
@@ -417,6 +524,7 @@ priv fn m68k_prefetch(mut cpu: M68k, mut bus: M68kBus) -> () fails { GroupZero }
         fail m68k_fault(VEC_ADDR, address, false, true)
     }
     cpu.cycles += 4
+    m68k_bus_sync(mut cpu, mut bus)
     cpu.irc = bus_host_read_word(mut bus, address, m68k_fc(cpu, true))
     cpu.pc = u32_add(address, 2)
 }
@@ -430,6 +538,7 @@ priv fn m68k_prefetch_before_write(mut cpu: M68k, mut bus: M68kBus) -> () fails 
         fail m68k_fault(VEC_ADDR, address, false, true)
     }
     cpu.cycles += 4
+    m68k_bus_sync(mut cpu, mut bus)
     cpu.irc = bus_host_read_word(mut bus, address, m68k_fc(cpu, true))
     cpu.pc = u32_add(address, 2)
 }
@@ -579,6 +688,21 @@ priv fn m68k_interrupt(mut cpu: M68k, mut bus: M68kBus, level: u8, ack: i16) -> 
     m68k_write_word(mut cpu, mut bus, u32_add(sp, 2), pc >> 16)?
     let target = m68k_read_vector(mut cpu, mut bus, vector)?
     m68k_jump_idle(mut cpu, mut bus, target)?
+    if bus.kind is M68kBusKind.Genesis && ack == ACK_AUTO {
+        let phase = ((bus.insn_master / 7) % 10).to_u64()
+        cpu.cycles = match phase {
+            0 => 50,
+            1 => 59,
+            2 => 58,
+            3 => 57,
+            4 => 56,
+            5 => 55,
+            6 => 54,
+            7 => 53,
+            8 => 52,
+            _ => 51,
+        }
+    }
     cpu.processing_exception = false
 }
 

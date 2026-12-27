@@ -1,0 +1,237 @@
+namespace genesis
+
+priv fn vdp_test_ready() -> Vdp {
+    let mut_vdp = vdp_new(false)
+    vdp_reg_write(mut mut_vdp, 1, 0x44)
+    vdp_reg_write(mut mut_vdp, 12, 0x81)
+    vdp_reg_write(mut mut_vdp, 15, 2)
+    mut_vdp
+}
+
+priv fn vdp_test_setup_write(mut vdp: Vdp, addr: u16, code: u8) {
+    let first = ((code & 3).to_u16() << 14) | (addr & 0x3FFF)
+    let second = ((addr >> 14) & 3) | ((code & 0x3C).to_u16() << 2)
+    let _a = vdp_ctrl_write(mut vdp, first)
+    let _b = vdp_ctrl_write(mut vdp, second)
+}
+
+test "VDP command-word decoding sets address and VRAM write code" {
+    let mut_vdp = vdp_test_ready()
+    vdp_test_setup_write(mut mut_vdp, 0x1234, 0x01)
+    assert mut_vdp.addr == 0x1234
+    assert (mut_vdp.code & 0x0F) == 0x01
+    assert !(mut_vdp.pending)
+}
+
+test "VDP auto-increment advances the address register after a data write" {
+    let mut_vdp = vdp_test_ready()
+    vdp_reg_write(mut mut_vdp, 15, 2)
+    vdp_test_setup_write(mut mut_vdp, 0x0100, 0x01)
+    vdp_data_write(mut mut_vdp, 0xABCD)
+    assert mut_vdp.addr == 0x0102
+    assert vdp_vram_word(mut_vdp, 0x0100) == 0xABCD
+    vdp_reg_write(mut mut_vdp, 15, 4)
+    vdp_data_write(mut mut_vdp, 0x1111)
+    assert mut_vdp.addr == 0x0106
+}
+
+test "VDP FIFO empty and full status flags follow the four-word queue" {
+    let mut_vdp = vdp_test_ready()
+    mut_vdp.status = mut_vdp.status & ~0x08
+    mut_vdp.master = 100
+    mut_vdp.mcycles_vdp = 0
+    assert vdp_fifo_empty(mut_vdp, mut_vdp.master)
+    assert !(vdp_fifo_full(mut_vdp, mut_vdp.master))
+    vdp_test_setup_write(mut mut_vdp, 0x0000, 0x01)
+    vdp_data_write(mut mut_vdp, 0x0001)
+    vdp_data_write(mut mut_vdp, 0x0002)
+    vdp_data_write(mut mut_vdp, 0x0003)
+    vdp_data_write(mut mut_vdp, 0x0004)
+    assert vdp_fifo_full(mut_vdp, 100)
+    let status_full = vdp_status_read(mut mut_vdp, 100)
+    assert (status_full & 0x100) != 0
+    let later = mut_vdp.fifo_cycles[3] + 8
+    assert vdp_fifo_empty(mut_vdp, later)
+    let status_empty = vdp_status_read(mut mut_vdp, later)
+    assert (status_empty & 0x200) != 0
+}
+
+test "68k to VRAM DMA copies words and stalls through the DMA busy path" {
+    let mut_cart = cartridge_blank()
+    let mut_bus = bus_genesis(mut_cart, false, false)
+    mut_bus.wram[0] = 0x12
+    mut_bus.wram[1] = 0x34
+    mut_bus.wram[2] = 0x56
+    mut_bus.wram[3] = 0x78
+    vdp_reg_write(mut mut_bus.vdp, 1, 0x54)
+    vdp_reg_write(mut mut_bus.vdp, 15, 2)
+    vdp_reg_write(mut mut_bus.vdp, 19, 2)
+    vdp_reg_write(mut mut_bus.vdp, 20, 0)
+    vdp_reg_write(mut mut_bus.vdp, 21, 0)
+    vdp_reg_write(mut mut_bus.vdp, 22, 0)
+    vdp_reg_write(mut mut_bus.vdp, 21, 0x00)
+    vdp_reg_write(mut mut_bus.vdp, 22, 0x80)
+    vdp_reg_write(mut mut_bus.vdp, 23, 0x7F)
+    vdp_test_setup_write(mut mut_bus.vdp, 0x0200, 0x21)
+    genesis_dma_update(mut mut_bus, 0)
+    assert vdp_vram_word(mut_bus.vdp, 0x0200) == 0x1234
+    assert vdp_vram_word(mut_bus.vdp, 0x0202) == 0x5678
+}
+
+test "68k to CRAM DMA unpacks bus colors into 9-bit CRAM" {
+    let mut_bus = bus_genesis(cartridge_blank(), false, false)
+    mut_bus.wram[0] = 0x0E
+    mut_bus.wram[1] = 0xE0
+    vdp_reg_write(mut mut_bus.vdp, 1, 0x54)
+    vdp_reg_write(mut mut_bus.vdp, 15, 2)
+    vdp_reg_write(mut mut_bus.vdp, 19, 1)
+    vdp_reg_write(mut mut_bus.vdp, 20, 0)
+    vdp_reg_write(mut mut_bus.vdp, 21, 0)
+    vdp_reg_write(mut mut_bus.vdp, 22, 0)
+    vdp_reg_write(mut mut_bus.vdp, 21, 0x00)
+    vdp_reg_write(mut mut_bus.vdp, 22, 0x80)
+    vdp_reg_write(mut mut_bus.vdp, 23, 0x7F)
+    vdp_test_setup_write(mut mut_bus.vdp, 0x0000, 0x23)
+    genesis_dma_update(mut mut_bus, 0)
+    assert mut_bus.vdp.cram[0] == vdp_cram_pack(0x0EE0)
+}
+
+test "68k to VSRAM DMA writes vertical scroll words" {
+    let mut_bus = bus_genesis(cartridge_blank(), false, false)
+    mut_bus.wram[0] = 0x01
+    mut_bus.wram[1] = 0x23
+    vdp_reg_write(mut mut_bus.vdp, 1, 0x54)
+    vdp_reg_write(mut mut_bus.vdp, 15, 2)
+    vdp_reg_write(mut mut_bus.vdp, 19, 1)
+    vdp_reg_write(mut mut_bus.vdp, 20, 0)
+    vdp_reg_write(mut mut_bus.vdp, 21, 0)
+    vdp_reg_write(mut mut_bus.vdp, 22, 0)
+    vdp_reg_write(mut mut_bus.vdp, 21, 0x00)
+    vdp_reg_write(mut mut_bus.vdp, 22, 0x80)
+    vdp_reg_write(mut mut_bus.vdp, 23, 0x7F)
+    vdp_test_setup_write(mut mut_bus.vdp, 0x0000, 0x25)
+    genesis_dma_update(mut mut_bus, 0)
+    assert vdp_vsram_word(mut_bus.vdp, 0) == 0x0123
+}
+
+test "VRAM fill DMA writes the fill byte across auto-incremented addresses" {
+    let mut_vdp = vdp_test_ready()
+    vdp_reg_write(mut mut_vdp, 1, 0x54)
+    vdp_reg_write(mut mut_vdp, 15, 1)
+    vdp_reg_write(mut mut_vdp, 19, 4)
+    vdp_reg_write(mut mut_vdp, 20, 0)
+    vdp_reg_write(mut mut_vdp, 23, 0x80)
+    vdp_test_setup_write(mut mut_vdp, 0x0300, 0x01)
+    vdp_data_write(mut mut_vdp, 0xAB00)
+    let _kick = vdp_ctrl_write(mut mut_vdp, ((0x21 & 3) << 14) | 0x0300)
+    let kick2 = vdp_ctrl_write(mut mut_vdp, ((0x0300 >> 14) & 3) | ((0x21 & 0x3C) << 2))
+    assert kick2 || mut_vdp.dmafill
+    if mut_vdp.dmafill {
+        mut_vdp.dma_length = vdp_dma_length_regs(mut_vdp)
+        mut_vdp.dmafill = false
+        mut_vdp.dma_kind = DmaKind.Fill
+    }
+    mut_vdp.addr = 0x0300
+    vdp_dma_fill_step(mut mut_vdp, 4)
+    assert vdp_vram_byte(mut_vdp, 0x0301) == 0xAB
+    assert vdp_vram_byte(mut_vdp, 0x0300) == 0xAB
+    assert vdp_vram_byte(mut_vdp, 0x0303) == 0xAB
+    assert vdp_vram_byte(mut_vdp, 0x0302) == 0xAB
+}
+
+test "VRAM copy DMA copies bytes from the source address" {
+    let mut_vdp = vdp_test_ready()
+    vdp_reg_write(mut mut_vdp, 1, 0x54)
+    vdp_reg_write(mut mut_vdp, 15, 1)
+    mut_vdp.vram[0x0400] = 0x11
+    mut_vdp.vram[0x0401] = 0x22
+    mut_vdp.vram[0x0402] = 0x33
+    mut_vdp.code = 0x30
+    mut_vdp.addr = 0x0500
+    mut_vdp.dma_src = 0x0401
+    vdp_dma_copy_step(mut mut_vdp, 3)
+    assert mut_vdp.vram[0x0501] == 0x11
+    assert mut_vdp.vram[0x0500] == 0x00
+    assert mut_vdp.vram[0x0503] == 0x33
+    assert mut_vdp.dma_src == 0x0404
+}
+
+test "Window split clipping places Plane W on the selected side of Plane A" {
+    let mut_vdp = vdp_test_ready()
+    vdp_window_clip(mut mut_vdp, 0x04, true)
+    assert mut_vdp.clip_w.enable
+    assert mut_vdp.clip_a.enable
+    assert mut_vdp.clip_w.left == 0
+    assert mut_vdp.clip_w.right == 4
+    assert mut_vdp.clip_a.left == 4
+    assert mut_vdp.clip_a.right == 20
+    vdp_window_clip(mut mut_vdp, 0x84, true)
+    assert mut_vdp.clip_a.left == 0
+    assert mut_vdp.clip_a.right == 4
+    assert mut_vdp.clip_w.left == 4
+    assert mut_vdp.clip_w.right == 20
+}
+
+test "sprite overflow flag sets when more sprites land on a scanline than the H40 limit" {
+    let mut_vdp = vdp_test_ready()
+    vdp_reg_write(mut mut_vdp, 5, 0x7E)
+    vdp_apply_width(mut mut_vdp)
+    let mut_i = 0u16
+    loop {
+        if mut_i >= 21 {
+            break
+        }
+        let base = mut_i << 3
+        vdp_sat_set_word(mut mut_vdp, base, 0x80)
+        vdp_vram_set_word(mut mut_vdp, mut_vdp.satb + base, 0x80)
+        let link = if mut_i == 20 { 0u16 } else { mut_i + 1 }
+        vdp_sat_set_word(mut mut_vdp, base + 2, link)
+        vdp_vram_set_word(mut mut_vdp, mut_vdp.satb + base + 2, link)
+        vdp_vram_set_word(mut mut_vdp, mut_vdp.satb + base + 4, 0)
+        vdp_vram_set_word(mut mut_vdp, mut_vdp.satb + base + 6, 0x80 + mut_i)
+        mut_i += 1
+    }
+    vdp_parse_satb(mut mut_vdp, 0)
+    assert (mut_vdp.status & 0x40) != 0
+    assert mut_vdp.obj_count1 == 20
+}
+
+test "sprite masking hides later sprites after a zero X coordinate" {
+    let mut_vdp = vdp_test_ready()
+    vdp_reg_write(mut mut_vdp, 5, 0x7E)
+    vdp_apply_width(mut mut_vdp)
+    vdp_sat_set_word(mut mut_vdp, 0, 0x81)
+    vdp_sat_set_word(mut mut_vdp, 2, 1)
+    vdp_vram_set_word(mut mut_vdp, mut_vdp.satb + 4, 1)
+    vdp_vram_set_word(mut mut_vdp, mut_vdp.satb + 6, 0x90)
+    vdp_sat_set_word(mut mut_vdp, 8, 0x81)
+    vdp_sat_set_word(mut mut_vdp, 10, 2)
+    vdp_vram_set_word(mut mut_vdp, mut_vdp.satb + 12, 1)
+    vdp_vram_set_word(mut mut_vdp, mut_vdp.satb + 14, 0)
+    vdp_sat_set_word(mut mut_vdp, 16, 0x81)
+    vdp_sat_set_word(mut mut_vdp, 18, 0)
+    vdp_vram_set_word(mut mut_vdp, mut_vdp.satb + 20, 1)
+    vdp_vram_set_word(mut mut_vdp, mut_vdp.satb + 22, 0xA0)
+    mut_vdp.vram[32] = 0xFF
+    mut_vdp.vram[33] = 0xFF
+    vdp_parse_satb(mut mut_vdp, 0)
+    vdp_clear_linebufs(mut mut_vdp)
+    vdp_render_obj(mut mut_vdp, 1)
+    let first: u8 = mut_vdp.linebuf_b[0x30]
+    let masked: u8 = mut_vdp.linebuf_b[0x40]
+    assert first != 0
+    assert masked == 0
+}
+
+test "shadow and highlight color rules expand CRAM through the RGB565 pipeline" {
+    let mut_vdp = vdp_test_ready()
+    vdp_reg_write(mut mut_vdp, 12, 0x89)
+    mut_vdp.cram[1] = 0x49
+    let shadow = vdp_cram_rgb(mut_vdp, 1, 0)
+    let normal = vdp_cram_rgb(mut_vdp, 1, 1)
+    let highlight = vdp_cram_rgb(mut_vdp, 1, 2)
+    assert shadow.0 < normal.0
+    assert highlight.0 > normal.0
+    assert shadow.1 < normal.1
+    assert highlight.1 > normal.1
+}

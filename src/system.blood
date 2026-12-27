@@ -1,0 +1,944 @@
+namespace genesis
+
+@derive(Copy, Eq, Show)
+priv enum RegionSelect {
+    NtscU
+    NtscJ
+    Pal
+}
+
+@derive(Copy, Eq, Show)
+priv struct GenesisPad {
+    th: bool
+    ctrl: u8
+    data: u8
+}
+
+priv fn pad_new() -> GenesisPad {
+    GenesisPad { th: true, ctrl: 0, data: 0x40 }
+}
+
+priv fn pad_read(pad: GenesisPad) -> u8 {
+    let buttons = 0x3Fu8
+    if pad.th {
+        0x40 | buttons
+    } else {
+        buttons & 0x3F
+    }
+}
+
+priv fn pad_write(mut pad: GenesisPad, data: u8, ctrl: u8) {
+    pad.data = data
+    pad.ctrl = ctrl
+    if (ctrl & 0x40) != 0 {
+        pad.th = (data & 0x40) != 0
+    } else {
+        pad.th = true
+    }
+}
+
+priv fn io_reset(pal: bool, japan: bool) -> Vec<u8> {
+    let mut_regs = Vec.filled(16, 0u8)
+    let region_code = if pal {
+        if japan { 0x40u8 } else { 0xC0u8 }
+    } else if japan {
+        0x00u8
+    } else {
+        0x80u8
+    }
+    mut_regs[0] = region_code | 0x20
+    mut_regs[7] = 0xFF
+    mut_regs[10] = 0xFF
+    mut_regs[13] = 0xFB
+    mut_regs
+}
+
+priv fn io_read(bus: M68kBus, offset: u8) -> u8 {
+    match offset {
+        0x01 | 0x02 | 0x03 => {
+            let mask = 0x80 | bus.io_regs[(offset + 3).to_u64()]
+            let data = if offset == 1 {
+                pad_read(bus.pad0)
+            } else if offset == 2 {
+                pad_read(bus.pad1)
+            } else {
+                0x7F
+            }
+            (bus.io_regs[offset.to_u64()] & mask) | (data & ~mask)
+        },
+        _ => bus.io_regs[offset.to_u64()],
+    }
+}
+
+priv fn io_write(mut bus: M68kBus, offset: u8, data: u8) {
+    match offset {
+        0x01 => {
+            bus.io_regs[1] = data
+            pad_write(mut bus.pad0, data, bus.io_regs[4])
+        },
+        0x02 => {
+            bus.io_regs[2] = data
+            pad_write(mut bus.pad1, data, bus.io_regs[5])
+        },
+        0x03 => {
+            bus.io_regs[3] = data
+        },
+        0x04 => {
+            if data != bus.io_regs[4] {
+                bus.io_regs[4] = data
+                pad_write(mut bus.pad0, bus.io_regs[1], data)
+            }
+        },
+        0x05 => {
+            if data != bus.io_regs[5] {
+                bus.io_regs[5] = data
+                pad_write(mut bus.pad1, bus.io_regs[2], data)
+            }
+        },
+        0x06 => {
+            bus.io_regs[6] = data
+        },
+        0x07 | 0x0A | 0x0D => {
+            bus.io_regs[offset.to_u64()] = data
+        },
+        0x09 | 0x0C | 0x0F => {
+            bus.io_regs[offset.to_u64()] = data & 0xF8
+        },
+        _ => {},
+    }
+}
+
+priv fn genesis_open_bus_word(bus: M68kBus, addr: u32) -> u16 {
+    let even = addr & ~1
+    if even < 0x400000 {
+        cart_read16(bus.cart, even)
+    } else if even >= 0xE00000 {
+        let a = (even & 0xFFFF).to_u64()
+        (bus.wram[a].to_u16() << 8) | bus.wram[a + 1].to_u16()
+    } else {
+        bus.open_bus
+    }
+}
+
+priv fn genesis_dma_read16(mut bus: M68kBus, source: u32) -> u16 {
+    let addr = source & 0xFFFFFF
+    if addr <= 0x7FFFFF {
+        if addr < 0x400000 {
+            cart_read16(bus.cart, addr)
+        } else {
+            genesis_open_bus_word(bus, addr)
+        }
+    } else if addr <= 0xA0FFFF {
+        if genesis_z80_granted(bus.machine) {
+            let a = (addr & 0x1FFF).to_u64()
+            let b = bus.zram[a]
+            (b.to_u16() << 8) | b.to_u16()
+        } else {
+            0xFFFF
+        }
+    } else if addr <= 0xA1001F {
+        let v = io_read(bus, ((addr >> 1) & 0x0F).to_u8())
+        (v.to_u16() << 8) | v.to_u16()
+    } else if addr >= 0xE00000 {
+        let a = (addr & 0xFFFF).to_u64()
+        (bus.wram[a].to_u16() << 8) | bus.wram[a + 1].to_u16()
+    } else {
+        genesis_open_bus_word(bus, addr)
+    }
+}
+
+priv fn genesis_68k_vdp_cycles(bus: M68kBus) -> u32 {
+    if bus.live_on {
+        bus.insn_master
+    } else {
+        bus.vdp.master
+    }
+}
+
+priv fn genesis_68k_status_cycles(bus: M68kBus) -> u32 {
+    if bus.live_on {
+        bus.insn_master.wrapping_add(bus.insn_mcycles)
+    } else {
+        bus.vdp.master
+    }
+}
+
+priv fn genesis_vdp_enter(mut bus: M68kBus) -> u32 {
+    let saved = bus.vdp.master
+    if bus.live_on && !(bus.vdp.fifo_stalled) {
+        bus.vdp.master = bus.insn_master
+    }
+    saved
+}
+
+priv fn genesis_vdp_leave(mut bus: M68kBus, saved: u32) {
+    if bus.vdp.master < saved {
+        bus.vdp.master = saved
+    }
+}
+
+priv fn genesis_dma_update(mut bus: M68kBus, cycles: u32) {
+    if bus.vdp.dma_length == 0 {
+        return
+    }
+    let rate = vdp_dma_rate(bus.vdp)
+    let mut_cycles = cycles
+    if bus.vdp.dma_kind is DmaKind.Fill && bus.vdp.dmafill {
+        mut_cycles = mut_cycles.wrapping_add(2 * (MCYCLES_PER_LINE / rate))
+    }
+    let dma_cycles_avail = if (bus.vdp.status & 8) != 0 {
+        ((bus.vdp.lines_per_frame.to_u32() - bus.vdp.viewport_h.to_u32() - 1) * MCYCLES_PER_LINE).wrapping_sub(mut_cycles)
+    } else {
+        (bus.vdp.mcycles_vdp + MCYCLES_PER_LINE).wrapping_sub(mut_cycles)
+    }
+    let mut_bytes = (dma_cycles_avail * rate) / MCYCLES_PER_LINE
+    let mut_dma_cycles = dma_cycles_avail
+    if bus.vdp.dma_length < mut_bytes {
+        mut_bytes = bus.vdp.dma_length
+        mut_dma_cycles = (mut_bytes * MCYCLES_PER_LINE) / rate
+    }
+    bus.vdp.dma_end = mut_cycles.wrapping_add(mut_dma_cycles)
+    if bus.vdp.dma_kind is DmaKind.BusCramVsram || bus.vdp.dma_kind is DmaKind.BusVram {
+        bus.vdp.stall_until = bus.vdp.dma_end
+    } else {
+        bus.vdp.status = bus.vdp.status | 0x02
+    }
+    if mut_bytes > 0 {
+        bus.vdp.dma_length -= mut_bytes
+        if bus.vdp.dma_kind is DmaKind.Fill {
+            vdp_dma_fill_step(mut bus.vdp, mut_bytes)
+        } else if bus.vdp.dma_kind is DmaKind.Copy {
+            vdp_dma_copy_step(mut bus.vdp, mut_bytes)
+        } else {
+            let mut_left = mut_bytes
+            let mut_source = (bus.vdp.regs[23].to_u32() << 17) | (bus.vdp.dma_src.to_u32() << 1)
+            loop {
+                if mut_left == 0 {
+                    break
+                }
+                let data = genesis_dma_read16(mut bus, mut_source)
+                vdp_bus_write(mut bus.vdp, data)
+                mut_source = mut_source + 2
+                mut_source = (bus.vdp.regs[23].to_u32() << 17) | (mut_source & 0x1FFFF)
+                mut_left -= 1
+            }
+            bus.vdp.dma_src = ((mut_source >> 1) & 0xFFFF).to_u16()
+        }
+        if bus.vdp.dma_length == 0 {
+            vdp_dma_finish_regs(mut bus.vdp)
+            if bus.vdp.cached_write >= 0 {
+                let cached = bus.vdp.cached_write.to_u16()
+                bus.vdp.cached_write = -1
+                let kick = vdp_ctrl_write(mut bus.vdp, cached)
+                if kick {
+                    genesis_dma_update(mut bus, bus.vdp.master)
+                }
+            }
+        }
+    }
+}
+
+priv fn genesis_fm_read(bus: M68kBus, addr: u32) -> u8 {
+    if (addr & 3) != 0 {
+        return 0
+    }
+    if bus.vdp.master < bus.fm_busy_until {
+        0x80
+    } else {
+        0
+    }
+}
+
+priv fn genesis_fm_write(mut bus: M68kBus, addr: u32, _value: u8) {
+    if (addr & 1) != 0 {
+        let cycles = bus.vdp.master
+        bus.fm_busy_until = (((cycles + 41) / 42) + 32) * 42
+    }
+}
+
+priv fn genesis_read16(mut bus: M68kBus, addr: u32) -> u16 {
+    let even = addr & 0xFFFFFE
+    let mut_value = bus.open_bus
+    if even < 0x400000 {
+        mut_value = cart_read16(bus.cart, even)
+    } else if even >= 0xA04000 && even <= 0xA05FFF {
+        let value = genesis_fm_read(bus, even)
+        mut_value = (value.to_u16() << 8) | value.to_u16()
+    } else if even >= 0xA00000 && even <= 0xA0FFFF {
+        bus.vdp.master = bus.vdp.master.wrapping_add(7)
+        bus.live_clock = bus.live_clock + 1
+        bus.stall_cycles = bus.stall_cycles + 1
+        mut_value = genesis_68k_z80_read(bus.machine, bus.zram, even, true, bus.open_bus)
+    } else if even >= 0xA10000 && even <= 0xA1001F {
+        let hi = io_read(bus, ((even >> 1) & 0x0F).to_u8())
+        mut_value = (hi.to_u16() << 8) | hi.to_u16()
+    } else if even >= 0xA11100 && even <= 0xA11101 {
+        mut_value = genesis_busack_read(bus.machine, bus.open_bus, true)
+    } else if even >= 0xA11200 && even <= 0xA11201 {
+        mut_value = bus.open_bus
+    } else if even >= 0xA14000 && even <= 0xA14003 {
+        mut_value = bus.open_bus
+    } else if even >= 0xC00000 && even <= 0xC0001F {
+        match even & 0x1C {
+            0x00 => {
+                mut_value = vdp_data_read(mut bus.vdp)
+            },
+            0x04 => {
+                let status = vdp_status_read(mut bus.vdp, genesis_68k_status_cycles(bus))
+                mut_value = (status & 0x3FF) | (genesis_open_bus_word(bus, bus.cpu_pc) & 0xFC00)
+            },
+            0x08 | 0x0C => {
+                mut_value = vdp_hvc_read(bus.vdp, genesis_68k_vdp_cycles(bus))
+            },
+            _ => {},
+        }
+    } else if even >= 0xE00000 {
+        let a = (even & 0xFFFF).to_u64()
+        mut_value = (bus.wram[a].to_u16() << 8) | bus.wram[a + 1].to_u16()
+    }
+    bus.open_bus = mut_value
+    mut_value
+}
+
+priv fn genesis_write16(mut bus: M68kBus, addr: u32, value: u16) {
+    let even = addr & 0xFFFFFE
+    bus.open_bus = value
+    if even < 0x400000 {
+        cart_write8(mut bus.cart, even, (value >> 8).to_u8())
+        cart_write8(mut bus.cart, even + 1, (value & 0xFF).to_u8())
+    } else if even >= 0xA04000 && even <= 0xA05FFF {
+        genesis_fm_write(mut bus, even, (value >> 8).to_u8())
+        genesis_fm_write(mut bus, even + 1, (value & 0xFF).to_u8())
+    } else if even >= 0xA00000 && even <= 0xA0FFFF {
+        bus.vdp.master = bus.vdp.master.wrapping_add(7)
+        bus.live_clock = bus.live_clock + 1
+        bus.stall_cycles = bus.stall_cycles + 1
+        genesis_68k_z80_write(bus.machine, mut bus.zram, even, value, true)
+    } else if even >= 0xA10000 && even <= 0xA1001F {
+        io_write(mut bus, ((even >> 1) & 0x0F).to_u8(), (value & 0xFF).to_u8())
+    } else if even >= 0xA11100 && even <= 0xA11101 {
+        let before = genesis_zstate(bus.machine)
+        if before == 1 && (value & 0x0100) != 0 {
+            genesis_sync_z80_now(mut bus)
+        }
+        genesis_busreq_write(mut bus.machine, value, true)
+        if before == 3 && (value & 0x0100) == 0 {
+            bus.z80.tstates = ((bus.vdp.master.to_u64() + 14) / 15)
+        }
+    } else if even >= 0xA11200 && even <= 0xA11201 {
+        let before = genesis_zstate(bus.machine)
+        let release = (value & 0x0100) != 0
+        if !(release) && before == 1 {
+            genesis_sync_z80_now(mut bus)
+        }
+        genesis_reset_write(mut bus.machine, value, true)
+        if release && (before == 0 || before == 2) {
+            if before == 0 {
+                bus.z80.tstates = ((bus.vdp.master.to_u64() + 14) / 15)
+            }
+            genesis_z80_reset(mut bus.z80)
+        }
+    } else if even >= 0xA13000 && even <= 0xA130FF {
+        cart_write8(mut bus.cart, even, (value >> 8).to_u8())
+        cart_write8(mut bus.cart, even + 1, (value & 0xFF).to_u8())
+    } else if even >= 0xA14000 && even <= 0xA14003 {
+        bus.tmss = value
+    } else if even >= 0xC00000 && even <= 0xC0001F {
+        match even & 0x1C {
+            0x00 => {
+                let saved = genesis_vdp_enter(mut bus)
+                vdp_data_write(mut bus.vdp, value)
+                if bus.vdp.dmafill {
+                    bus.vdp.dma_length = vdp_dma_length_regs(bus.vdp)
+                    bus.vdp.dmafill = false
+                    genesis_dma_update(mut bus, bus.vdp.master)
+                }
+                genesis_vdp_leave(mut bus, saved)
+                genesis_apply_vdp_stall(mut bus)
+            },
+            0x04 => {
+                let saved = genesis_vdp_enter(mut bus)
+                let kick = vdp_ctrl_write(mut bus.vdp, value)
+                if kick {
+                    genesis_dma_update(mut bus, bus.vdp.master)
+                    if bus.vdp.dma_kind is DmaKind.BusCramVsram || bus.vdp.dma_kind is DmaKind.BusVram {
+                        bus.dma_insn_stall = true
+                    }
+                }
+                genesis_vdp_leave(mut bus, saved)
+                genesis_apply_vdp_stall(mut bus)
+            },
+            _ => {},
+        }
+    } else if even >= 0xE00000 {
+        let a = (even & 0xFFFF).to_u64()
+        bus.wram[a] = (value >> 8).to_u8()
+        bus.wram[a + 1] = (value & 0xFF).to_u8()
+    }
+}
+
+priv fn genesis_read8(mut bus: M68kBus, addr: u32) -> u8 {
+    let even = addr & ~1
+    if even >= 0xC00000 && even <= 0xC0001F {
+        match addr & 0x1D {
+            0x00 => {
+                return (vdp_data_read(mut bus.vdp) >> 8).to_u8()
+            },
+            0x01 => {
+                return (vdp_data_read(mut bus.vdp) & 0xFF).to_u8()
+            },
+            0x04 => {
+                let status = vdp_status_read(mut bus.vdp, genesis_68k_status_cycles(bus))
+                return ((status >> 8) & 3).to_u8() | (genesis_open_bus_word(bus, bus.cpu_pc) >> 8).to_u8() & 0xFC
+            },
+            0x05 => {
+                let status = vdp_status_read(mut bus.vdp, genesis_68k_status_cycles(bus))
+                return (status & 0xFF).to_u8()
+            },
+            0x08 | 0x0C => {
+                let hv = vdp_hvc_read(bus.vdp, genesis_68k_vdp_cycles(bus))
+                return (hv >> 8).to_u8()
+            },
+            0x09 | 0x0D => {
+                return (vdp_hvc_read(bus.vdp, genesis_68k_vdp_cycles(bus)) & 0xFF).to_u8()
+            },
+            _ => {},
+        }
+    }
+    if even >= 0xA04000 && even <= 0xA05FFF {
+        return genesis_fm_read(bus, addr)
+    }
+    if even >= 0xA00000 && even <= 0xA0FFFF {
+        bus.vdp.master = bus.vdp.master.wrapping_add(7)
+        bus.live_clock = bus.live_clock + 1
+        bus.stall_cycles = bus.stall_cycles + 1
+        let word = genesis_68k_z80_read(bus.machine, bus.zram, addr, false, bus.open_bus)
+        let mut_byte = (word >> 8).to_u8()
+        if (addr & 1) != 0 {
+            mut_byte = (word & 0xFF).to_u8()
+        }
+        return mut_byte
+    }
+    if even >= 0xA10000 && even <= 0xA1001F {
+        return io_read(bus, (((addr >> 1) & 0x0F)).to_u8())
+    }
+    if even >= 0xA11100 && even <= 0xA11101 {
+        let word = genesis_busack_read(bus.machine, bus.open_bus, false)
+        if (addr & 1) != 0 {
+            return (word & 0xFF).to_u8()
+        }
+        return (word >> 8).to_u8()
+    }
+    let word = genesis_read16(mut bus, even)
+    if (addr & 1) != 0 {
+        (word & 0xFF).to_u8()
+    } else {
+        (word >> 8).to_u8()
+    }
+}
+
+priv fn genesis_write8(mut bus: M68kBus, addr: u32, value: u8) {
+    let even = addr & ~1
+    if even >= 0xC00000 && even <= 0xC0001F {
+        let word = (value.to_u16() << 8) | value.to_u16()
+        match even & 0x1C {
+            0x00 => {
+                let saved = genesis_vdp_enter(mut bus)
+                vdp_data_write(mut bus.vdp, word)
+                if bus.vdp.dmafill {
+                    bus.vdp.dma_length = vdp_dma_length_regs(bus.vdp)
+                    bus.vdp.dmafill = false
+                    genesis_dma_update(mut bus, bus.vdp.master)
+                }
+                genesis_vdp_leave(mut bus, saved)
+                genesis_apply_vdp_stall(mut bus)
+                return
+            },
+            0x04 => {
+                let saved = genesis_vdp_enter(mut bus)
+                let kick = vdp_ctrl_write(mut bus.vdp, word)
+                if kick {
+                    genesis_dma_update(mut bus, bus.vdp.master)
+                    if bus.vdp.dma_kind is DmaKind.BusCramVsram || bus.vdp.dma_kind is DmaKind.BusVram {
+                        bus.dma_insn_stall = true
+                    }
+                }
+                genesis_vdp_leave(mut bus, saved)
+                genesis_apply_vdp_stall(mut bus)
+                return
+            },
+            _ => {
+                return
+            },
+        }
+    }
+    if even >= 0xA04000 && even <= 0xA05FFF {
+        genesis_fm_write(mut bus, addr, value)
+        return
+    }
+    if even >= 0xA00000 && even <= 0xA0FFFF {
+        bus.vdp.master = bus.vdp.master.wrapping_add(7)
+        bus.live_clock = bus.live_clock + 1
+        bus.stall_cycles = bus.stall_cycles + 1
+        let word = if (addr & 1) != 0 { value.to_u16() } else { value.to_u16() << 8 }
+        genesis_68k_z80_write(bus.machine, mut bus.zram, addr, word, false)
+        return
+    }
+    if even >= 0xA10000 && even <= 0xA1001F {
+        if (addr & 1) != 0 {
+            io_write(mut bus, (((addr >> 1) & 0x0F)).to_u8(), value)
+        }
+        return
+    }
+    if even >= 0xA11100 && even <= 0xA11101 {
+        if (addr & 1) == 0 {
+            let before = genesis_zstate(bus.machine)
+            if before == 1 && (value & 1) != 0 {
+                genesis_sync_z80_now(mut bus)
+            }
+            genesis_busreq_write(mut bus.machine, value.to_u16(), false)
+            if before == 3 && (value & 1) == 0 {
+                bus.z80.tstates = ((bus.vdp.master.to_u64() + 14) / 15)
+            }
+        }
+        return
+    }
+    if even >= 0xA11200 && even <= 0xA11201 {
+        if (addr & 1) == 0 {
+            let before = genesis_zstate(bus.machine)
+            let release = (value & 1) != 0
+            if !(release) && before == 1 {
+                genesis_sync_z80_now(mut bus)
+            }
+            genesis_reset_write(mut bus.machine, value.to_u16(), false)
+            if release && (before == 0 || before == 2) {
+                if before == 0 {
+                    bus.z80.tstates = ((bus.vdp.master.to_u64() + 14) / 15)
+                }
+                genesis_z80_reset(mut bus.z80)
+            }
+        }
+        return
+    }
+    if even >= 0xE00000 {
+        bus.wram[(addr & 0xFFFF).to_u64()] = value
+        return
+    }
+    if even < 0x400000 {
+        cart_write8(mut bus.cart, addr, value)
+    }
+}
+
+priv fn genesis_sync_z80_bus(mut bus: M68kBus) {
+    bus.z80_bus.genesis_zram = bus.zram.clone()
+    bus.z80_bus.genesis_wram = bus.wram.clone()
+    bus.z80_bus.genesis_rom = bus.cart.rom.clone()
+    bus.z80_bus.genesis_bank = bus.machine.bank
+    bus.z80_bus.genesis_tstates = bus.z80.tstates
+    bus.z80_bus.genesis_dma_end = bus.vdp.dma_end
+    bus.z80_bus.genesis_dma_bus = bus.vdp.dma_kind is DmaKind.BusCramVsram || bus.vdp.dma_kind is DmaKind.BusVram
+    bus.z80_bus.genesis_fm_busy_until = bus.fm_busy_until
+}
+
+priv fn genesis_unsync_z80_bus(mut bus: M68kBus) {
+    bus.zram = bus.z80_bus.genesis_zram.clone()
+    bus.wram = bus.z80_bus.genesis_wram.clone()
+    bus.machine.bank = bus.z80_bus.genesis_bank
+    bus.z80.tstates = bus.z80_bus.genesis_tstates
+    bus.fm_busy_until = bus.z80_bus.genesis_fm_busy_until
+}
+
+priv fn genesis_z80_reset(mut cpu: Z80) {
+    cpu.pc = 0
+    cpu.i = 0
+    cpu.r = 0
+    cpu.im = 0
+    cpu.iff1 = false
+    cpu.iff2 = false
+    cpu.ei = false
+    cpu.halt = false
+    cpu.wz = cpu.pc
+}
+
+priv fn genesis_apply_vdp_stall(mut bus: M68kBus) {
+    if bus.vdp.stall_until > bus.vdp.master {
+        bus.vdp.master = bus.vdp.stall_until
+    }
+}
+
+priv fn genesis_sync_z80_now(mut bus: M68kBus) {
+    if genesis_zstate(bus.machine) == 1 {
+        genesis_run_z80_until(mut bus, bus.vdp.master)
+    }
+}
+
+priv fn genesis_run_z80_until(mut bus: M68kBus, target_master: u32) {
+    if genesis_zstate(bus.machine) != 1 {
+        return
+    }
+    genesis_sync_z80_bus(mut bus)
+    bus.z80.irq = bus.machine.z80_irq
+    loop {
+        let z80_master = (bus.z80.tstates * 15).to_u32()
+        if z80_master >= target_master {
+            break
+        }
+        bus.z80_bus.genesis_tstates = bus.z80.tstates
+        z80_step(mut bus.z80, mut bus.z80_bus)
+        if bus.z80_bus.genesis_tstates > bus.z80.tstates {
+            bus.z80.tstates = bus.z80_bus.genesis_tstates
+        }
+        if bus.z80.tstates > 2_000_000_000 {
+            break
+        }
+    }
+    genesis_unsync_z80_bus(mut bus)
+}
+
+priv fn genesis_catch_clock(mut bus: M68kBus, mut cpu: M68k) {
+    if bus.stall_cycles != 0 {
+        cpu.clock = cpu.clock + bus.stall_cycles.to_u64()
+        bus.stall_cycles = 0
+    }
+    let want = bus.slice_master.wrapping_add(((cpu.clock.wrapping_sub(bus.slice_clock)) * 7).to_u32())
+    if want > bus.vdp.master {
+        bus.vdp.master = want
+    } else if bus.vdp.master > want {
+        let extra = bus.vdp.master - want
+        cpu.clock = cpu.clock + ((extra + 6) / 7).to_u64()
+        bus.live_clock = cpu.clock
+    }
+}
+
+priv fn genesis_run_68k_until(mut bus: M68kBus, mut cpu: M68k, target_master: u32) {
+    bus.live_on = true
+    bus.slice_master = bus.vdp.master
+    bus.slice_clock = cpu.clock
+    bus.live_clock = cpu.clock
+    loop {
+        if bus.vdp.master >= target_master {
+            break
+        }
+        if bus.vdp.stall_until > bus.vdp.master {
+            let stall = if bus.vdp.stall_until < target_master { bus.vdp.stall_until } else { target_master }
+            bus.vdp.master = stall
+            genesis_catch_clock(mut bus, mut cpu)
+            continue
+        }
+        let delayed = bus.vdp.irq_delay
+        let irq_level = if delayed { 0u8 } else { vdp_irq_level(bus.vdp) }
+        m68k_set_ipl(mut cpu, irq_level)
+        let before_mask = ((cpu.sr >> 8) & 7).to_u8()
+        bus.cpu_pc = cpu.pc
+        let irq_now = irq_level != 0 && (irq_level > before_mask || (irq_level == 7 && cpu.nmi_edge))
+        if !(irq_now) && bus.vdp.master >= cpu.refresh_master {
+            cpu.refresh_master = bus.vdp.master.wrapping_add(896)
+            cpu.refresh_at = cpu.clock + 128
+            cpu.clock += 2
+            bus.live_clock = cpu.clock
+            bus.vdp.master = bus.vdp.master.wrapping_add(14)
+            if bus.vdp.master >= target_master {
+                break
+            }
+        }
+        bus.vdp.fifo_stalled = false
+        bus.insn_master = bus.vdp.master
+        bus.insn_mcycles = m68k_opcode_mcycles(cpu.ir)
+        let irq_before = bus.vdp.master
+        let taking_irq = irq_level != 0 && (irq_level > ((cpu.sr >> 8) & 7).to_u8() || (irq_level == 7 && cpu.nmi_edge))
+        let _cycles = m68k_step(mut cpu, mut bus)
+        if taking_irq {
+            bus.vdp.master = irq_before.wrapping_add(_cycles * 7)
+            vdp_irq_ack(mut bus.vdp)
+        }
+        if delayed {
+            bus.vdp.irq_delay = false
+        }
+        if cpu.refresh_skip && bus.vdp.master >= cpu.refresh_master {
+            cpu.refresh_master = cpu.refresh_master.wrapping_add(896)
+            cpu.refresh_at += 128
+        }
+        let lowered = ((cpu.sr >> 8) & 7).to_u8()
+        if !(taking_irq) && lowered < before_mask && !(delayed) {
+            let pending = vdp_irq_level(bus.vdp)
+            if pending > lowered {
+                cpu.clock = cpu.clock.wrapping_sub(_cycles.to_u64())
+                bus.vdp.master = irq_before
+                bus.live_clock = cpu.clock
+                bus.insn_master = irq_before
+                m68k_set_ipl(mut cpu, pending)
+                let icost = m68k_step(mut cpu, mut bus)
+                bus.vdp.master = irq_before.wrapping_add(icost * 7)
+                vdp_irq_ack(mut bus.vdp)
+                cpu.clock = cpu.clock.wrapping_add(_cycles.to_u64())
+                bus.vdp.master = bus.vdp.master.wrapping_add(_cycles * 7)
+                bus.live_clock = cpu.clock
+            }
+        }
+        let after_mask = ((cpu.sr >> 8) & 7).to_u8()
+        if after_mask > before_mask && (after_mask == 6 || after_mask == 4) {
+            vdp_irq_ack(mut bus.vdp)
+        }
+        genesis_catch_clock(mut bus, mut cpu)
+        if bus.vdp.fifo_stalled {
+            bus.vdp.fifo_stalled = false
+            let stalled = bus.vdp.stall_until.wrapping_add(_cycles * 7)
+            if stalled > bus.vdp.master {
+                bus.vdp.master = stalled
+            }
+            genesis_catch_clock(mut bus, mut cpu)
+        }
+        if bus.vdp.dma_length != 0 && (bus.vdp.dma_kind is DmaKind.BusCramVsram || bus.vdp.dma_kind is DmaKind.BusVram) {
+            if bus.vdp.master < bus.vdp.dma_end {
+                bus.vdp.master = bus.vdp.dma_end
+                genesis_catch_clock(mut bus, mut cpu)
+            }
+        }
+        if bus.dma_insn_stall {
+            bus.dma_insn_stall = false
+            bus.vdp.master = bus.vdp.master.wrapping_add(bus.insn_mcycles)
+            genesis_catch_clock(mut bus, mut cpu)
+        }
+        if cpu.halted {
+            bus.vdp.master = target_master
+            genesis_catch_clock(mut bus, mut cpu)
+            break
+        }
+    }
+    bus.live_on = false
+}
+
+priv fn genesis_hint(mut bus: M68kBus) {
+    if bus.vdp.h_counter == 0 {
+        bus.vdp.h_counter = bus.vdp.regs[10]
+        bus.vdp.hint_pending = true
+    } else {
+        bus.vdp.h_counter = bus.vdp.h_counter.wrapping_sub(1)
+    }
+}
+
+priv fn genesis_adjust_frame_cycles(mut bus: M68kBus, mut cpu: M68k) {
+    let frame_cycles = bus.vdp.lines_per_frame.to_u32() * MCYCLES_PER_LINE
+    if cpu.refresh_master > frame_cycles {
+        cpu.refresh_master = cpu.refresh_master - frame_cycles
+    } else {
+        cpu.refresh_master = 0
+    }
+    if bus.vdp.master > frame_cycles {
+        bus.vdp.master = bus.vdp.master - frame_cycles
+    } else {
+        bus.vdp.master = 0
+    }
+    if bus.vdp.stall_until > frame_cycles {
+        bus.vdp.stall_until = bus.vdp.stall_until - frame_cycles
+    } else {
+        bus.vdp.stall_until = 0
+    }
+    bus.vdp.dma_end = 0
+    let z80_cycles = (frame_cycles / 15).to_u64()
+    if bus.z80.tstates > z80_cycles {
+        bus.z80.tstates = bus.z80.tstates - z80_cycles
+    } else {
+        bus.z80.tstates = 0
+    }
+}
+
+priv fn genesis_frame(mut bus: M68kBus, mut cpu: M68k) {
+    bus.vdp.mcycles_vdp = 0
+    bus.vdp.fifo_cycles[0] = 0
+    bus.vdp.fifo_cycles[1] = 0
+    bus.vdp.fifo_cycles[2] = 0
+    bus.vdp.fifo_cycles[3] = 0
+    bus.vdp.interlaced = (bus.vdp.regs[12] & 0x02) != 0
+    bus.vdp.im2 = (bus.vdp.regs[12] & 0x06) == 0x06
+    if vdp_mode5(bus.vdp) {
+        if (bus.vdp.regs[1] & 0x08) != 0 {
+            bus.vdp.viewport_h = 240
+        } else {
+            bus.vdp.viewport_h = 224
+        }
+    } else {
+        bus.vdp.viewport_h = 192
+    }
+    vdp_apply_width(mut bus.vdp)
+    bus.vdp.status = bus.vdp.status & 0xFEED
+    bus.vdp.status = bus.vdp.status | 0x08
+    if bus.vdp.interlaced {
+        bus.vdp.odd_frame = !(bus.vdp.odd_frame)
+        if bus.vdp.odd_frame {
+            bus.vdp.status = bus.vdp.status | 0x10
+        }
+    }
+    if bus.vdp.dma_length != 0 {
+        genesis_dma_update(mut bus, 0)
+    }
+    if bus.vdp.h_counter == 0 {
+        bus.vdp.hint_pending = true
+    }
+    if bus.vdp.v_counter != bus.vdp.viewport_h {
+        bus.vdp.v_counter = bus.vdp.viewport_h
+        genesis_run_68k_until(mut bus, mut cpu, bus.vdp.vint_cycle)
+        genesis_run_z80_until(mut bus, bus.vdp.vint_cycle)
+        bus.vdp.status = bus.vdp.status | 0x80
+        bus.vdp.vint_pending = true
+        bus.machine.z80_irq = true
+        bus.z80.irq = true
+    }
+    genesis_run_68k_until(mut bus, mut cpu, MCYCLES_PER_LINE)
+    genesis_run_z80_until(mut bus, MCYCLES_PER_LINE)
+    bus.machine.z80_irq = false
+    bus.z80.irq = false
+    bus.vdp.mcycles_vdp = MCYCLES_PER_LINE
+    let mut_line = bus.vdp.viewport_h + 1
+    loop {
+        if mut_line >= bus.vdp.lines_per_frame - 1 {
+            break
+        }
+        bus.vdp.v_counter = mut_line
+        let line_end = bus.vdp.mcycles_vdp + MCYCLES_PER_LINE
+        genesis_run_68k_until(mut bus, mut cpu, line_end)
+        genesis_run_z80_until(mut bus, line_end)
+        bus.vdp.mcycles_vdp = line_end
+        mut_line += 1
+    }
+    bus.vdp.v_counter = mut_line
+    bus.vdp.h_counter = bus.vdp.regs[10]
+    bus.vdp.status = bus.vdp.status & ~0x08
+    if bus.vdp.dma_length != 0 {
+        genesis_dma_update(mut bus, bus.vdp.mcycles_vdp)
+    }
+    if vdp_display_on(bus.vdp) {
+        vdp_parse_satb(mut bus.vdp, -1)
+    }
+    let line_end = bus.vdp.mcycles_vdp + MCYCLES_PER_LINE
+    genesis_run_68k_until(mut bus, mut cpu, line_end)
+    genesis_run_z80_until(mut bus, line_end)
+    bus.vdp.mcycles_vdp = line_end
+    let mut_active = 0u16
+    loop {
+        if mut_active >= bus.vdp.viewport_h {
+            break
+        }
+        bus.vdp.v_counter = mut_active
+        if bus.vdp.dma_length != 0 {
+            genesis_dma_update(mut bus, bus.vdp.mcycles_vdp)
+        }
+        vdp_render_line(mut bus.vdp, mut_active)
+        genesis_hint(mut bus)
+        let active_end = bus.vdp.mcycles_vdp + MCYCLES_PER_LINE
+        genesis_run_68k_until(mut bus, mut cpu, active_end)
+        genesis_run_z80_until(mut bus, active_end)
+        bus.vdp.mcycles_vdp = active_end
+        mut_active += 1
+    }
+    genesis_adjust_frame_cycles(mut bus, mut cpu)
+}
+
+priv fn bus_genesis(move cart: Cartridge, pal: bool, japan: bool) -> M68kBus {
+    let mut_bus = bus_new(false, false)
+    mut_bus.kind = M68kBusKind.Genesis
+    mut_bus.cart = cart
+    mut_bus.wram = Vec.filled(65_536, 0u8)
+    mut_bus.zram = Vec.filled(8_192, 0u8)
+    mut_bus.vdp = vdp_new(pal)
+    mut_bus.machine = genesis_new()
+    mut_bus.machine.lines_per_frame = if pal { 313 } else { 262 }
+    mut_bus.z80 = z80_new()
+    genesis_z80_reset(mut mut_bus.z80)
+    mut_bus.z80_bus = z80_bus_genesis()
+    mut_bus.io_regs = io_reset(pal, japan)
+    mut_bus.pad0 = pad_new()
+    mut_bus.pad1 = pad_new()
+    mut_bus.open_bus = 0
+    mut_bus.tmss = 0
+    mut_bus.cpu_pc = 0
+    mut_bus.fm_busy_until = 0
+    mut_bus.live_on = false
+    mut_bus.slice_master = 0
+    mut_bus.slice_clock = 0
+    mut_bus.live_clock = 0
+    mut_bus.stall_cycles = 0
+    mut_bus
+}
+
+priv fn z80_bus_genesis() -> Z80Bus {
+    Z80Bus {
+        kind: Z80BusKind.Genesis
+        ram: []
+        log: []
+        ports: []
+        port_in: []
+        port_in_at: 0
+        logging: false
+        last_addr: 0
+        cpm_out: []
+        genesis_zram: Vec.filled(8_192, 0u8)
+        genesis_bank: 0
+        genesis_rom: []
+        genesis_wram: Vec.filled(65_536, 0u8)
+        genesis_tstates: 0
+        genesis_dma_end: 0
+        genesis_dma_bus: false
+        genesis_fm_busy_until: 0
+    }
+}
+
+priv struct HeadlessResult {
+    width: u16
+    height: u16
+    rgb: Vec<u8>
+    zram: Vec<u8>
+    wram: Vec<u8>
+    zpc: u16
+    zstate: u8
+    bank: u32
+}
+
+priv fn genesis_power_on_master(pal: bool) -> u32 {
+    let lines = if pal { 313u32 } else { 262u32 }
+    let pal_adjust = if pal { 27u32 } else { 0u32 }
+    let raw = ((lines - 192 + 159 - pal_adjust) * MCYCLES_PER_LINE) + 1004
+    (raw / 7) * 7
+}
+
+priv fn genesis_run_headless(move cart: Cartridge, region_sel: RegionSelect, frames: u32, checkpoint: u32) -> HeadlessResult {
+    let pal = region_sel is RegionSelect.Pal
+    let japan = region_sel is RegionSelect.NtscJ
+    let mut_bus = bus_genesis(move cart, pal, japan)
+    let mut_cpu = m68k_new()
+    let start_master = genesis_power_on_master(pal)
+    mut_cpu.clock = (start_master / 7).to_u64()
+    mut_bus.vdp.master = start_master
+    mut_bus.z80.tstates = (start_master / 15).to_u64()
+    let _reset = m68k_reset(mut mut_cpu, mut mut_bus)
+    mut_bus.vdp.master = (mut_cpu.clock * 7).to_u32()
+    mut_cpu.refresh_at = ((mut_cpu.clock / 128) * 128) + 128
+    mut_cpu.refresh_master = ((mut_bus.vdp.master / 896) * 896) + 896
+    let target = if checkpoint > frames { checkpoint } else { frames }
+    let mut_frame = 1u32
+    let mut_width = mut_bus.vdp.viewport_w
+    let mut_height = mut_bus.vdp.viewport_h
+    let mut_rgb: Vec<u8> = []
+    loop {
+        if mut_frame > target {
+            break
+        }
+        genesis_frame(mut mut_bus, mut mut_cpu)
+        if mut_frame == checkpoint {
+            mut_width = mut_bus.vdp.viewport_w
+            mut_height = mut_bus.vdp.viewport_h
+            let nbytes = mut_width.to_u64() * mut_height.to_u64() * 3
+            mut_rgb = Vec.with_capacity<u8>(nbytes)
+            let mut_i = 0u64
+            loop {
+                if mut_i >= nbytes {
+                    break
+                }
+                mut_rgb.push(mut_bus.vdp.framebuffer[mut_i])
+                mut_i += 1
+            }
+        }
+        mut_frame += 1
+    }
+    HeadlessResult { width: mut_width, height: mut_height, rgb: mut_rgb, zram: mut_bus.zram.clone(), wram: mut_bus.wram.clone(), zpc: mut_bus.z80.pc, zstate: genesis_zstate(mut_bus.machine), bank: mut_bus.machine.bank }
+}

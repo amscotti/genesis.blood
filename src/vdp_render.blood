@@ -1,0 +1,642 @@
+namespace genesis
+
+priv fn vdp_tile_pixel(vdp: Vdp, name: u16, row: u16, col: u16, hflip: bool, vflip: bool, im2: bool) -> u8 {
+    let height = if im2 { 16u16 } else { 8u16 }
+    let mut_row = row
+    if vflip {
+        mut_row = (height - 1) - row
+    }
+    let mut_col = col
+    if hflip {
+        mut_col = 7 - col
+    }
+    let tile_bytes = if im2 { 64u16 } else { 32u16 }
+    let addr = (name * tile_bytes) + (mut_row * 4) + (mut_col >> 1)
+    let byte = vdp_vram_byte(vdp, addr)
+    if (mut_col & 1) == 0 {
+        byte >> 4
+    } else {
+        byte & 0x0F
+    }
+}
+
+priv fn vdp_name_offset(size: u8, v_line: u16, column: u8, hflip: bool, vflip: bool) -> u16 {
+    let width = ((size >> 2) & 3).to_u16()
+    let height = (size & 3).to_u16()
+    let mut_vcol = column.to_u16()
+    let mut_vrow = v_line >> 3
+    if hflip {
+        mut_vcol = width - mut_vcol
+    }
+    if vflip {
+        mut_vrow = height - mut_vrow
+    }
+    mut_vrow + (mut_vcol * (height + 1))
+}
+
+priv fn vdp_merge_bg(bx: u8, ax: u8) -> u8 {
+    let bf = bx & 0x7F
+    let bp = (bx & 0x40) != 0
+    let b = bx & 0x0F
+    let af = ax & 0x7F
+    let ap = (ax & 0x40) != 0
+    let a = ax & 0x0F
+    let mut_c = if ap {
+        if a != 0 { af } else { bf }
+    } else if bp {
+        if b != 0 { bf } else { af }
+    } else if a != 0 {
+        af
+    } else {
+        bf
+    }
+    if (mut_c & 0x0F) == 0 {
+        mut_c = mut_c & 0x80
+    }
+    mut_c
+}
+
+priv fn vdp_merge_bg_ste(bx: u8, ax: u8) -> u8 {
+    let mut_c = vdp_merge_bg(bx, ax)
+    let ap = ax & 0x40
+    let bp = bx & 0x40
+    mut_c = mut_c | ((ap | bp) << 1)
+    if (mut_c & 0x0F) == 0 {
+        mut_c = mut_c & 0x80
+    }
+    mut_c
+}
+
+priv fn vdp_merge_bgobj(bx: u8, sx: u8) -> u8 {
+    let bf = bx & 0x3F
+    let bs = (bx & 0x80) != 0
+    let bp = (bx & 0x40) != 0
+    let b = bx & 0x0F
+    let sf = sx & 0x3F
+    let sp = (sx & 0x40) != 0
+    let s = sx & 0x0F
+    if s == 0 {
+        return bx
+    }
+    if bs {
+        return bx
+    }
+    let mut_c = if sp {
+        sf
+    } else if bp {
+        if b != 0 { bf } else { sf }
+    } else {
+        sf
+    }
+    if (mut_c & 0x0F) == 0 {
+        mut_c = mut_c & 0x80
+    }
+    mut_c | 0x80
+}
+
+priv fn vdp_merge_bgobj_ste(bx: u8, sx: u8) -> u8 {
+    let bf = bx & 0x3F
+    let bp = (bx & 0x40) != 0
+    let b = bx & 0x0F
+    let bi = (bx & 0x80) >> 1
+    let sf = sx & 0x3F
+    let sp = (sx & 0x40) != 0
+    let s = sx & 0x0F
+    let si = (if sp { 0x40u8 } else { 0u8 }) | bi
+    let mut_c = 0u8
+    if sp {
+        if s != 0 {
+            if (sf & 0x3E) == 0x3E {
+                if (sf & 1) != 0 {
+                    mut_c = bf
+                } else if (bx & 0x80) != 0 {
+                    mut_c = bf | 0x80
+                } else {
+                    mut_c = bf | 0x40
+                }
+            } else if sf == 0x0E || sf == 0x1E || sf == 0x2E {
+                mut_c = sf | 0x40
+            } else {
+                mut_c = sf | si
+            }
+        } else {
+            mut_c = bf | bi
+        }
+    } else if bp {
+        if b != 0 {
+            mut_c = bf | bi
+        } else if s != 0 {
+            if (sf & 0x3E) == 0x3E {
+                if (sf & 1) != 0 {
+                    mut_c = bf
+                } else if (bx & 0x80) != 0 {
+                    mut_c = bf | 0x80
+                } else {
+                    mut_c = bf | 0x40
+                }
+            } else if sf == 0x0E || sf == 0x1E || sf == 0x2E {
+                mut_c = sf | 0x40
+            } else {
+                mut_c = sf | si
+            }
+        } else {
+            mut_c = bf | bi
+        }
+    } else if s != 0 {
+        if (sf & 0x3E) == 0x3E {
+            if (sf & 1) != 0 {
+                mut_c = bf
+            } else if (bx & 0x80) != 0 {
+                mut_c = bf | 0x80
+            } else {
+                mut_c = bf | 0x40
+            }
+        } else if sf == 0x0E || sf == 0x1E || sf == 0x2E {
+            mut_c = sf | 0x40
+        } else {
+            mut_c = sf | si
+        }
+    } else {
+        mut_c = bf | bi
+    }
+    if (mut_c & 0x0F) == 0 {
+        mut_c = mut_c & 0xC0
+    }
+    mut_c
+}
+
+priv fn vdp_draw_plane_tile(mut vdp: Vdp, dest_a: bool, x: u16, attr: u16, row: u16, im2: bool) {
+    let name = attr & 0x07FF
+    let hflip = (attr & 0x0800) != 0
+    let vflip = (attr & 0x1000) != 0
+    let pal = ((attr >> 13) & 3).to_u8()
+    let prio = if (attr & 0x8000) != 0 { 0x40u8 } else { 0u8 }
+    let atex = prio | (pal << 4)
+    let mut_col = 0u16
+    loop {
+        if mut_col >= 8 {
+            break
+        }
+        let pix = vdp_tile_pixel(vdp, name, row, mut_col, hflip, vflip, im2)
+        let value = if pix == 0 { 0u8 } else { atex | pix }
+        let idx = (0x20 + x + mut_col).to_u64()
+        if dest_a {
+            vdp.linebuf_a[idx] = value
+        } else {
+            vdp.linebuf_b[idx] = value
+        }
+        mut_col += 1
+    }
+}
+
+priv fn vdp_draw_column(mut vdp: Vdp, dest_a: bool, x: u16, attr_pair_addr: u16, row: u16, im2: bool) {
+    let attr0 = vdp_vram_word(vdp, attr_pair_addr)
+    let attr1 = vdp_vram_word(vdp, attr_pair_addr + 2)
+    vdp_draw_plane_tile(mut vdp, dest_a, x, attr0, row, im2)
+    vdp_draw_plane_tile(mut vdp, dest_a, x + 8, attr1, row, im2)
+}
+
+priv fn vdp_clear_linebufs(mut vdp: Vdp) {
+    let mut_i = 0u64
+    loop {
+        if mut_i >= 384 {
+            break
+        }
+        vdp.linebuf_a[mut_i] = 0
+        vdp.linebuf_b[mut_i] = 0
+        mut_i += 1
+    }
+}
+
+priv fn vdp_render_plane_b(mut vdp: Vdp, line: u16, im2: bool) {
+    let hscroll_addr = vdp.hscb + ((line & vdp.hscroll_mask.to_u16()) << 2)
+    let xscroll = vdp_vram_word(vdp, hscroll_addr + 2)
+    let yscroll = if (vdp.regs[11] & 0x04) != 0 {
+        if vdp_h40(vdp) {
+            vdp_vsram_word(vdp, 0x4C)
+        } else {
+            0
+        }
+    } else {
+        vdp_vsram_word(vdp, 2)
+    }
+    let shift = xscroll & 0x0F
+    let pf_col = vdp.playfield_col_mask.to_u16()
+    let mut_index = pf_col + 1 - ((xscroll >> 4) & pf_col)
+    let row_mask = vdp.playfield_row_mask
+    let mut_v_line = (line + yscroll) & row_mask
+    let nt_row = vdp.ntbb + (((mut_v_line >> 3) << vdp.playfield_shift) & 0x1FC0)
+    let pix_row = if im2 { mut_v_line & 15 } else { mut_v_line & 7 }
+    let end = vdp.viewport_w >> 4
+    let mut_dst_x = if shift != 0 { shift } else { 0 }
+    if shift != 0 {
+        let attr_addr = nt_row + (((mut_index - 1) & pf_col) << 2)
+        vdp_draw_column(mut vdp, false, mut_dst_x, attr_addr, pix_row, im2)
+        mut_dst_x = mut_dst_x + 16
+    }
+    let mut_column = 0u16
+    loop {
+        if mut_column >= end {
+            break
+        }
+        let attr_addr = nt_row + ((mut_index & pf_col) << 2)
+        vdp_draw_column(mut vdp, false, mut_dst_x, attr_addr, pix_row, im2)
+        mut_index += 1
+        mut_dst_x += 16
+        mut_column += 1
+    }
+}
+
+priv fn vdp_vs_yscroll(vdp: Vdp, plane_b: bool, column: u16) -> u16 {
+    let slot = (column << 2) + if plane_b { 2u16 } else { 0u16 }
+    if slot >= 80 {
+        0
+    } else {
+        vdp_vsram_word(vdp, slot)
+    }
+}
+
+priv fn vdp_render_plane_b_vs(mut vdp: Vdp, line: u16, im2: bool) {
+    let hscroll_addr = vdp.hscb + ((line & vdp.hscroll_mask.to_u16()) << 2)
+    let xscroll = vdp_vram_word(vdp, hscroll_addr + 2)
+    let shift = xscroll & 0x0F
+    let pf_col = vdp.playfield_col_mask.to_u16()
+    let mut_index = pf_col + 1 - ((xscroll >> 4) & pf_col)
+    let end = vdp.viewport_w >> 4
+    let mut_dst_x = if shift != 0 { shift } else { 0 }
+    if shift != 0 {
+        let yscroll = vdp_vs_yscroll(vdp, true, 0)
+        let mut_v_line = (line + yscroll) & vdp.playfield_row_mask
+        let nt_row = vdp.ntbb + (((mut_v_line >> 3) << vdp.playfield_shift) & 0x1FC0)
+        let pix_row = if im2 { mut_v_line & 15 } else { mut_v_line & 7 }
+        let attr_addr = nt_row + (((mut_index - 1) & pf_col) << 2)
+        vdp_draw_column(mut vdp, false, mut_dst_x, attr_addr, pix_row, im2)
+        mut_dst_x += 16
+    }
+    let mut_column = 0u16
+    loop {
+        if mut_column >= end {
+            break
+        }
+        let yscroll = vdp_vs_yscroll(vdp, true, mut_column)
+        let mut_v_line = (line + yscroll) & vdp.playfield_row_mask
+        let nt_row = vdp.ntbb + (((mut_v_line >> 3) << vdp.playfield_shift) & 0x1FC0)
+        let pix_row = if im2 { mut_v_line & 15 } else { mut_v_line & 7 }
+        let attr_addr = nt_row + ((mut_index & pf_col) << 2)
+        vdp_draw_column(mut vdp, false, mut_dst_x, attr_addr, pix_row, im2)
+        mut_index += 1
+        mut_dst_x += 16
+        mut_column += 1
+    }
+}
+
+priv fn vdp_render_plane_a(mut vdp: Vdp, line: u16, start: u16, end: u16, im2: bool) {
+    let hscroll_addr = vdp.hscb + ((line & vdp.hscroll_mask.to_u16()) << 2)
+    let xscroll = vdp_vram_word(vdp, hscroll_addr)
+    let yscroll = vdp_vsram_word(vdp, 0)
+    let shift = xscroll & 0x0F
+    let pf_col = vdp.playfield_col_mask.to_u16()
+    let mut_index = pf_col + start + 1 - ((xscroll >> 4) & pf_col)
+    let mut_v_line = (line + yscroll) & vdp.playfield_row_mask
+    let nt_row = vdp.ntab + (((mut_v_line >> 3) << vdp.playfield_shift) & 0x1FC0)
+    let pix_row = if im2 { mut_v_line & 15 } else { mut_v_line & 7 }
+    let mut_dst_x = (start << 4) + shift
+    if shift != 0 {
+        let fetch = if start != 0 { mut_index } else { mut_index - 1 }
+        let attr_addr = nt_row + ((fetch & pf_col) << 2)
+        vdp_draw_column(mut vdp, true, mut_dst_x, attr_addr, pix_row, im2)
+        mut_dst_x += 16
+    }
+    let mut_column = start
+    loop {
+        if mut_column >= end {
+            break
+        }
+        let attr_addr = nt_row + ((mut_index & pf_col) << 2)
+        vdp_draw_column(mut vdp, true, (mut_column << 4) + shift, attr_addr, pix_row, im2)
+        mut_index += 1
+        mut_column += 1
+    }
+}
+
+priv fn vdp_render_plane_a_vs(mut vdp: Vdp, line: u16, start: u16, end: u16, im2: bool) {
+    let hscroll_addr = vdp.hscb + ((line & vdp.hscroll_mask.to_u16()) << 2)
+    let xscroll = vdp_vram_word(vdp, hscroll_addr)
+    let shift = xscroll & 0x0F
+    let pf_col = vdp.playfield_col_mask.to_u16()
+    let mut_index = pf_col + start + 1 - ((xscroll >> 4) & pf_col)
+    if shift != 0 {
+        let yscroll = vdp_vs_yscroll(vdp, false, start)
+        let mut_v_line = (line + yscroll) & vdp.playfield_row_mask
+        let nt_row = vdp.ntab + (((mut_v_line >> 3) << vdp.playfield_shift) & 0x1FC0)
+        let pix_row = if im2 { mut_v_line & 15 } else { mut_v_line & 7 }
+        let fetch = if start != 0 { mut_index } else { mut_index - 1 }
+        let attr_addr = nt_row + ((fetch & pf_col) << 2)
+        vdp_draw_column(mut vdp, true, (start << 4) + shift, attr_addr, pix_row, im2)
+    }
+    let mut_column = start
+    loop {
+        if mut_column >= end {
+            break
+        }
+        let yscroll = vdp_vs_yscroll(vdp, false, mut_column)
+        let mut_v_line = (line + yscroll) & vdp.playfield_row_mask
+        let nt_row = vdp.ntab + (((mut_v_line >> 3) << vdp.playfield_shift) & 0x1FC0)
+        let pix_row = if im2 { mut_v_line & 15 } else { mut_v_line & 7 }
+        let attr_addr = nt_row + ((mut_index & pf_col) << 2)
+        vdp_draw_column(mut vdp, true, (mut_column << 4) + shift, attr_addr, pix_row, im2)
+        mut_index += 1
+        mut_column += 1
+    }
+}
+
+priv fn vdp_render_window(mut vdp: Vdp, line: u16, start: u16, end: u16, im2: bool) {
+    let shift_w = 6 + (vdp.regs[12] & 1).to_u16()
+    let nt_row = vdp.ntwb | ((line >> 3) << shift_w)
+    let pix_row = if im2 { line & 15 } else { line & 7 }
+    let mut_column = start
+    loop {
+        if mut_column >= end {
+            break
+        }
+        let attr_addr = nt_row + (mut_column << 2)
+        vdp_draw_column(mut vdp, true, mut_column << 4, attr_addr, pix_row, im2)
+        mut_column += 1
+    }
+}
+
+priv fn vdp_render_bg(mut vdp: Vdp, line: u16) {
+    vdp_clear_linebufs(mut vdp)
+    let im2 = vdp.im2
+    let vs = (vdp.regs[11] & 0x04) != 0
+    if vs {
+        vdp_render_plane_b_vs(mut vdp, line, im2)
+    } else {
+        vdp_render_plane_b(mut vdp, line, im2)
+    }
+    let a_line = (vdp.regs[18] & 0x1F).to_u16() << 3
+    let w_down = (vdp.regs[18] >> 7) & 1
+    let mut_a = 0u16
+    let mut_w = 0u16
+    if w_down == (if line >= a_line { 1u8 } else { 0u8 }) {
+        mut_a = 0
+        mut_w = 1
+    } else {
+        mut_a = if vdp.clip_a.enable { 1 } else { 0 }
+        mut_w = if vdp.clip_w.enable { 1 } else { 0 }
+    }
+    if mut_a != 0 {
+        if vs {
+            vdp_render_plane_a_vs(mut vdp, line, vdp.clip_a.left, vdp.clip_a.right, im2)
+        } else {
+            vdp_render_plane_a(mut vdp, line, vdp.clip_a.left, vdp.clip_a.right, im2)
+        }
+    }
+    if mut_w != 0 {
+        let start = if mut_a != 0 { vdp.clip_w.left } else { 0 }
+        let end = if mut_a != 0 { vdp.clip_w.right } else { vdp.viewport_w >> 4 }
+        vdp_render_window(mut vdp, line, start, end, im2)
+    }
+    let ste = (vdp.regs[12] & 0x08) != 0
+    let mut_x = 0u16
+    loop {
+        if mut_x >= vdp.viewport_w {
+            break
+        }
+        let idx = (0x20 + mut_x).to_u64()
+        let merged = if ste {
+            vdp_merge_bg_ste(vdp.linebuf_b[idx], vdp.linebuf_a[idx])
+        } else {
+            vdp_merge_bg(vdp.linebuf_b[idx], vdp.linebuf_a[idx])
+        }
+        vdp.linebuf_b[idx] = merged
+        mut_x += 1
+    }
+}
+
+priv fn vdp_parse_satb(mut vdp: Vdp, line: i32) {
+    let max = if vdp_h40(vdp) { 20u8 } else { 16u8 }
+    let total = vdp.max_sprite_pixels >> 2
+    let mut_link = 0u16
+    let mut_count = 0u8
+    let mut_parsed = 0u16
+    let target_line = line + 0x81
+    let next = ((line + 1) & 1) == 1
+    if next {
+        vdp.obj1 = []
+    } else {
+        vdp.obj0 = []
+    }
+    loop {
+        if mut_parsed >= total {
+            break
+        }
+        let sat_byte = mut_link << 1
+        let ypos = vdp_sat_word(vdp, sat_byte) & 0x1FF
+        if target_line >= ypos.to_i32() {
+            let size = (vdp_sat_word(vdp, sat_byte + 2) >> 8).to_u8()
+            let height = 8 + ((size & 3).to_u16() << 3)
+            let row = (target_line - ypos.to_i32()).to_u16()
+            if row < height {
+                if mut_count == max {
+                    vdp.status = vdp.status | 0x40
+                    break
+                }
+                let obj = SpriteObj {
+                    attr: vdp_vram_word(vdp, vdp.satb + sat_byte + 4)
+                    xpos: vdp_vram_word(vdp, vdp.satb + sat_byte + 6) & 0x1FF
+                    ypos: row
+                    size: size & 0x0F
+                }
+                if next {
+                    vdp.obj1.push(obj)
+                } else {
+                    vdp.obj0.push(obj)
+                }
+                mut_count += 1
+            }
+        }
+        mut_link = (vdp_sat_word(vdp, sat_byte + 2) & 0x7F) << 2
+        if mut_link == 0 || mut_link >= vdp.viewport_w {
+            break
+        }
+        mut_parsed += 1
+    }
+    if next {
+        vdp.obj_count1 = mut_count
+    } else {
+        vdp.obj_count0 = mut_count
+    }
+}
+
+priv fn vdp_render_obj(mut vdp: Vdp, line: u16) {
+    let odd = (line & 1) != 0
+    let count = if odd { vdp.obj_count1 } else { vdp.obj_count0 }
+    let ste = (vdp.regs[12] & 0x08) != 0
+    let im2 = vdp.im2
+    let mut_i = 0u8
+    let mut_pixelcount = 0u16
+    let mut_masked = false
+    let max_pixels = vdp.max_sprite_pixels
+    loop {
+        if mut_i >= count {
+            break
+        }
+        let obj = if odd { vdp.obj1[mut_i.to_u64()] } else { vdp.obj0[mut_i.to_u64()] }
+        if obj.xpos != 0 {
+            vdp.spr_ovr = true
+        } else if vdp.spr_ovr {
+            mut_masked = true
+        }
+        let mut_xpos = obj.xpos.to_i32() - 0x80
+        let width = 8 + ((obj.size & 0x0C).to_u16() << 1)
+        mut_pixelcount += width
+        if (mut_xpos + width.to_i32()) > 0 && mut_xpos < vdp.viewport_w.to_i32() && !(mut_masked) {
+            let atex = ((obj.attr >> 9) & 0x70).to_u8()
+            let name = obj.attr & 0x07FF
+            let hflip = (obj.attr & 0x0800) != 0
+            let vflip = (obj.attr & 0x1000) != 0
+            let mut_draw_w = width
+            if mut_pixelcount > max_pixels {
+                mut_draw_w = width - (mut_pixelcount - max_pixels)
+            }
+            let tiles = mut_draw_w >> 3
+            let v_line = obj.ypos
+            let mut_column = 0u16
+            loop {
+                if mut_column >= tiles {
+                    break
+                }
+                let name_off = vdp_name_offset(obj.size, v_line, mut_column.to_u8(), hflip, vflip)
+                let tile = (name + name_off) & 0x07FF
+                let pix_row = if im2 { v_line & 15 } else { v_line & 7 }
+                let mut_px = 0u16
+                loop {
+                    if mut_px >= 8 {
+                        break
+                    }
+                    let screen_x = mut_xpos + (mut_column.to_i32() * 8) + mut_px.to_i32()
+                    if screen_x >= 0 && screen_x < vdp.viewport_w.to_i32() {
+                        let pix = vdp_tile_pixel(vdp, tile, pix_row, mut_px, hflip, vflip, im2)
+                        if pix != 0 {
+                            let idx = (0x20 + screen_x.to_u16()).to_u64()
+                            let bg = vdp.linebuf_b[idx]
+                            let sx = atex | pix
+                            let merged = if ste {
+                                vdp_merge_bgobj_ste(bg, sx)
+                            } else {
+                                vdp_merge_bgobj(bg, sx)
+                            }
+                            if (bg & 0x80) != 0 && pix != 0 {
+                                vdp.spr_col = true
+                                vdp.status = vdp.status | 0x20
+                            }
+                            vdp.linebuf_b[idx] = merged
+                        }
+                    }
+                    mut_px += 1
+                }
+                mut_column += 1
+            }
+        }
+        if mut_pixelcount >= max_pixels {
+            vdp.spr_ovr = mut_pixelcount >= vdp.viewport_w
+            return
+        }
+        mut_i += 1
+    }
+    vdp.spr_ovr = false
+}
+
+priv fn vdp_remap_line(mut vdp: Vdp, line: u16) {
+    if (vdp.regs[0] & 0x20) != 0 {
+        let mut_i = 0u16
+        loop {
+            if mut_i >= 8 {
+                break
+            }
+            vdp.linebuf_b[(0x20 + mut_i).to_u64()] = 0x40
+            mut_i += 1
+        }
+    }
+    let ste = (vdp.regs[12] & 0x08) != 0
+    let mut_x = 0u16
+    loop {
+        if mut_x >= vdp.viewport_w {
+            break
+        }
+        let src = vdp.linebuf_b[(0x20 + mut_x).to_u64()]
+        let color = src & 0x3F
+        let intensity = if ste {
+            if (src & 0x80) != 0 {
+                2u8
+            } else if (src & 0x40) != 0 {
+                1u8
+            } else {
+                0u8
+            }
+        } else {
+            1u8
+        }
+        let index = if color == 0x40 || (color & 0x0F) == 0 {
+            vdp.border
+        } else {
+            color
+        }
+        let rgb = vdp_cram_rgb(vdp, index, intensity)
+        let out = ((line.to_u32() * vdp.viewport_w.to_u32()) + mut_x.to_u32()) * 3
+        if out + 2 < vdp.framebuffer.len().to_u32() {
+            vdp.framebuffer[out.to_u64()] = rgb.0
+            vdp.framebuffer[(out + 1).to_u64()] = rgb.1
+            vdp.framebuffer[(out + 2).to_u64()] = rgb.2
+        }
+        mut_x += 1
+    }
+}
+
+priv fn vdp_blank_line(mut vdp: Vdp, line: u16) {
+    vdp_blank_span(mut vdp, line, 0, vdp.viewport_w)
+}
+
+priv fn vdp_blank_span(mut vdp: Vdp, line: u16, offset: u16, width: u16) {
+    let mut_x = 0u16
+    loop {
+        if mut_x >= width {
+            break
+        }
+        let dst = offset + mut_x
+        if dst < vdp.viewport_w {
+            vdp.linebuf_b[(0x20 + dst).to_u64()] = 0x40
+        }
+        mut_x += 1
+    }
+    vdp_remap_line(mut vdp, line)
+}
+
+priv fn vdp_line_cycle(vdp: Vdp) -> u32 {
+    if vdp.master >= vdp.mcycles_vdp {
+        vdp.master - vdp.mcycles_vdp
+    } else {
+        0
+    }
+}
+
+priv fn vdp_redraw_active_line(mut vdp: Vdp) {
+    if vdp.v_counter < vdp.viewport_h && vdp_display_on(vdp) && vdp_line_cycle(vdp) <= 860 {
+        vdp_render_line(mut vdp, vdp.v_counter)
+    }
+}
+
+priv fn vdp_render_line(mut vdp: Vdp, line: u16) {
+    if vdp_display_on(vdp) {
+        vdp_render_bg(mut vdp, line)
+        vdp_render_obj(mut vdp, line)
+        if line + 1 < vdp.viewport_h {
+            vdp_parse_satb(mut vdp, line.to_i32())
+        }
+        vdp_remap_line(mut vdp, line)
+    } else {
+        vdp_blank_line(mut vdp, line)
+    }
+    vdp.rendered_line = line.to_i32()
+}

@@ -191,6 +191,9 @@ priv fn m68k_op_moveq(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails 
 
 priv fn m68k_op_movem(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
     let size: u64 = if (opcode & 0x40) != 0 { 4 } else { 2 }
+    if size == 4 {
+        cpu.refresh_skip = true
+    }
     let kind = ea_kind(opcode & 0x3F)
     let register = opcode & 7
     let mask = m68k_extension(mut cpu, mut bus)?
