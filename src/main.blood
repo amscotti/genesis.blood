@@ -12,7 +12,26 @@ priv fn write_err(msg: str) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn usage() -> str {
-    "usage: genesis [--version] [--headless] [--mcp] [--region auto|ntsc-u|ntsc-j|pal] [--m68000-suite FILE] [--z80-suite FILE] [--zex FILE] <rom>\n"
+    "usage: genesis [--version] [--headless] [--mcp] [--region auto|ntsc-u|ntsc-j|pal] [--frames N] [--checkpoint N] [--rgb PATH] [--m68000-suite FILE] [--z80-suite FILE] [--zex FILE] <rom>\n"
+}
+
+priv fn parse_u32(text: str) -> Option<u32> {
+    try {
+        Option.Some(std.text.parse_u64(text)?.to_u32())
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow => Option.None,
+    }
+}
+
+priv fn region_select(name: str) -> RegionSelect {
+    if name == "ntsc-j" {
+        RegionSelect.NtscJ
+    } else if name == "pal" {
+        RegionSelect.Pal
+    } else {
+        RegionSelect.NtscU
+    }
 }
 
 priv fn is_flag(arg: str) -> bool {
@@ -23,9 +42,8 @@ priv fn region_ok(name: str) -> bool {
     name == "auto" || name == "ntsc-u" || name == "ntsc-j" || name == "pal"
 }
 
-/// Phase 2 entry point: `--version` succeeds; `--m68000-suite` runs one
-/// SingleStepTests/m68000 json.bin file; ROM paths load as cartridges, then
-/// execution fails loudly because the VDP is not implemented yet.
+/// Phase 4 entry point: `--version` succeeds; CPU suites still run; headless
+/// ROM execution renders the YM7101 framebuffer at the requested checkpoint.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -59,6 +77,9 @@ pub fn main() -> u8 {
         let z80_suite = ""
         let zex = ""
         let region_name = "auto"
+        let rgb_path = ""
+        let mut_frames = 1u32
+        let mut_checkpoint = 1u32
         let i = 0u64
         loop {
             if i >= args.len() {
@@ -104,6 +125,44 @@ pub fn main() -> u8 {
                 if !(region_ok(region_name)) {
                     return write_err("genesis: --region must be auto, ntsc-u, ntsc-j, or pal")
                 }
+                i += 2
+                continue
+            }
+            if arg == "--frames" {
+                if i + 1 >= args.len() {
+                    return write_err("genesis: --frames requires a positive integer")
+                }
+                if parse_u32(args[i + 1]) is Option.Some(value) {
+                    if value == 0 {
+                        return write_err("genesis: --frames requires a positive integer")
+                    }
+                    mut_frames = value
+                } else {
+                    return write_err("genesis: --frames requires a positive integer")
+                }
+                i += 2
+                continue
+            }
+            if arg == "--checkpoint" {
+                if i + 1 >= args.len() {
+                    return write_err("genesis: --checkpoint requires a positive integer")
+                }
+                if parse_u32(args[i + 1]) is Option.Some(value) {
+                    if value == 0 {
+                        return write_err("genesis: --checkpoint requires a positive integer")
+                    }
+                    mut_checkpoint = value
+                } else {
+                    return write_err("genesis: --checkpoint requires a positive integer")
+                }
+                i += 2
+                continue
+            }
+            if arg == "--rgb" {
+                if i + 1 >= args.len() {
+                    return write_err("genesis: --rgb requires an output path")
+                }
+                rgb_path = args[i + 1].clone()
                 i += 2
                 continue
             }
@@ -229,9 +288,17 @@ pub fn main() -> u8 {
                     region_name = "ntsc-u"
                 }
             }
+            if mut_checkpoint > mut_frames {
+                mut_frames = mut_checkpoint
+            }
             if cart_battery_dirty(cart) {
                 persist_sav_atomic(cart.save_path, cart_battery_bytes(cart).view_of())?
             }
+            let result = genesis_run_headless(cart, region_select(region_name), mut_frames, mut_checkpoint)
+            if !(rgb_path.is_empty()) {
+                std.sys.Fs.write(rgb_path, result.rgb)?
+            }
+            std.sys.Stdio.write_out("width=${result.width}\nheight=${result.height}\n")?
             true
         } catch {
             PersistError.AbortedBeforeRename => {
@@ -294,6 +361,6 @@ pub fn main() -> u8 {
         if !(loaded) {
             return 1
         }
-        write_err("genesis: VDP execution not implemented yet")
+        0
     }
 }

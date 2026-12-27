@@ -566,6 +566,7 @@ priv fn m68k_op_divu(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails {
     let quotient = dividend / source
     let remainder = dividend % source
     cpu.cycles += divide_unsigned_clocks(dividend, source) - 4
+    cpu.refresh_skip = true
     if quotient > 0xFFFF {
         cpu.sr = (cpu.sr & (0xFF00 | SR_X)) | SR_V | SR_N
     } else {
@@ -596,6 +597,7 @@ priv fn m68k_op_divs(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails {
     let quotient = if (dividend < 0) != (divisor < 0) { -quotient_mag } else { quotient_mag }
     let remainder = dividend - quotient * divisor
     cpu.cycles += divide_signed_clocks(dividend, divisor) - 4
+    cpu.refresh_skip = true
     if quotient < -0x8000 || quotient > 0x7FFF {
         cpu.sr = (cpu.sr & (0xFF00 | SR_X)) | SR_V | SR_N
     } else {

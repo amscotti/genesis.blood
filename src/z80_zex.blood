@@ -22,6 +22,10 @@ priv fn z80_bus_cpm() -> Z80Bus {
         genesis_bank: 0
         genesis_rom: []
         genesis_wram: []
+        genesis_tstates: 0
+        genesis_dma_end: 0
+        genesis_dma_bus: false
+        genesis_fm_busy_until: 0
     }
 }
 

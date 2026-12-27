@@ -9,6 +9,7 @@ priv fn m68k_step(mut cpu: M68k, mut bus: M68kBus) -> u32 {
         return 4
     }
     cpu.cycles = 0
+    cpu.refresh_skip = false
     let ran = try {
         let level = cpu.ipl
         if cpu.trace_pending {

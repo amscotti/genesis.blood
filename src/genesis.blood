@@ -1,12 +1,39 @@
 namespace genesis
 
 /// Genesis Z80 address map, bank register, and 68k window helpers.
+priv fn z80_genesis_bus_wait(mut bus: Z80Bus) {
+    let master = (bus.genesis_tstates * 15).to_u32()
+    if bus.genesis_dma_bus && master < bus.genesis_dma_end {
+        bus.genesis_tstates = ((bus.genesis_dma_end.to_u64() + 14) / 15)
+    }
+    bus.genesis_tstates += 3
+}
+
+priv fn z80_genesis_fm_read(bus: Z80Bus, addr: u16) -> u8 {
+    if (addr & 3) != 0 {
+        return 0
+    }
+    let master = (bus.genesis_tstates * 15).to_u32()
+    if master < bus.genesis_fm_busy_until {
+        0x80
+    } else {
+        0
+    }
+}
+
+priv fn z80_genesis_fm_write(mut bus: Z80Bus, addr: u16, _value: u8) {
+    if (addr & 1) != 0 {
+        let master = (bus.genesis_tstates * 15).to_u32()
+        bus.genesis_fm_busy_until = (((master + 41) / 42) + 32) * 42
+    }
+}
+
 priv fn z80_genesis_read(mut bus: Z80Bus, addr: u16) -> u8 {
     if addr < 0x4000 {
         return bus.genesis_zram[(addr & 0x1FFF).to_u64()]
     }
     if addr < 0x6000 {
-        return bus.genesis_zram[(addr & 0x1FFF).to_u64()]
+        return z80_genesis_fm_read(bus, addr)
     }
     if addr < 0x6100 {
         return 0xFF
@@ -15,14 +42,18 @@ priv fn z80_genesis_read(mut bus: Z80Bus, addr: u16) -> u8 {
         return 0xFF
     }
     if addr < 0x8000 {
+        if addr >= 0x7F00 {
+            z80_genesis_bus_wait(mut bus)
+        }
         return 0xFF
     }
+    z80_genesis_bus_wait(mut bus)
     let mapped = bus.genesis_bank | (addr.to_u32() & 0x7FFF)
     if mapped < bus.genesis_rom.len().to_u32() {
         return bus.genesis_rom[mapped.to_u64()]
     }
     if mapped >= 0xE00000 && mapped < 0x1000000 {
-        return bus.genesis_wram[(mapped & 0xFFFF).to_u64()]
+        return 0xFF
     }
     0xFF
 }
@@ -33,14 +64,18 @@ priv fn z80_genesis_write(mut bus: Z80Bus, addr: u16, value: u8) {
         return
     }
     if addr < 0x6000 {
-        bus.genesis_zram[(addr & 0x1FFF).to_u64()] = value
+        z80_genesis_fm_write(mut bus, addr, value)
         return
     }
     if addr >= 0x6000 && addr < 0x6100 {
         bus.genesis_bank = ((bus.genesis_bank >> 1) | ((value.to_u32() & 1) << 23)) & 0xFF8000
         return
     }
+    if addr >= 0x7F00 && addr < 0x8000 {
+        z80_genesis_bus_wait(mut bus)
+    }
     if addr >= 0x8000 {
+        z80_genesis_bus_wait(mut bus)
         let mapped = bus.genesis_bank | (addr.to_u32() & 0x7FFF)
         if mapped >= 0xE00000 && mapped < 0x1000000 {
             bus.genesis_wram[(mapped & 0xFFFF).to_u64()] = value

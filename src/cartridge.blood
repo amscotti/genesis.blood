@@ -135,6 +135,56 @@ priv fn default_banks() -> [u8; 8] {
     [0, 1, 2, 3, 4, 5, 6, 7]
 }
 
+priv fn header_blank() -> Header {
+    Header {
+        console: ""
+        copyright: ""
+        domestic_title: ""
+        overseas_title: ""
+        product_code: ""
+        checksum: 0
+        io_support: ""
+        rom_start: 0
+        rom_end: 0
+        ram_start: 0
+        ram_end: 0
+        sram_info: ""
+        region_codes: ""
+        extra_present: false
+        sram_flags: 0
+        sram_device: 0
+        sram_start: 0
+        sram_end: 0
+        sram_lanes: SramLanes.None
+        battery_backed: false
+        eeprom_present: false
+        region_japan: false
+        region_americas: true
+        region_europe: false
+        region_japan_pal: false
+        region_new_style: false
+    }
+}
+
+/// Empty cartridge used by the 68000 suite host before a Genesis machine is attached.
+priv fn cartridge_blank() -> Cartridge {
+    Cartridge {
+        rom: []
+        header: header_blank()
+        mapper: MapperKind.Flat
+        sram: []
+        sram_start: 0
+        sram_end: 0
+        sram_lanes: SramLanes.None
+        sram_enabled: false
+        sram_locked: false
+        sram_dirty: false
+        banks: default_banks()
+        eeprom: Option<Eeprom>.None
+        save_path: ""
+    }
+}
+
 /// Build a cartridge from a raw ROM image already stripped of ZIP/SMD wrappers.
 priv fn cartridge_from_rom(move rom: Vec<u8>) -> Cartridge fails { CartridgeError } {
     if rom.len() < HEADER_MIN_SIZE {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write 3x-upscaled side-by-side comparison PNGs for Phase 3."""
+"""Write 3x-upscaled side-by-side comparison PNGs for Phase 4."""
 
 from __future__ import annotations
 
@@ -10,10 +10,21 @@ import tomllib
 from pathlib import Path
 
 from oracle_run import CORE, ORACLE, ROOT, run_oracle
-from pngutil import blank_frame, pixel_diff, render_side_by_side, write_png
+from pngutil import pixel_diff, render_side_by_side, write_png
 
 MANIFEST = ROOT / "conformance" / "manifest.toml"
-PHASE = 3
+PHASE = 4
+PHASE4_ROMS = {
+    "vdpfifotesting",
+    "spritemaskingtestrom",
+    "dma_speed_test_v2",
+    "misc_test_v2",
+    "test_cpu_speed_v10",
+    "test_inst_speed",
+    "softchecker",
+    "testcard",
+    "overscan",
+}
 OUT = ROOT / "conformance" / "reports" / "screenshots" / f"phase-{PHASE}"
 GENESIS = ROOT / "build" / "genesis"
 
@@ -49,6 +60,8 @@ def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     written = []
     for case in rom_cases(manifest):
+        if case["id"] not in PHASE4_ROMS:
+            continue
         work = ROOT / "conformance" / "reports" / "work" / "screenshots" / case["id"]
         oracle_a = run_oracle(
             case["path"],
@@ -75,15 +88,30 @@ def main() -> int:
             right_label = "oracle B"
             suffix = "oracle-self"
         else:
+            rgb_path = work / "genesis.rgb"
             proc = subprocess.run(
-                [str(GENESIS), "--headless", str(case["path"])],
+                [
+                    str(GENESIS),
+                    "--headless",
+                    "--region",
+                    case["region"],
+                    "--frames",
+                    str(case["frames"]),
+                    "--checkpoint",
+                    str(case["checkpoint_frame"]),
+                    "--rgb",
+                    str(rgb_path),
+                    str(case["path"]),
+                ],
                 check=False,
                 capture_output=True,
                 text=True,
             )
-            if proc.returncode == 0:
-                raise SystemExit("screenshots: Phase 3 genesis unexpectedly produced a framebuffer")
-            left = blank_frame(width, height)
+            if proc.returncode != 0 or not rgb_path.exists():
+                raise SystemExit(f"screenshots: genesis failed for {case['id']}: {(proc.stderr or proc.stdout).strip()}")
+            left = rgb_path.read_bytes()
+            if len(left) != width * height * 3:
+                raise SystemExit(f"screenshots: genesis framebuffer size mismatch for {case['id']}")
             right = oracle_a["rgb"]
             left_label = "genesis.blood"
             right_label = "Genesis Plus GX"
