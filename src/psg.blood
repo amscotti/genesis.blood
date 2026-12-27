@@ -1,0 +1,249 @@
+namespace genesis
+
+priv const PSG_MCYCLES_RATIO: i32 = 240
+priv const PSG_MAX_VOLUME: i32 = 2800
+
+@derive(Copy, Eq, Show)
+priv struct Psg {
+    clocks: i32
+    latch: i32
+    zero_freq_inc: i32
+    noise_shift_value: i32
+    noise_shift_width: i32
+    noise_bit_mask: i32
+    regs: [i32; 8]
+    freq_inc: [i32; 4]
+    freq_counter: [i32; 4]
+    polarity: [i32; 4]
+    chan_delta_l: [i32; 4]
+    chan_delta_r: [i32; 4]
+    chan_out_l: [i32; 4]
+    chan_out_r: [i32; 4]
+    chan_amp_l: [i32; 4]
+    chan_amp_r: [i32; 4]
+}
+
+priv fn psg_chan_volume(atten: i32) -> i32 {
+    match atten & 0x0F {
+        0 => { 2800 },
+        1 => { 2224 },
+        2 => { 1766 },
+        3 => { 1403 },
+        4 => { 1114 },
+        5 => { 885 },
+        6 => { 703 },
+        7 => { 558 },
+        8 => { 443 },
+        9 => { 352 },
+        10 => { 280 },
+        11 => { 222 },
+        12 => { 176 },
+        13 => { 140 },
+        14 => { 111 },
+        _ => { 0 },
+    }
+}
+
+priv fn psg_noise_feedback(bits: i32) -> i32 {
+    match bits {
+        1 | 2 | 4 | 7 | 8 => { 1 },
+        _ => { 0 },
+    }
+}
+
+priv fn psg_new() -> Psg {
+    let mut_psg = Psg {
+        clocks: 0
+        latch: 3
+        zero_freq_inc: PSG_MCYCLES_RATIO
+        noise_shift_value: 1 << 15
+        noise_shift_width: 15
+        noise_bit_mask: 0x9
+        regs: [0, 0, 0, 0, 0, 0, 0, 0]
+        freq_inc: [0, 0, 0, 0]
+        freq_counter: [0, 0, 0, 0]
+        polarity: [-1, -1, -1, -1]
+        chan_delta_l: [0, 0, 0, 0]
+        chan_delta_r: [0, 0, 0, 0]
+        chan_out_l: [0, 0, 0, 0]
+        chan_out_r: [0, 0, 0, 0]
+        chan_amp_l: [150, 150, 150, 150]
+        chan_amp_r: [150, 150, 150, 150]
+    }
+    psg_reset(mut mut_psg)
+    mut_psg
+}
+
+priv fn psg_reset(mut psg: Psg) {
+    let mut_i = 0u64
+    loop {
+        if mut_i >= 4 {
+            break
+        }
+        psg.regs[mut_i * 2] = 0
+        psg.regs[(mut_i * 2) + 1] = 0
+        psg.freq_inc[mut_i] = if mut_i < 3 { psg.zero_freq_inc } else { 16 * PSG_MCYCLES_RATIO }
+        psg.freq_counter[mut_i] = 0
+        psg.polarity[mut_i] = -1
+        psg.chan_delta_l[mut_i] = 0
+        psg.chan_delta_r[mut_i] = 0
+        psg.chan_out_l[mut_i] = 0
+        psg.chan_out_r[mut_i] = 0
+        mut_i += 1
+    }
+    psg.latch = 3
+    psg.noise_shift_value = 1 << psg.noise_shift_width
+    psg.clocks = 0
+}
+
+priv fn psg_write(mut psg: Psg, clocks: u32, data_in: u8) {
+    if clocks.to_i32() > psg.clocks {
+        psg_run_until(mut psg, clocks)
+        psg.clocks = psg.clocks + ((((clocks.to_i32() - psg.clocks) + PSG_MCYCLES_RATIO - 1) / PSG_MCYCLES_RATIO) * PSG_MCYCLES_RATIO)
+    }
+    let mut_data = data_in.to_i32()
+    let mut_index = psg.latch
+    if (mut_data & 0x80) != 0 {
+        mut_index = (mut_data >> 4) & 0x07
+        psg.latch = mut_index
+    }
+    match mut_index {
+        0 | 2 | 4 => {
+            if (mut_data & 0x80) != 0 {
+                mut_data = (psg.regs[mut_index.to_u64()] & 0x3F0) | (mut_data & 0x0F)
+            } else {
+                mut_data = (psg.regs[mut_index.to_u64()] & 0x00F) | ((mut_data & 0x3F) << 4)
+            }
+            if mut_data != 0 {
+                psg.freq_inc[(mut_index >> 1).to_u64()] = mut_data * PSG_MCYCLES_RATIO
+            } else {
+                psg.freq_inc[(mut_index >> 1).to_u64()] = psg.zero_freq_inc
+            }
+            if mut_index == 4 && (psg.regs[6] & 0x03) == 0x03 {
+                psg.freq_inc[3] = psg.freq_inc[2]
+            }
+        },
+        6 => {
+            let noise_freq = mut_data & 0x03
+            if noise_freq == 0x03 {
+                psg.freq_inc[3] = psg.freq_inc[2]
+                psg.freq_counter[3] = psg.freq_counter[2]
+            } else {
+                psg.freq_inc[3] = (0x10 << noise_freq) * PSG_MCYCLES_RATIO
+            }
+            if (psg.noise_shift_value & 1) != 0 {
+                psg.chan_delta_l[3] = psg.chan_delta_l[3] - psg.chan_out_l[3]
+                psg.chan_delta_r[3] = psg.chan_delta_r[3] - psg.chan_out_r[3]
+            }
+            psg.noise_shift_value = 1 << psg.noise_shift_width
+        },
+        7 => {
+            let vol = psg_chan_volume(mut_data)
+            let out_l = (vol * psg.chan_amp_l[3]) / 100
+            let out_r = (vol * psg.chan_amp_r[3]) / 100
+            if (psg.noise_shift_value & 1) != 0 {
+                psg.chan_delta_l[3] = psg.chan_delta_l[3] + (out_l - psg.chan_out_l[3])
+                psg.chan_delta_r[3] = psg.chan_delta_r[3] + (out_r - psg.chan_out_r[3])
+            }
+            psg.chan_out_l[3] = out_l
+            psg.chan_out_r[3] = out_r
+        },
+        _ => {
+            let i = (mut_index >> 1).to_u64()
+            let vol = psg_chan_volume(mut_data)
+            let out_l = (vol * psg.chan_amp_l[i]) / 100
+            let out_r = (vol * psg.chan_amp_r[i]) / 100
+            if psg.polarity[i] > 0 {
+                psg.chan_delta_l[i] = psg.chan_delta_l[i] + (out_l - psg.chan_out_l[i])
+                psg.chan_delta_r[i] = psg.chan_delta_r[i] + (out_r - psg.chan_out_r[i])
+            }
+            psg.chan_out_l[i] = out_l
+            psg.chan_out_r[i] = out_r
+        },
+    }
+    psg.regs[mut_index.to_u64()] = mut_data
+}
+
+priv fn psg_level(psg: Psg) -> (i32, i32) {
+    let mut_l = 0i32
+    let mut_r = 0i32
+    let mut_i = 0u64
+    loop {
+        if mut_i >= 3 {
+            break
+        }
+        if psg.polarity[mut_i] > 0 {
+            mut_l = mut_l + psg.chan_out_l[mut_i]
+            mut_r = mut_r + psg.chan_out_r[mut_i]
+        }
+        mut_i += 1
+    }
+    if (psg.noise_shift_value & 1) != 0 {
+        mut_l = mut_l + psg.chan_out_l[3]
+        mut_r = mut_r + psg.chan_out_r[3]
+    }
+    (mut_l, mut_r)
+}
+
+priv fn psg_run_until(mut psg: Psg, clocks: u32) {
+    let limit = clocks.to_i32()
+    let mut_i = 0u64
+    loop {
+        if mut_i >= 4 {
+            break
+        }
+        let mut_timestamp = psg.freq_counter[mut_i]
+        let mut_polarity = psg.polarity[mut_i]
+        if mut_i < 3 {
+            loop {
+                if mut_timestamp >= limit {
+                    break
+                }
+                mut_polarity = 0 - mut_polarity
+                mut_timestamp = mut_timestamp + psg.freq_inc[mut_i]
+            }
+        } else {
+            let mut_shift = psg.noise_shift_value
+            loop {
+                if mut_timestamp >= limit {
+                    break
+                }
+                mut_polarity = 0 - mut_polarity
+                if mut_polarity > 0 {
+                    let shift_output = mut_shift & 1
+                    if (psg.regs[6] & 0x04) != 0 {
+                        mut_shift = (mut_shift >> 1) | (psg_noise_feedback(mut_shift & psg.noise_bit_mask) << psg.noise_shift_width)
+                    } else {
+                        mut_shift = (mut_shift >> 1) | (shift_output << psg.noise_shift_width)
+                    }
+                }
+                mut_timestamp = mut_timestamp + psg.freq_inc[3]
+            }
+            psg.noise_shift_value = mut_shift
+        }
+        psg.freq_counter[mut_i] = mut_timestamp
+        psg.polarity[mut_i] = mut_polarity
+        psg.chan_delta_l[mut_i] = 0
+        psg.chan_delta_r[mut_i] = 0
+        mut_i += 1
+    }
+    if psg.clocks < limit {
+        psg.clocks = limit
+    }
+}
+
+priv fn psg_end_frame(mut psg: Psg, clocks: u32) {
+    if clocks.to_i32() > psg.clocks {
+        psg_run_until(mut psg, clocks)
+        psg.clocks = psg.clocks + ((((clocks.to_i32() - psg.clocks) + PSG_MCYCLES_RATIO - 1) / PSG_MCYCLES_RATIO) * PSG_MCYCLES_RATIO)
+    }
+    psg.clocks = psg.clocks - clocks.to_i32()
+    let mut_i = 0u64
+    loop {
+        if mut_i >= 4 {
+            break
+        }
+        psg.freq_counter[mut_i] = psg.freq_counter[mut_i] - clocks.to_i32()
+        mut_i += 1
+    }
+}

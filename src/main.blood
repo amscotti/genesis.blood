@@ -12,7 +12,7 @@ priv fn write_err(msg: str) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn usage() -> str {
-    "usage: genesis [--version] [--headless] [--mcp] [--region auto|ntsc-u|ntsc-j|pal] [--frames N] [--checkpoint N] [--rgb PATH] [--m68000-suite FILE] [--z80-suite FILE] [--zex FILE] <rom>\n"
+    "usage: genesis [--version] [--headless] [--mcp] [--region auto|ntsc-u|ntsc-j|pal] [--frames N] [--checkpoint N] [--rgb PATH] [--wav PATH] [--m68000-suite FILE] [--z80-suite FILE] [--zex FILE] <rom>\n"
 }
 
 priv fn parse_u32(text: str) -> Option<u32> {
@@ -42,8 +42,8 @@ priv fn region_ok(name: str) -> bool {
     name == "auto" || name == "ntsc-u" || name == "ntsc-j" || name == "pal"
 }
 
-/// Phase 4 entry point: `--version` succeeds; CPU suites still run; headless
-/// ROM execution renders the YM7101 framebuffer at the requested checkpoint.
+/// Phase 5 entry point: `--version` succeeds; CPU suites still run; headless
+/// ROM execution renders the YM7101 framebuffer and YM2612/PSG WAV capture.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -78,6 +78,7 @@ pub fn main() -> u8 {
         let zex = ""
         let region_name = "auto"
         let rgb_path = ""
+        let wav_path = ""
         let mut_frames = 1u32
         let mut_checkpoint = 1u32
         let i = 0u64
@@ -163,6 +164,14 @@ pub fn main() -> u8 {
                     return write_err("genesis: --rgb requires an output path")
                 }
                 rgb_path = args[i + 1].clone()
+                i += 2
+                continue
+            }
+            if arg == "--wav" {
+                if i + 1 >= args.len() {
+                    return write_err("genesis: --wav requires an output path")
+                }
+                wav_path = args[i + 1].clone()
                 i += 2
                 continue
             }
@@ -298,7 +307,10 @@ pub fn main() -> u8 {
             if !(rgb_path.is_empty()) {
                 std.sys.Fs.write(rgb_path, result.rgb)?
             }
-            std.sys.Stdio.write_out("width=${result.width}\nheight=${result.height}\n")?
+            if !(wav_path.is_empty()) {
+                std.sys.Fs.write(wav_path, result.wav)?
+            }
+            std.sys.Stdio.write_out("width=${result.width}\nheight=${result.height}\naudio_frames=${result.audio_frames}\n")?
             true
         } catch {
             PersistError.AbortedBeforeRename => {

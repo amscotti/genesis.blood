@@ -1,0 +1,318 @@
+namespace genesis
+
+priv fn ym_run_samples(mut ym: Ym2612, count: u32) {
+    let mut_i = 0u32
+    loop {
+        if mut_i >= count {
+            break
+        }
+        let _sample = ym2612_sample(mut ym)
+        ym_timer_b(mut ym, 1)
+        mut_i += 1
+    }
+}
+
+priv fn ym_peak(mut ym: Ym2612, count: u32) -> i32 {
+    let mut_peak = 0i32
+    let mut_i = 0u32
+    loop {
+        if mut_i >= count {
+            break
+        }
+        let sample = ym2612_sample(mut ym)
+        let mag = if sample.left < 0 { 0 - sample.left } else { sample.left }
+        if mag > mut_peak {
+            mut_peak = mag
+        }
+        mut_i += 1
+    }
+    mut_peak
+}
+
+priv fn ym_program_tone(mut ym: Ym2612, algo: u8) {
+    ym2612_write(mut ym, 0, 0x22)
+    ym2612_write(mut ym, 1, 0x00)
+    ym2612_write(mut ym, 0, 0x27)
+    ym2612_write(mut ym, 1, 0x00)
+    ym2612_write(mut ym, 0, 0x30)
+    ym2612_write(mut ym, 1, 0x01)
+    ym2612_write(mut ym, 0, 0x34)
+    ym2612_write(mut ym, 1, 0x01)
+    ym2612_write(mut ym, 0, 0x38)
+    ym2612_write(mut ym, 1, 0x01)
+    ym2612_write(mut ym, 0, 0x3C)
+    ym2612_write(mut ym, 1, 0x01)
+    ym2612_write(mut ym, 0, 0x40)
+    ym2612_write(mut ym, 1, 0x10)
+    ym2612_write(mut ym, 0, 0x44)
+    ym2612_write(mut ym, 1, 0x10)
+    ym2612_write(mut ym, 0, 0x48)
+    ym2612_write(mut ym, 1, 0x10)
+    ym2612_write(mut ym, 0, 0x4C)
+    ym2612_write(mut ym, 1, 0x00)
+    ym2612_write(mut ym, 0, 0x50)
+    ym2612_write(mut ym, 1, 0x1F)
+    ym2612_write(mut ym, 0, 0x54)
+    ym2612_write(mut ym, 1, 0x1F)
+    ym2612_write(mut ym, 0, 0x58)
+    ym2612_write(mut ym, 1, 0x1F)
+    ym2612_write(mut ym, 0, 0x5C)
+    ym2612_write(mut ym, 1, 0x1F)
+    ym2612_write(mut ym, 0, 0x80)
+    ym2612_write(mut ym, 1, 0x0F)
+    ym2612_write(mut ym, 0, 0x84)
+    ym2612_write(mut ym, 1, 0x0F)
+    ym2612_write(mut ym, 0, 0x88)
+    ym2612_write(mut ym, 1, 0x0F)
+    ym2612_write(mut ym, 0, 0x8C)
+    ym2612_write(mut ym, 1, 0x0F)
+    ym2612_write(mut ym, 0, 0xA4)
+    ym2612_write(mut ym, 1, 0x22)
+    ym2612_write(mut ym, 0, 0xA0)
+    ym2612_write(mut ym, 1, 0x69)
+    ym2612_write(mut ym, 0, 0xB0)
+    ym2612_write(mut ym, 1, algo)
+    ym2612_write(mut ym, 0, 0xB4)
+    ym2612_write(mut ym, 1, 0xC0)
+    ym2612_write(mut ym, 0, 0x28)
+    ym2612_write(mut ym, 1, 0xF0)
+}
+
+test "YM2612 Timer A overflow sets the status flag and reloads" {
+    let mut_ym = ym2612_new()
+    ym2612_write(mut mut_ym, 0, 0x24)
+    ym2612_write(mut mut_ym, 1, 0xFF)
+    ym2612_write(mut mut_ym, 0, 0x25)
+    ym2612_write(mut mut_ym, 1, 0x03)
+    ym2612_write(mut mut_ym, 0, 0x27)
+    ym2612_write(mut mut_ym, 1, 0x05)
+    assert (ym2612_read(mut_ym) & 0x01) == 0
+    ym_run_samples(mut mut_ym, 1)
+    assert (ym2612_read(mut_ym) & 0x01) != 0
+    ym2612_write(mut mut_ym, 0, 0x27)
+    ym2612_write(mut mut_ym, 1, 0x15)
+    assert (ym2612_read(mut_ym) & 0x01) == 0
+}
+
+test "YM2612 Timer B overflow sets the status flag and reloads" {
+    let mut_ym = ym2612_new()
+    ym2612_write(mut mut_ym, 0, 0x26)
+    ym2612_write(mut mut_ym, 1, 0xFF)
+    ym2612_write(mut mut_ym, 0, 0x27)
+    ym2612_write(mut mut_ym, 1, 0x0A)
+    assert (ym2612_read(mut_ym) & 0x02) == 0
+    ym_run_samples(mut mut_ym, 16)
+    assert (ym2612_read(mut_ym) & 0x02) != 0
+    ym2612_write(mut mut_ym, 0, 0x27)
+    ym2612_write(mut mut_ym, 1, 0x2A)
+    assert (ym2612_read(mut_ym) & 0x02) == 0
+}
+
+test "YM2612 busy flag stays set for 32 FM clocks after a data-port write" {
+    let mut_bus = bus_genesis(cartridge_blank(), false, false)
+    genesis_busreq_write(mut mut_bus.machine, 0x0100, true)
+    genesis_reset_write(mut mut_bus.machine, 0x0100, true)
+    mut_bus.vdp.master = 1000
+    genesis_fm_write(mut mut_bus, 0xA04000, 0x22)
+    genesis_fm_write(mut mut_bus, 0xA04001, 0x00)
+    let busy = genesis_fm_read(mut mut_bus, 0xA04000)
+    assert (busy & 0x80) != 0
+    mut_bus.vdp.master = mut_bus.fm_busy_until
+    let idle = genesis_fm_read(mut mut_bus, 0xA04000)
+    assert (idle & 0x80) == 0
+}
+
+test "YM2612 key-on starts attack and key-off enters release" {
+    let mut_ym = ym2612_new()
+    ym_program_tone(mut mut_ym, 7)
+    assert mut_ym.ch[0].slots[YM_SLOT4].key == 1
+    assert mut_ym.ch[0].slots[YM_SLOT4].state == YM_EG_ATT || mut_ym.ch[0].slots[YM_SLOT4].state == YM_EG_DEC || mut_ym.ch[0].slots[YM_SLOT4].state == YM_EG_SUS
+    ym_run_samples(mut mut_ym, 64)
+    assert mut_ym.ch[0].slots[YM_SLOT4].volume < YM_MAX_ATT
+    ym2612_write(mut mut_ym, 0, 0x28)
+    ym2612_write(mut mut_ym, 1, 0x00)
+    assert mut_ym.ch[0].slots[YM_SLOT4].key == 0
+    assert mut_ym.ch[0].slots[YM_SLOT4].state == YM_EG_REL || mut_ym.ch[0].slots[YM_SLOT4].state == YM_EG_OFF
+}
+
+test "YM2612 all eight FM algorithms produce a non-silent carrier" {
+    let mut_algo = 0u8
+    loop {
+        if mut_algo >= 8 {
+            break
+        }
+        let mut_ym = ym2612_new()
+        ym_program_tone(mut mut_ym, mut_algo)
+        let peak = ym_peak(mut mut_ym, 256)
+        assert peak > 0
+        mut_algo += 1
+    }
+}
+
+test "YM2612 Channel 3 special mode accepts per-operator frequencies" {
+    let mut_ym = ym2612_new()
+    ym2612_write(mut mut_ym, 0, 0x27)
+    ym2612_write(mut mut_ym, 1, 0x40)
+    ym2612_write(mut mut_ym, 0, 0xA8)
+    ym2612_write(mut mut_ym, 1, 0x10)
+    ym2612_write(mut mut_ym, 0, 0xAC)
+    ym2612_write(mut mut_ym, 1, 0x12)
+    assert mut_ym.sl3_block_fnum[0] != 0
+    ym2612_write(mut mut_ym, 0, 0xA9)
+    ym2612_write(mut mut_ym, 1, 0x20)
+    ym2612_write(mut mut_ym, 0, 0xAD)
+    ym2612_write(mut mut_ym, 1, 0x14)
+    assert mut_ym.sl3_block_fnum[1] != mut_ym.sl3_block_fnum[0]
+}
+
+test "YM2612 Channel 6 DAC enable replaces FM with PCM samples" {
+    let mut_ym = ym2612_new()
+    ym2612_write(mut mut_ym, 0, 0x2B)
+    ym2612_write(mut mut_ym, 1, 0x80)
+    ym2612_write(mut mut_ym, 0, 0x2A)
+    ym2612_write(mut mut_ym, 1, 0xFF)
+    assert mut_ym.dacen != 0
+    assert mut_ym.dacout == ((0xFF - 0x80) << 6)
+    let sample = ym2612_sample(mut mut_ym)
+    assert sample.left != 0 || sample.right != 0
+}
+
+test "YM2612 stereo pan can mute the left or right output" {
+    let mut_ym = ym2612_new()
+    ym_program_tone(mut mut_ym, 7)
+    ym2612_write(mut mut_ym, 0, 0xB4)
+    ym2612_write(mut mut_ym, 1, 0x80)
+    ym_run_samples(mut mut_ym, 32)
+    let left_only = ym2612_sample(mut mut_ym)
+    assert left_only.left != left_only.right
+    ym2612_write(mut mut_ym, 0, 0xB4)
+    ym2612_write(mut mut_ym, 1, 0x40)
+    ym_run_samples(mut mut_ym, 32)
+    let right_only = ym2612_sample(mut mut_ym)
+    assert right_only.left != right_only.right
+}
+
+test "SN76489 tone frequency, noise LFSR, and attenuation table" {
+    let mut_psg = psg_new()
+    assert psg_chan_volume(0) == 2800
+    assert psg_chan_volume(1) == 2224
+    assert psg_chan_volume(15) == 0
+    psg_write(mut mut_psg, 0, 0x80)
+    psg_write(mut mut_psg, 0, 0x10)
+    psg_write(mut mut_psg, 0, 0x90)
+    assert mut_psg.regs[0] == 0x100
+    assert mut_psg.freq_inc[0] == 0x100 * 240
+    assert mut_psg.freq_inc[0] == 61440
+    psg_write(mut mut_psg, 0, 0xE4)
+    assert (mut_psg.regs[6] & 0x04) != 0
+    let before = mut_psg.noise_shift_value
+    psg_run_until(mut mut_psg, 20_000)
+    assert mut_psg.noise_shift_value != before
+    psg_write(mut mut_psg, 20_000, 0xE0)
+    let periodic_before = mut_psg.noise_shift_value
+    psg_run_until(mut mut_psg, 40_000)
+    assert mut_psg.noise_shift_value != periodic_before
+    psg_write(mut mut_psg, 40_000, 0x9F)
+    assert mut_psg.chan_out_l[0] == 0
+}
+
+priv fn poke_bytes(mut rom: Vec<u8>, at: u64, bytes: Vec<u8>) fails { std.NotFound } {
+    let mut_i = 0u64
+    loop {
+        if mut_i >= bytes.len() {
+            break
+        }
+        write_u8(mut rom, at + mut_i, bytes[mut_i])?
+        mut_i += 1
+    }
+}
+
+test "synthetic PSG ROM run produces a changing waveform" {
+    let rom = synthetic_rom_sized(0x400)?
+    write_u32_be(mut rom, 0, 0x00FFFE00)?
+    write_u32_be(mut rom, 4, 0x00000200)?
+    poke_bytes(mut rom, 0x200, [
+        0x13, 0xFC, 0x00, 0x80, 0x00, 0xC0, 0x00, 0x11,
+        0x13, 0xFC, 0x00, 0x10, 0x00, 0xC0, 0x00, 0x11,
+        0x13, 0xFC, 0x00, 0x90, 0x00, 0xC0, 0x00, 0x11,
+        0x60, 0xFE
+    ])?
+    let cart = cartridge_from_rom(move rom)?
+    let result = genesis_run_headless(move cart, RegionSelect.NtscU, 6, 6)
+    assert result.pcm.len() > 100
+    let mut_changed = false
+    let first = result.pcm[0]
+    let mut_i = 2u64
+    loop {
+        if mut_i >= result.pcm.len() {
+            break
+        }
+        if result.pcm[mut_i] != first {
+            mut_changed = true
+            break
+        }
+        mut_i += 2
+    }
+    assert mut_changed
+}
+
+test "headless PSG tone writes produce a changing waveform" {
+    let mut_bus = bus_genesis(cartridge_blank(), false, false)
+    let mut_cpu = m68k_new()
+    genesis_write8(mut mut_bus, 0xC00011, 0x80)
+    genesis_write8(mut mut_bus, 0xC00011, 0x10)
+    genesis_write8(mut mut_bus, 0xC00011, 0x90)
+    let mut_frame = 0u32
+    loop {
+        if mut_frame >= 4 {
+            break
+        }
+        genesis_frame(mut mut_bus, mut mut_cpu)
+        mut_frame += 1
+    }
+    assert mut_bus.audio.pcm.len() > 100
+    let mut_changed = false
+    let first = mut_bus.audio.pcm[0]
+    let mut_i = 2u64
+    loop {
+        if mut_i >= mut_bus.audio.pcm.len() {
+            break
+        }
+        if mut_bus.audio.pcm[mut_i] != first {
+            mut_changed = true
+            break
+        }
+        mut_i += 2
+    }
+    assert mut_changed
+}
+
+test "0xA11100 even-byte read reports Z80 bus grant in bit 0" {
+    let mut_bus = bus_genesis(cartridge_blank(), false, false)
+    mut_bus.machine.reset_released = true
+    mut_bus.machine.busreq = false
+    mut_bus.open_bus = 0xA55A
+    let held = genesis_read8(mut mut_bus, 0xA11100)
+    assert (held & 0x01) != 0
+    genesis_busreq_write(mut mut_bus.machine, 0x0001, false)
+    let granted = genesis_read8(mut mut_bus, 0xA11100)
+    assert (granted & 0x01) == 0
+}
+
+test "68000 and Z80 can both write YM2612 and PSG registers" {
+    let mut_bus = bus_genesis(cartridge_blank(), false, false)
+    genesis_write8(mut mut_bus, 0xC00011, 0x9F)
+    assert mut_bus.psg.regs[1] == 0x0F || mut_bus.psg.latch == 1
+    genesis_busreq_write(mut mut_bus.machine, 0x0100, true)
+    genesis_reset_write(mut mut_bus.machine, 0x0100, true)
+    genesis_write8(mut mut_bus, 0xA04000, 0x28)
+    genesis_write8(mut mut_bus, 0xA04001, 0xF0)
+    assert mut_bus.ym.ch[0].slots[YM_SLOT1].key == 1
+    let mut_zbus = z80_bus_genesis()
+    mut_zbus.genesis_tstates = 100
+    z80_genesis_write(mut mut_zbus, 0x4000, 0x2A)
+    z80_genesis_write(mut mut_zbus, 0x4001, 0xC0)
+    assert mut_zbus.genesis_ym.dacout == ((0xC0 - 0x80) << 6)
+    z80_genesis_write(mut mut_zbus, 0x7F11, 0xBF)
+    assert mut_zbus.genesis_psg.latch == 3
+}

@@ -9,23 +9,32 @@ priv fn z80_genesis_bus_wait(mut bus: Z80Bus) {
     bus.genesis_tstates += 3
 }
 
-priv fn z80_genesis_fm_read(bus: Z80Bus, addr: u16) -> u8 {
+priv fn z80_genesis_audio_sync(mut bus: Z80Bus) {
+    let master = (bus.genesis_tstates * 15).to_u32()
+    audio_run_until(mut bus.genesis_audio, master, mut bus.genesis_ym, mut bus.genesis_psg)
+}
+
+priv fn z80_genesis_fm_read(mut bus: Z80Bus, addr: u16) -> u8 {
     if (addr & 3) != 0 {
         return 0
     }
+    z80_genesis_audio_sync(mut bus)
     let master = (bus.genesis_tstates * 15).to_u32()
+    let status = ym2612_read(bus.genesis_ym)
     if master < bus.genesis_fm_busy_until {
-        0x80
+        status | 0x80
     } else {
-        0
+        status
     }
 }
 
-priv fn z80_genesis_fm_write(mut bus: Z80Bus, addr: u16, _value: u8) {
+priv fn z80_genesis_fm_write(mut bus: Z80Bus, addr: u16, value: u8) {
     if (addr & 1) != 0 {
+        z80_genesis_audio_sync(mut bus)
         let master = (bus.genesis_tstates * 15).to_u32()
         bus.genesis_fm_busy_until = (((master + 41) / 42) + 32) * 42
     }
+    ym2612_write(mut bus.genesis_ym, addr.to_u32(), value)
 }
 
 priv fn z80_genesis_read(mut bus: Z80Bus, addr: u16) -> u8 {
@@ -33,7 +42,7 @@ priv fn z80_genesis_read(mut bus: Z80Bus, addr: u16) -> u8 {
         return bus.genesis_zram[(addr & 0x1FFF).to_u64()]
     }
     if addr < 0x6000 {
-        return z80_genesis_fm_read(bus, addr)
+        return z80_genesis_fm_read(mut bus, addr)
     }
     if addr < 0x6100 {
         return 0xFF
@@ -73,6 +82,11 @@ priv fn z80_genesis_write(mut bus: Z80Bus, addr: u16, value: u8) {
     }
     if addr >= 0x7F00 && addr < 0x8000 {
         z80_genesis_bus_wait(mut bus)
+        if (addr & 0xFF) == 0x11 {
+            z80_genesis_audio_sync(mut bus)
+            let master = (bus.genesis_tstates * 15).to_u32()
+            psg_write(mut bus.genesis_psg, master, value)
+        }
     }
     if addr >= 0x8000 {
         z80_genesis_bus_wait(mut bus)
