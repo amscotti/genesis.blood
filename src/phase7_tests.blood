@@ -1,0 +1,92 @@
+namespace genesis
+
+test "integer scaling keeps square pixels and letterboxes the window" {
+    let rect = scale_dest(320, 224, 960, 720, ScaleMode.Integer, false)
+    assert rect.w == 960
+    assert rect.h == 672
+    assert rect.x == 0
+    assert rect.y == 24
+}
+
+test "4:3 aspect scaling uses the display aspect rather than square pixels" {
+    let rect = scale_dest(320, 224, 960, 720, ScaleMode.Aspect, true)
+    assert rect.w == 960
+    assert rect.h == 720
+    assert rect.x == 0
+    assert rect.y == 0
+}
+
+test "PNG encoder writes a signature IHDR and IEND for a 2x1 RGB image" {
+    let rgb = Vec.with_capacity<u8>(6)
+    rgb.push(0xFF)
+    rgb.push(0)
+    rgb.push(0)
+    rgb.push(0)
+    rgb.push(0xFF)
+    rgb.push(0)
+    let png = png_encode_rgb(rgb, 2, 1)
+    assert png.len() > 24
+    assert png[0] == 0x89
+    assert png[1] == 0x50
+    assert png[2] == 0x4E
+    assert png[3] == 0x47
+    assert png[12] == 0x49
+    assert png[13] == 0x48
+    assert png[14] == 0x44
+    assert png[15] == 0x52
+}
+
+test "controls.json remaps keyboard and gamepad buttons" {
+    let map = controls_from_json("{\"pad\":3,\"keyboard\":{\"a\":\"Z\"},\"gamepad\":{\"a\":\"South\",\"b\":\"East\"}}")
+    assert !(map.pad_six)
+    assert map.key_a == 29
+    assert map.pad_a == 0
+    let mut_b0 = 0u16
+    let mut_b1 = 0u16
+    controls_apply_key(29, true, map, mut mut_b0, mut mut_b1)
+    assert mut_b0 == 0x0040
+    assert controls_map_gamepad(1, map) == 0x0040
+}
+
+test "live machine boot matches headless framebuffer after two frames" {
+    let rom = phase6_rom()?
+    let cart = cartridge_from_rom(rom.clone())?
+    let mut_machine = live_boot(move cart, RegionSelect.NtscU, -1, "")
+    live_step_frame(mut mut_machine)
+    live_step_frame(mut mut_machine)
+    let live = live_rgb(mut_machine)
+    let headless = genesis_run_headless(cartridge_from_rom(rom)?, RegionSelect.NtscU, 2, 2)?
+    assert bytes_eq(live, headless.rgb)
+}
+
+test "debugger peek and poke touch work RAM without a VDP side effect" {
+    let rom = phase6_rom()?
+    let mut_machine = live_boot(cartridge_from_rom(rom)?, RegionSelect.NtscU, -1, "")
+    live_poke8(mut mut_machine, 0x00FF0000, 0x5A)
+    assert live_peek8(mut_machine, 0x00FF0000) == 0x5A
+}
+
+test "MCP tools/list names every genesis tool" {
+    provide { std.sys.Host } {
+        let mut_session = mcp_session_new()
+        let listed = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
+        assert listed.contains("genesis_load")
+        assert listed.contains("genesis_reset")
+        assert listed.contains("genesis_step")
+        assert listed.contains("genesis_input")
+        assert listed.contains("genesis_read_memory")
+        assert listed.contains("genesis_write_memory")
+        assert listed.contains("genesis_screenshot")
+        assert listed.contains("genesis_audio_capture")
+        assert listed.contains("genesis_state")
+    }
+}
+
+test "MCP initialize reports the genesis server" {
+    provide { std.sys.Host } {
+        let mut_session = mcp_session_new()
+        let reply = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+        assert reply.contains("genesis")
+        assert reply.contains("2024-11-05")
+    }
+}

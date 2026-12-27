@@ -1,0 +1,583 @@
+namespace genesis
+
+priv struct McpSession {
+    loaded: bool
+    machine: LiveMachine
+    region_name: str
+    six_override: i32
+}
+
+priv fn mcp_session_new() -> McpSession {
+    McpSession {
+        loaded: false
+        machine: live_boot(cartridge_blank(), RegionSelect.NtscU, -1, "")
+        region_name: "auto"
+        six_override: -1
+    }
+}
+
+priv fn json_escape(text: str) -> str {
+    let out = Vec.with_capacity<u8>(text.len() + 8)
+    let bytes = std.bytes.of_str(text)
+    for b in bytes {
+        if b == 0x22 {
+            out.push(0x5C)
+            out.push(0x22)
+        } else if b == 0x5C {
+            out.push(0x5C)
+            out.push(0x5C)
+        } else if b == 0x0A {
+            out.push(0x5C)
+            out.push(0x6E)
+        } else if b == 0x0D {
+            out.push(0x5C)
+            out.push(0x72)
+        } else if b == 0x09 {
+            out.push(0x5C)
+            out.push(0x74)
+        } else if b < 0x20 {
+            out.push(0x20)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn json_raw_str(cur: std.json.Cursor) -> str {
+    try {
+        let raw = cur.raw()?
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.json.Bad { .. } => "null",
+        std.Malformed { .. } => "null",
+    }
+}
+
+priv fn mcp_error(id_raw: str, code: i32, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":\"${json_escape(message)}\"}}"
+}
+
+priv fn mcp_result(id_raw: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result}"
+}
+
+priv fn mcp_tool_text(text: str) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":\"${json_escape(text)}\"}],\"isError\":false}"
+}
+
+priv fn mcp_tool_error(text: str) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":\"${json_escape(text)}\"}],\"isError\":true}"
+}
+
+priv fn mcp_need_machine(session: McpSession) -> bool {
+    session.loaded
+}
+
+priv fn mcp_load(mut session: McpSession, path: str, region_name: str, pad: str) -> str needs { std.sys.Fs } {
+    let six = if pad == "3" { 0 } else if pad == "6" { 1 } else { session.six_override }
+    try {
+        let cart = load_cartridge_path(path)?
+        let region_sel = region_from_name(region_name, cart)
+        session.machine = live_boot(move cart, region_sel, six, path)
+        session.loaded = true
+        session.region_name = region_name.clone()
+        session.six_override = six
+        mcp_tool_text("loaded $path")
+    } catch {
+        LoadError.Unreadable => mcp_tool_error("ROM file cannot be read: $path"),
+        LoadError.BadExtension => mcp_tool_error("ROM must be a .md, .bin, .gen, or .zip file"),
+        LoadError.ZipEmpty => mcp_tool_error("ZIP archive contains no supported ROM"),
+        LoadError.ZipMultiple => mcp_tool_error("ZIP archive must contain exactly one ROM"),
+        LoadError.ZipInvalid => mcp_tool_error("ZIP archive is invalid"),
+        LoadError.Cartridge => mcp_tool_error("cartridge image is invalid"),
+        CartridgeError.TooSmall => mcp_tool_error("cartridge image is too small"),
+        CartridgeError.TooLarge => mcp_tool_error("cartridge image is too large"),
+        CartridgeError.OddSize => mcp_tool_error("cartridge image has an odd size"),
+        CartridgeError.BadHeader => mcp_tool_error("cartridge header is invalid"),
+        CartridgeError.UnsupportedHardware => mcp_tool_error("unsupported cartridge hardware"),
+        CartridgeError.InterleavedSmd => mcp_tool_error("interleaved .smd images are not supported"),
+        std.sys.IoError { .. } => mcp_tool_error("ROM file cannot be read: $path"),
+    }
+}
+
+priv fn mcp_hex_nibble(value: u8) -> u8 {
+    if value < 10 { 0x30 + value } else { 0x61 + (value - 10) }
+}
+
+priv fn bytes_to_hex(data: Vec<u8>) -> str {
+    let out = Vec.with_capacity<u8>(data.len() * 2)
+    for b in data {
+        out.push(mcp_hex_nibble(b >> 4))
+        out.push(mcp_hex_nibble(b & 0x0F))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn hex_value(ch: u8) -> Option<u8> {
+    if ch >= 0x30 && ch <= 0x39 {
+        Option.Some(ch - 0x30)
+    } else if ch >= 0x61 && ch <= 0x66 {
+        Option.Some(ch - 0x61 + 10)
+    } else if ch >= 0x41 && ch <= 0x46 {
+        Option.Some(ch - 0x41 + 10)
+    } else {
+        Option.None
+    }
+}
+
+priv fn hex_to_bytes(text: str) -> Option<Vec<u8>> {
+    let bytes = std.bytes.of_str(text)
+    if (bytes.len() & 1) != 0 {
+        return Option.None
+    }
+    let out = Vec.with_capacity<u8>(bytes.len() / 2)
+    let mut_i = 0u64
+    loop {
+        if mut_i >= bytes.len() {
+            break
+        }
+        if hex_value(bytes[mut_i]) is Option.Some(hi) {
+            if hex_value(bytes[mut_i + 1]) is Option.Some(lo) {
+                out.push((hi << 4) | lo)
+            } else {
+                return Option.None
+            }
+        } else {
+            return Option.None
+        }
+        mut_i += 2
+    }
+    Option.Some(out)
+}
+
+priv fn mcp_tools_list() -> str {
+    "{\"tools\":[{\"name\":\"genesis_load\",\"description\":\"Load a Mega Drive ROM\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"region\":{\"type\":\"string\"},\"pad\":{\"type\":\"string\"}},\"required\":[\"path\"]}},{\"name\":\"genesis_reset\",\"description\":\"Reset the loaded machine\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"genesis_step\",\"description\":\"Step frames or 68000 instructions\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"frames\":{\"type\":\"integer\"},\"instructions\":{\"type\":\"integer\"}}}},{\"name\":\"genesis_input\",\"description\":\"Set joypad buttons\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"port\":{\"type\":\"integer\"},\"buttons\":{\"type\":\"integer\"}},\"required\":[\"buttons\"]}},{\"name\":\"genesis_read_memory\",\"description\":\"Read 68000 memory\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"address\":{\"type\":\"integer\"},\"length\":{\"type\":\"integer\"}},\"required\":[\"address\"]}},{\"name\":\"genesis_write_memory\",\"description\":\"Write 68000 memory\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"address\":{\"type\":\"integer\"},\"hex\":{\"type\":\"string\"}},\"required\":[\"address\",\"hex\"]}},{\"name\":\"genesis_screenshot\",\"description\":\"Capture the current framebuffer as PNG\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"genesis_audio_capture\",\"description\":\"Capture stereo 44100 Hz WAV audio\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"frames\":{\"type\":\"integer\"}}}},{\"name\":\"genesis_state\",\"description\":\"Save or restore a .bgen state\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"data\":{\"type\":\"string\"}},\"required\":[\"action\"]}}]}"
+}
+
+priv fn arg_str(args: std.json.Cursor, key: str, fallback: str) -> str {
+    try {
+        args.str_or(key, fallback)?
+    } catch {
+        std.json.Bad { .. } => fallback,
+    }
+}
+
+priv fn arg_u64(args: std.json.Cursor, key: str, fallback: u64) -> u64 {
+    try {
+        args.u64_or(key, fallback)?
+    } catch {
+        std.json.Bad { .. } => fallback,
+    }
+}
+
+priv fn mcp_call(mut session: McpSession, name: str, args: std.json.Cursor) -> str needs { std.sys.Fs } {
+    if name == "genesis_load" {
+        let path = arg_str(args, "path", "")
+        if path.is_empty() {
+            return mcp_tool_error("genesis_load requires path")
+        }
+        return mcp_load(mut session, path, arg_str(args, "region", session.region_name), arg_str(args, "pad", ""))
+    }
+    if !(mcp_need_machine(session)) {
+        return mcp_tool_error("no ROM is loaded")
+    }
+    if name == "genesis_reset" {
+        return try {
+            live_reset(mut session.machine)?
+            mcp_tool_text("reset")
+        } catch {
+            LoadError.Unreadable => mcp_tool_error("ROM file cannot be read"),
+            LoadError.BadExtension => mcp_tool_error("ROM must be a .md, .bin, .gen, or .zip file"),
+            LoadError.ZipEmpty => mcp_tool_error("ZIP archive contains no supported ROM"),
+            LoadError.ZipMultiple => mcp_tool_error("ZIP archive must contain exactly one ROM"),
+            LoadError.ZipInvalid => mcp_tool_error("ZIP archive is invalid"),
+            LoadError.Cartridge => mcp_tool_error("cartridge image is invalid"),
+            CartridgeError.TooSmall => mcp_tool_error("cartridge image is too small"),
+            CartridgeError.TooLarge => mcp_tool_error("cartridge image is too large"),
+            CartridgeError.OddSize => mcp_tool_error("cartridge image has an odd size"),
+            CartridgeError.BadHeader => mcp_tool_error("cartridge header is invalid"),
+            CartridgeError.UnsupportedHardware => mcp_tool_error("unsupported cartridge hardware"),
+            CartridgeError.InterleavedSmd => mcp_tool_error("interleaved .smd images are not supported"),
+            std.sys.IoError { .. } => mcp_tool_error("ROM file cannot be read"),
+        }
+    }
+    if name == "genesis_step" {
+        let frames = arg_u64(args, "frames", 0)
+        let instructions = arg_u64(args, "instructions", 0)
+        if frames == 0 && instructions == 0 {
+            live_step_frame(mut session.machine)
+            let _pcm = live_drain_pcm(mut session.machine)
+        } else {
+            let mut_f = 0u64
+            loop {
+                if mut_f >= frames {
+                    break
+                }
+                live_step_frame(mut session.machine)
+                let _pcm = live_drain_pcm(mut session.machine)
+                mut_f += 1
+            }
+            if instructions != 0 {
+                live_step_instructions(mut session.machine, instructions.to_u32())
+                let _pcm = live_drain_pcm(mut session.machine)
+            }
+        }
+        return mcp_tool_text("frame=${session.machine.frame}")
+    }
+    if name == "genesis_input" {
+        let port = arg_u64(args, "port", 0).to_u8()
+        let buttons = arg_u64(args, "buttons", 0).to_u16()
+        live_set_buttons(mut session.machine, port, buttons)
+        return mcp_tool_text("port=$port buttons=$buttons")
+    }
+    if name == "genesis_read_memory" {
+        let addr = arg_u64(args, "address", 0).to_u32()
+        let mut_len = arg_u64(args, "length", 1)
+        if mut_len == 0 {
+            mut_len = 1
+        }
+        if mut_len > 4096 {
+            mut_len = 4096
+        }
+        let data = Vec.with_capacity<u8>(mut_len)
+        let mut_i = 0u64
+        loop {
+            if mut_i >= mut_len {
+                break
+            }
+            data.push(live_peek8(session.machine, addr + mut_i.to_u32()))
+            mut_i += 1
+        }
+        return mcp_tool_text(bytes_to_hex(data))
+    }
+    if name == "genesis_write_memory" {
+        let addr = arg_u64(args, "address", 0).to_u32()
+        let hex = arg_str(args, "hex", "")
+        if hex_to_bytes(hex) is Option.Some(data) {
+            let mut_i = 0u64
+            loop {
+                if mut_i >= data.len() {
+                    break
+                }
+                live_poke8(mut session.machine, addr + mut_i.to_u32(), data[mut_i])
+                mut_i += 1
+            }
+            return mcp_tool_text("wrote ${data.len()}")
+        }
+        return mcp_tool_error("genesis_write_memory requires even-length hex")
+    }
+    if name == "genesis_screenshot" {
+        let rgb = live_rgb(session.machine)
+        let w = live_width(session.machine)
+        let h = live_height(session.machine)
+        let png = png_encode_rgb(rgb, w.to_u32(), h.to_u32())
+        let b64 = base64_encode_bytes(png)
+        return "{\"content\":[{\"type\":\"image\",\"data\":\"$b64\",\"mimeType\":\"image/png\"},{\"type\":\"text\",\"text\":\"width=$w height=$h\"}],\"isError\":false}"
+    }
+    if name == "genesis_audio_capture" {
+        let mut_frames = arg_u64(args, "frames", 1)
+        if mut_frames == 0 {
+            mut_frames = 1
+        }
+        let pcm = Vec.with_capacity<i16>(mut_frames * 1600)
+        let mut_f = 0u64
+        loop {
+            if mut_f >= mut_frames {
+                break
+            }
+            live_step_frame(mut session.machine)
+            let chunk = live_drain_pcm(mut session.machine)
+            for sample in chunk {
+                pcm.push(sample)
+            }
+            mut_f += 1
+        }
+        let wav = audio_wav_bytes(pcm)
+        let b64 = base64_encode_bytes(wav)
+        return "{\"content\":[{\"type\":\"text\",\"text\":\"$b64\"}],\"isError\":false}"
+    }
+    if name == "genesis_state" {
+        let action = arg_str(args, "action", "")
+        if action == "save" {
+            let blob = live_save(session.machine)
+            let b64 = base64_encode_bytes(blob)
+            return mcp_tool_text(b64)
+        }
+        if action == "load" {
+            let data_b64 = arg_str(args, "data", "")
+            return try {
+                let blob = std.enc.base64_decode_vec(std.bytes.of_str(data_b64).view_of(), std.enc.Base64.Standard)?
+                live_load(mut session.machine, move blob)?
+                mcp_tool_text("loaded state")
+            } catch {
+                std.Malformed { .. } => mcp_tool_error("save-state data is not valid base64"),
+                StateError.Truncated => mcp_tool_error(state_error_message(.Truncated)),
+                StateError.BadMagic => mcp_tool_error(state_error_message(.BadMagic)),
+                StateError.UnknownVersion => mcp_tool_error(state_error_message(.UnknownVersion)),
+                StateError.RomMismatch => mcp_tool_error(state_error_message(.RomMismatch)),
+                StateError.Corrupt => mcp_tool_error(state_error_message(.Corrupt)),
+            }
+        }
+        return mcp_tool_error("genesis_state action must be save or load")
+    }
+    mcp_tool_error("unknown tool $name")
+}
+
+priv fn mcp_handle_line(mut session: McpSession, line: str) -> str needs { std.sys.Fs } {
+    let parsed = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    let method = try {
+        parsed.str_or("method", "")?
+    } catch {
+        std.json.Bad { .. } => {
+            return mcp_error("null", -32700, "parse error")
+        },
+    }
+    let id_cur = try {
+        parsed.get_field("id")?
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Cursor>.None,
+    }
+    if id_cur is Option.None {
+        return ""
+    }
+    let id_raw = if id_cur is Option.Some(cur) { json_raw_str(cur) } else { "null" }
+    if method == "initialize" {
+        return mcp_result(id_raw, "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"genesis\",\"version\":\"0.0.0\"}}")
+    }
+    if method == "ping" {
+        return mcp_result(id_raw, "{}")
+    }
+    if method == "tools/list" {
+        return mcp_result(id_raw, mcp_tools_list())
+    }
+    if method == "tools/call" {
+        let params = try {
+            parsed.field("params")?
+        } catch {
+            std.json.Bad { .. } => {
+                return mcp_error(id_raw, -32602, "tools/call requires params")
+            },
+        }
+        let name = arg_str(params, "name", "")
+        let args = try {
+            params.field("arguments")?
+        } catch {
+            std.json.Bad { .. } => params,
+        }
+        let tool = mcp_call(mut session, name, args)
+        return mcp_result(id_raw, tool)
+    }
+    if method == "shutdown" {
+        return mcp_result(id_raw, "{}")
+    }
+    mcp_error(id_raw, -32601, "method not found")
+}
+
+priv fn bytes_find_nl(data: Vec<u8>, start: u64) -> Option<u64> {
+    let mut_i = start
+    loop {
+        if mut_i >= data.len() {
+            return Option.None
+        }
+        if data[mut_i] == 0x0A {
+            return Option.Some(mut_i)
+        }
+        mut_i += 1
+    }
+    Option.None
+}
+
+priv fn slice_str(data: Vec<u8>, start: u64, end: u64) -> str {
+    std.text.from_utf8_lossy(data.view_of()[start..end])
+}
+
+priv fn mcp_write_line(line: str, framed: bool) -> bool needs { HostIo } {
+    if line.is_empty() {
+        return true
+    }
+    let body = std.bytes.of_str(line)
+    if framed {
+        let header = std.bytes.of_str("Content-Length: ${body.len()}\r\n\r\n")
+        if HostIo.write_stdout(header.view_of()) != 0 {
+            return false
+        }
+        return HostIo.write_stdout(body.view_of()) == 0
+    }
+    let mut_bytes = body
+    mut_bytes.push(0x0A)
+    HostIo.write_stdout(mut_bytes.view_of()) == 0
+}
+
+priv fn bytes_starts_with(data: Vec<u8>, prefix: str) -> bool {
+    let want = std.bytes.of_str(prefix)
+    if data.len() < want.len() {
+        return false
+    }
+    let mut_i = 0u64
+    loop {
+        if mut_i >= want.len() {
+            return true
+        }
+        if data[mut_i] != want[mut_i] {
+            return false
+        }
+        mut_i += 1
+    }
+    false
+}
+
+priv fn bytes_find_headers_end(data: Vec<u8>) -> Option<u64> {
+    if data.len() < 4 {
+        return Option.None
+    }
+    let mut_i = 0u64
+    loop {
+        if mut_i + 3 >= data.len() {
+            return Option.None
+        }
+        if data[mut_i] == 0x0D && data[mut_i + 1] == 0x0A && data[mut_i + 2] == 0x0D && data[mut_i + 3] == 0x0A {
+            return Option.Some(mut_i + 4)
+        }
+        mut_i += 1
+    }
+    Option.None
+}
+
+priv fn parse_content_length(headers: str) -> Option<u64> {
+    let lower = headers
+    let marker = "content-length:"
+    let mut_at = 0u64
+    let bytes = std.bytes.of_str(lower)
+    let mark = std.bytes.of_str(marker)
+    loop {
+        if mut_at + mark.len() > bytes.len() {
+            return Option.None
+        }
+        let mut_match = true
+        let mut_j = 0u64
+        loop {
+            if mut_j >= mark.len() {
+                break
+            }
+            let mut_ch = bytes[mut_at + mut_j]
+            if mut_ch >= 0x41 && mut_ch <= 0x5A {
+                mut_ch = mut_ch + 32
+            }
+            if mut_ch != mark[mut_j] {
+                mut_match = false
+                break
+            }
+            mut_j += 1
+        }
+        if mut_match {
+            let mut_k = mut_at + mark.len()
+            loop {
+                if mut_k >= bytes.len() {
+                    return Option.None
+                }
+                if bytes[mut_k] != 0x20 && bytes[mut_k] != 0x09 {
+                    break
+                }
+                mut_k += 1
+            }
+            let mut_n = 0u64
+            let mut_any = false
+            loop {
+                if mut_k >= bytes.len() {
+                    break
+                }
+                let ch = bytes[mut_k]
+                if ch < 0x30 || ch > 0x39 {
+                    break
+                }
+                mut_n = mut_n * 10 + (ch - 0x30).to_u64()
+                mut_any = true
+                mut_k += 1
+            }
+            if mut_any {
+                return Option.Some(mut_n)
+            }
+            return Option.None
+        }
+        mut_at += 1
+    }
+    Option.None
+}
+
+priv fn bytes_drop_prefix(data: Vec<u8>, n: u64) -> Vec<u8> {
+    let rest = Vec.with_capacity<u8>(if data.len() > n { data.len() - n } else { 0 })
+    let mut_j = n
+    loop {
+        if mut_j >= data.len() {
+            break
+        }
+        rest.push(data[mut_j])
+        mut_j += 1
+    }
+    rest
+}
+
+/// Serve MCP JSON-RPC on standard input and output until EOF.
+priv fn mcp_run() -> u8 needs { std.sys.Host, HostIo } {
+    let mut_session = mcp_session_new()
+    let acc = Vec.with_capacity<u8>(4096)
+    let mut_framed = false
+    loop {
+        let mut_buf = Vec.filled(4096, 0u8)
+        let n = HostIo.read_stdin(mut mut_buf)
+        let buf = mut_buf
+        if n <= 0 {
+            break
+        }
+        let mut_i = 0i32
+        loop {
+            if mut_i >= n {
+                break
+            }
+            acc.push(buf[mut_i.to_u64()])
+            mut_i += 1
+        }
+        loop {
+            if bytes_starts_with(acc, "Content-Length:") || bytes_starts_with(acc, "content-length:") {
+                mut_framed = true
+                if bytes_find_headers_end(acc) is Option.Some(body_at) {
+                    let headers = slice_str(acc, 0, body_at)
+                    if parse_content_length(headers) is Option.Some(need) {
+                        if acc.len() < body_at + need {
+                            break
+                        }
+                        let line = slice_str(acc, body_at, body_at + need)
+                        acc = bytes_drop_prefix(acc, body_at + need)
+                        if !(line.is_empty()) {
+                            let reply = mcp_handle_line(mut mut_session, line)
+                            if !(mcp_write_line(reply, true)) {
+                                return 1
+                            }
+                        }
+                    } else {
+                        return 1
+                    }
+                } else {
+                    break
+                }
+            } else if bytes_find_nl(acc, 0) is Option.Some(nl) {
+                let mut_end = nl
+                if mut_end > 0 && acc[mut_end - 1] == 0x0D {
+                    mut_end = mut_end - 1
+                }
+                let line = slice_str(acc, 0, mut_end)
+                acc = bytes_drop_prefix(acc, nl + 1)
+                if !(line.is_empty()) {
+                    let reply = mcp_handle_line(mut mut_session, line)
+                    if !(mcp_write_line(reply, mut_framed)) {
+                        return 1
+                    }
+                }
+            } else {
+                break
+            }
+        }
+    }
+    0
+}

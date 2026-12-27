@@ -4,4 +4,21 @@ Package {
     entry: "genesis.main"
     toolchain: "0.0.23"
     src: "src"
+    ffi: Ffi {
+        symbols: ["blood_sdl_*", "blood_host_*"]
+        linux: Link {
+            c_sources: ["native/sdl_host.c", "native/host_io.c"]
+            include_dirs: ["third_party/sdl3/include", "native"]
+            libs: ["SDL3", "m"]
+            lib_dirs: ["third_party/sdl3/lib"]
+            ld_flags: ["-pthread", "-Lthird_party/sdl3/lib"]
+        }
+        macos: Link {
+            c_sources: ["native/sdl_host.c", "native/host_io.c"]
+            include_dirs: ["third_party/sdl3/include", "native"]
+            libs: ["SDL3", "m"]
+            lib_dirs: ["third_party/sdl3/lib"]
+            ld_flags: ["-pthread", "-Lthird_party/sdl3/lib", "-Wl,-rpath,@loader_path/../third_party/sdl3/lib"]
+        }
+    }
 }

@@ -1112,6 +1112,7 @@ priv struct HeadlessOpts {
     rewind_limit: u32
     rewind_bytes: u64
     rewind_back: u32
+    keep_pcm: bool
 }
 
 priv fn headless_opts_default() -> HeadlessOpts {
@@ -1127,6 +1128,7 @@ priv fn headless_opts_default() -> HeadlessOpts {
         rewind_limit: 0
         rewind_bytes: 0
         rewind_back: 0
+        keep_pcm: true
     }
 }
 
@@ -1210,6 +1212,9 @@ priv fn genesis_run_headless_opts(move cart: Cartridge, region_sel: RegionSelect
         }
         headless_apply_input(mut mut_bus, opts, mut_frame)
         genesis_frame(mut mut_bus, mut mut_cpu)
+        if !(opts.keep_pcm) {
+            mut_bus.audio.pcm = []
+        }
         if keep_rewind {
             rewind_push(mut mut_ring, move state_save(mut_cpu, mut_bus, mut_region, mut_frame))
         }

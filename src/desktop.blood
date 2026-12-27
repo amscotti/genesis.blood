@@ -1,0 +1,340 @@
+namespace genesis
+
+priv fn sdl_error_text() -> str needs { HostSdl } {
+    let mut_buf = Vec.filled(256, 0u8)
+    let n = HostSdl.copy_error(mut mut_buf)
+    let buf = mut_buf
+    bytes_from_cstr_buf(buf, n)
+}
+
+priv fn sdl_path_from_copy(kind: i32) -> str needs { HostSdl } {
+    let mut_buf = Vec.filled(4096, 0u8)
+    let n = if kind == 4 {
+        HostSdl.copy_drop(mut mut_buf)
+    } else {
+        HostSdl.copy_dialog(mut mut_buf)
+    }
+    bytes_from_cstr_buf(mut_buf, n)
+}
+
+priv fn desktop_load(path: str, region_name: str, six_override: i32) -> LiveMachine needs { std.sys.Fs } fails { LoadError, CartridgeError, std.sys.IoError } {
+    let cart = load_cartridge_path(path)?
+    let region_sel = region_from_name(region_name, cart)
+    live_boot(move cart, region_sel, six_override, path)
+}
+
+priv fn frame_period_ns(pal: bool) -> u64 {
+    if pal {
+        20_120_000
+    } else {
+        16_688_000
+    }
+}
+
+/// Run the SDL3 desktop front end. When `verify_frames` is nonzero, present that
+/// many frames, write the presented RGB888 framebuffer, and return.
+priv fn desktop_apply_press(mut machine: LiveMachine, frame: u32, press0_frame: u32, press0_mask: u16, press1_frame: u32, press1_mask: u16) {
+    if press0_frame != 0 && frame >= press0_frame {
+        pad_apply_libretro(mut machine.bus.pad0, press0_mask)
+    }
+    if press1_frame != 0 && frame >= press1_frame {
+        pad_apply_libretro(mut machine.bus.pad1, press1_mask)
+    }
+}
+
+priv fn desktop_run(path: str, region_name: str, controls_path: str, verify_frames: u32, present_path: str, rgb_path: str, window_path: str, six_override: i32, press0_frame: u32, press0_mask: u16, press1_frame: u32, press1_mask: u16) -> u8 needs { std.sys.Host, HostSdl, HostIo } {
+    let controls = controls_load(controls_path)
+    let six = if six_override == 0 || six_override == 1 {
+        six_override
+    } else if controls.pad_six {
+        1
+    } else {
+        0
+    }
+    let mut_machine = try {
+        desktop_load(path, region_name, six)?
+    } catch {
+        LoadError.Unreadable => {
+            std.sys.Stdio.eprintln("genesis: ROM file cannot be read: $path")
+            return 1
+        },
+        LoadError.BadExtension => {
+            std.sys.Stdio.eprintln("genesis: ROM must be a .md, .bin, .gen, or .zip file")
+            return 1
+        },
+        LoadError.ZipEmpty => {
+            std.sys.Stdio.eprintln("genesis: ZIP archive contains no supported .md, .bin, or .gen ROM")
+            return 1
+        },
+        LoadError.ZipMultiple => {
+            std.sys.Stdio.eprintln("genesis: ZIP archive must contain exactly one supported ROM image")
+            return 1
+        },
+        LoadError.ZipInvalid => {
+            std.sys.Stdio.eprintln("genesis: ZIP archive is truncated, corrupt, or uses an unsupported compression method")
+            return 1
+        },
+        LoadError.Cartridge => {
+            std.sys.Stdio.eprintln("genesis: cartridge image is invalid")
+            return 1
+        },
+        CartridgeError.TooSmall => {
+            std.sys.Stdio.eprintln("genesis: cartridge image is too small")
+            return 1
+        },
+        CartridgeError.TooLarge => {
+            std.sys.Stdio.eprintln("genesis: cartridge image is too large")
+            return 1
+        },
+        CartridgeError.OddSize => {
+            std.sys.Stdio.eprintln("genesis: cartridge image has an odd size")
+            return 1
+        },
+        CartridgeError.BadHeader => {
+            std.sys.Stdio.eprintln("genesis: cartridge header is invalid")
+            return 1
+        },
+        CartridgeError.UnsupportedHardware => {
+            std.sys.Stdio.eprintln("genesis: unsupported cartridge hardware")
+            return 1
+        },
+        CartridgeError.InterleavedSmd => {
+            std.sys.Stdio.eprintln("genesis: interleaved .smd images are not supported")
+            return 1
+        },
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("genesis: ROM file cannot be read: $path")
+            return 1
+        },
+    }
+    if HostSdl.init() != 0 {
+        std.sys.Stdio.eprintln("genesis: SDL3 init failed: ${sdl_error_text()}")
+        return 1
+    }
+    let linked = HostSdl.linked_version()
+    if linked < 3004000 {
+        std.sys.Stdio.eprintln("genesis: SDL3 3.4.22 is required")
+        HostSdl.quit()
+        return 1
+    }
+    let title = std.bytes.of_str("genesis.blood")
+    if HostSdl.open(960, 720, title.view_of()) != 0 {
+        std.sys.Stdio.eprintln("genesis: SDL3 window failed: ${sdl_error_text()}")
+        HostSdl.quit()
+        return 1
+    }
+    HostSdl.audio_set_limit(44_100)
+    let mut_scale = ScaleMode.Integer
+    let mut_dar = true
+    HostSdl.set_scale(scale_mode_code(mut_scale), 1)
+    let mut_buttons0 = 0u16
+    let mut_buttons1 = 0u16
+    let mut_running = true
+    let mut_presented = 0u32
+    let verify = verify_frames != 0
+    loop {
+        if !(mut_running) {
+            break
+        }
+        loop {
+            let packed = HostSdl.poll()
+            if packed == 0 {
+                break
+            }
+            let kind = packed & 0xFF
+            let code = (packed >> 8) & 0xFFFF
+            if kind == 1 {
+                mut_running = false
+            } else if kind == 2 {
+                if code == controls.hot_quit {
+                    mut_running = false
+                } else if code == controls.hot_fullscreen {
+                    let next = if HostSdl.fullscreen() == 0 { 1 } else { 0 }
+                    let _fs = HostSdl.set_fullscreen(next)
+                } else if code == controls.hot_scale {
+                    mut_scale = if mut_scale is ScaleMode.Integer { ScaleMode.Aspect } else { ScaleMode.Integer }
+                    HostSdl.set_scale(scale_mode_code(mut_scale), if mut_dar { 1 } else { 0 })
+                } else if code == controls.hot_aspect {
+                    mut_dar = !(mut_dar)
+                    if mut_dar {
+                        mut_scale = ScaleMode.Aspect
+                    } else {
+                        mut_scale = ScaleMode.Square
+                    }
+                    HostSdl.set_scale(scale_mode_code(mut_scale), if mut_dar { 1 } else { 0 })
+                } else if code == controls.hot_open {
+                    let _dlg = HostSdl.open_dialog()
+                } else if code == controls.hot_reset {
+                    try {
+                        live_reset(mut mut_machine)?
+                    } catch {
+                        LoadError.Unreadable => {
+                            std.sys.Stdio.eprintln("genesis: reset failed because the ROM cannot be read")
+                        },
+                        LoadError.BadExtension => {
+                            std.sys.Stdio.eprintln("genesis: reset failed because the ROM extension is unsupported")
+                        },
+                        LoadError.ZipEmpty => {
+                            std.sys.Stdio.eprintln("genesis: reset failed because the ZIP archive is empty")
+                        },
+                        LoadError.ZipMultiple => {
+                            std.sys.Stdio.eprintln("genesis: reset failed because the ZIP archive has multiple ROMs")
+                        },
+                        LoadError.ZipInvalid => {
+                            std.sys.Stdio.eprintln("genesis: reset failed because the ZIP archive is invalid")
+                        },
+                        LoadError.Cartridge => {
+                            std.sys.Stdio.eprintln("genesis: reset failed because the cartridge image is invalid")
+                        },
+                        CartridgeError.TooSmall => {
+                            std.sys.Stdio.eprintln("genesis: reset failed because the cartridge image is too small")
+                        },
+                        CartridgeError.TooLarge => {
+                            std.sys.Stdio.eprintln("genesis: reset failed because the cartridge image is too large")
+                        },
+                        CartridgeError.OddSize => {
+                            std.sys.Stdio.eprintln("genesis: reset failed because the cartridge image has an odd size")
+                        },
+                        CartridgeError.BadHeader => {
+                            std.sys.Stdio.eprintln("genesis: reset failed because the cartridge header is invalid")
+                        },
+                        CartridgeError.UnsupportedHardware => {
+                            std.sys.Stdio.eprintln("genesis: reset failed because the cartridge hardware is unsupported")
+                        },
+                        CartridgeError.InterleavedSmd => {
+                            std.sys.Stdio.eprintln("genesis: reset failed because interleaved .smd images are not supported")
+                        },
+                        std.sys.IoError { .. } => {
+                            std.sys.Stdio.eprintln("genesis: reset failed because the ROM cannot be read")
+                        },
+                    }
+                } else {
+                    controls_apply_key(code, true, controls, mut mut_buttons0, mut mut_buttons1)
+                }
+            } else if kind == 3 {
+                controls_apply_key(code, false, controls, mut mut_buttons0, mut mut_buttons1)
+            } else if kind == 4 || kind == 8 {
+                let dropped = sdl_path_from_copy(kind)
+                if !(dropped.is_empty()) {
+                    try {
+                        mut_machine = desktop_load(dropped, region_name, six)?
+                    } catch {
+                        LoadError.Unreadable => {
+                            std.sys.Stdio.eprintln("genesis: ROM file cannot be read: $dropped")
+                        },
+                        LoadError.BadExtension => {
+                            std.sys.Stdio.eprintln("genesis: ROM must be a .md, .bin, .gen, or .zip file")
+                        },
+                        LoadError.ZipEmpty => {
+                            std.sys.Stdio.eprintln("genesis: ZIP archive contains no supported ROM")
+                        },
+                        LoadError.ZipMultiple => {
+                            std.sys.Stdio.eprintln("genesis: ZIP archive must contain exactly one ROM")
+                        },
+                        LoadError.ZipInvalid => {
+                            std.sys.Stdio.eprintln("genesis: ZIP archive is invalid")
+                        },
+                        LoadError.Cartridge => {
+                            std.sys.Stdio.eprintln("genesis: cartridge image is invalid")
+                        },
+                        CartridgeError.TooSmall => {
+                            std.sys.Stdio.eprintln("genesis: cartridge image is too small")
+                        },
+                        CartridgeError.TooLarge => {
+                            std.sys.Stdio.eprintln("genesis: cartridge image is too large")
+                        },
+                        CartridgeError.OddSize => {
+                            std.sys.Stdio.eprintln("genesis: cartridge image has an odd size")
+                        },
+                        CartridgeError.BadHeader => {
+                            std.sys.Stdio.eprintln("genesis: cartridge header is invalid")
+                        },
+                        CartridgeError.UnsupportedHardware => {
+                            std.sys.Stdio.eprintln("genesis: unsupported cartridge hardware")
+                        },
+                        CartridgeError.InterleavedSmd => {
+                            std.sys.Stdio.eprintln("genesis: interleaved .smd images are not supported")
+                        },
+                        std.sys.IoError { .. } => {
+                            std.sys.Stdio.eprintln("genesis: ROM file cannot be read: $dropped")
+                        },
+                    }
+                }
+            }
+        }
+        let pad0 = mut_buttons0 | controls_map_gamepad(HostSdl.gamepad_mask(0), controls)
+        let pad1 = mut_buttons1 | controls_map_gamepad(HostSdl.gamepad_mask(1), controls)
+        live_set_buttons(mut mut_machine, 0, pad0)
+        live_set_buttons(mut mut_machine, 1, pad1)
+        desktop_apply_press(mut mut_machine, mut_machine.frame + 1, press0_frame, press0_mask, press1_frame, press1_mask)
+        live_step_frame(mut mut_machine)
+        let rgb = live_rgb(mut_machine)
+        let w = live_width(mut_machine)
+        let h = live_height(mut_machine)
+        if HostSdl.present(rgb.view_of(), w.to_i32(), h.to_i32()) != 0 {
+            std.sys.Stdio.eprintln("genesis: SDL3 present failed: ${sdl_error_text()}")
+            HostSdl.quit()
+            return 1
+        }
+        let pcm = live_drain_pcm(mut mut_machine)
+        let pcm_b = pcm_bytes(pcm)
+        let _queued = HostSdl.audio_queue(pcm_b.view_of())
+        if HostSdl.audio_queued() > HostSdl.audio_limit() {
+            HostSdl.audio_set_limit(HostSdl.audio_limit())
+        }
+        mut_presented += 1
+        if verify && mut_presented >= verify_frames {
+            let mut_cap = Vec.filled(w.to_u64() * h.to_u64() * 3, 0u8)
+            let n = HostSdl.copy_present(mut mut_cap)
+            let cap = mut_cap
+            if n <= 0 {
+                std.sys.Stdio.eprintln("genesis: SDL3 present readback failed")
+                HostSdl.quit()
+                return 1
+            }
+            try {
+                if !(present_path.is_empty()) {
+                    std.sys.Fs.write(present_path, cap)?
+                }
+                if !(rgb_path.is_empty()) {
+                    std.sys.Fs.write(rgb_path, rgb)?
+                }
+                if !(window_path.is_empty()) {
+                    let ww = HostSdl.window_rgb_w()
+                    let wh = HostSdl.window_rgb_h()
+                    if ww <= 0 || wh <= 0 {
+                        std.sys.Stdio.eprintln("genesis: SDL3 window readback failed")
+                        HostSdl.quit()
+                        return 1
+                    }
+                    let mut_win = Vec.filled(ww.to_u64() * wh.to_u64() * 3, 0u8)
+                    let wn = HostSdl.copy_window(mut mut_win)
+                    let win = mut_win
+                    if wn <= 0 {
+                        std.sys.Stdio.eprintln("genesis: SDL3 window readback failed")
+                        HostSdl.quit()
+                        return 1
+                    }
+                    std.sys.Fs.write(window_path, win)?
+                    std.sys.Stdio.write_out("window_width=$ww\nwindow_height=$wh\n")?
+                }
+                std.sys.Stdio.write_out("width=$w\nheight=$h\npresented=$mut_presented\naudio_queued=${HostSdl.audio_queued()}\naudio_limit=${HostSdl.audio_limit()}\nsdl=${HostSdl.linked_version()}\n")?
+            } catch {
+                std.sys.IoError { .. } => {
+                    HostSdl.quit()
+                    return 1
+                },
+            }
+            HostSdl.quit()
+            return 0
+        }
+        if !(verify) {
+            HostIo.sleep_ns(frame_period_ns(mut_machine.pal))
+        }
+        if !(verify) && HostSdl.audio_queued() > (HostSdl.audio_limit() / 2) {
+            HostIo.sleep_ns(1_000_000)
+        }
+    }
+    HostSdl.quit()
+    0
+}
