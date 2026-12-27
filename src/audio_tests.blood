@@ -200,7 +200,9 @@ test "SN76489 tone frequency, noise LFSR, and attenuation table" {
     psg_write(mut mut_psg, 0, 0x80)
     psg_write(mut mut_psg, 0, 0x10)
     psg_write(mut mut_psg, 0, 0x90)
-    assert mut_psg.freq_inc[0] == 0x10 * 240 || mut_psg.regs[0] != 0
+    assert mut_psg.regs[0] == 0x100
+    assert mut_psg.freq_inc[0] == 0x100 * 240
+    assert mut_psg.freq_inc[0] == 61440
     psg_write(mut mut_psg, 0, 0xE4)
     assert (mut_psg.regs[6] & 0x04) != 0
     let before = mut_psg.noise_shift_value
