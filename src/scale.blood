@@ -1,0 +1,70 @@
+namespace genesis
+
+@derive(Copy, Eq, Show)
+priv enum ScaleMode {
+    Integer
+    Aspect
+    Square
+}
+
+@derive(Copy, Eq, Show)
+priv struct ScaleRect {
+    x: u32
+    y: u32
+    w: u32
+    h: u32
+}
+
+/// Destination rectangle for integer or aspect-preserving presentation.
+priv fn scale_dest(fb_w: u32, fb_h: u32, win_w: u32, win_h: u32, mode: ScaleMode, dar_43: bool) -> ScaleRect {
+    let src_w = if dar_43 && !(mode is ScaleMode.Square) {
+        fb_h * 4
+    } else {
+        fb_w * 3
+    }
+    let src_h = fb_h * 3
+    if src_w == 0 || src_h == 0 || win_w == 0 || win_h == 0 {
+        return ScaleRect { x: 0, y: 0, w: win_w, h: win_h }
+    }
+    let mut_scale_num = win_w
+    let mut_scale_den = src_w
+    if win_h * src_w < win_w * src_h {
+        mut_scale_num = win_h
+        mut_scale_den = src_h
+    }
+    let mut_out_w = (src_w * mut_scale_num) / mut_scale_den
+    let mut_out_h = (src_h * mut_scale_num) / mut_scale_den
+    if mode is ScaleMode.Integer {
+        let pixel_w = if dar_43 && !(mode is ScaleMode.Square) { (fb_h * 4) / 3 } else { fb_w }
+        let mut_iscale = win_w / pixel_w
+        let iscale_h = win_h / fb_h
+        if iscale_h < mut_iscale {
+            mut_iscale = iscale_h
+        }
+        if mut_iscale < 1 {
+            mut_iscale = 1
+        }
+        let cand_w = pixel_w * mut_iscale
+        let cand_h = fb_h * mut_iscale
+        if cand_w <= win_w && cand_h <= win_h {
+            mut_out_w = cand_w
+            mut_out_h = cand_h
+        }
+    }
+    ScaleRect {
+        x: (win_w - mut_out_w) / 2
+        y: (win_h - mut_out_h) / 2
+        w: mut_out_w
+        h: mut_out_h
+    }
+}
+
+priv fn scale_mode_code(mode: ScaleMode) -> i32 {
+    if mode is ScaleMode.Aspect {
+        1
+    } else if mode is ScaleMode.Square {
+        2
+    } else {
+        0
+    }
+}

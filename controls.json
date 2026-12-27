@@ -1,0 +1,53 @@
+{
+  "pad": 6,
+  "keyboard": {
+    "up": "Up",
+    "down": "Down",
+    "left": "Left",
+    "right": "Right",
+    "a": "A",
+    "b": "S",
+    "c": "D",
+    "start": "Return",
+    "x": "Q",
+    "y": "W",
+    "z": "E",
+    "mode": "Backspace"
+  },
+  "keyboard2": {
+    "up": "I",
+    "down": "K",
+    "left": "J",
+    "right": "L",
+    "a": "F",
+    "b": "G",
+    "c": "H",
+    "start": "RShift",
+    "x": "R",
+    "y": "T",
+    "z": "Y",
+    "mode": "U"
+  },
+  "gamepad": {
+    "up": "DpadUp",
+    "down": "DpadDown",
+    "left": "DpadLeft",
+    "right": "DpadRight",
+    "a": "West",
+    "b": "South",
+    "c": "East",
+    "start": "Start",
+    "x": "RightShoulder",
+    "y": "LeftShoulder",
+    "z": "North",
+    "mode": "Back"
+  },
+  "hotkeys": {
+    "fullscreen": "F11",
+    "scale": "F2",
+    "aspect": "F3",
+    "open": "O",
+    "reset": "F5",
+    "quit": "Escape"
+  }
+}

@@ -1,0 +1,267 @@
+namespace genesis
+
+priv struct ControlMap {
+    pad_six: bool
+    key_up: i32
+    key_down: i32
+    key_left: i32
+    key_right: i32
+    key_a: i32
+    key_b: i32
+    key_c: i32
+    key_start: i32
+    key_x: i32
+    key_y: i32
+    key_z: i32
+    key_mode: i32
+    key2_up: i32
+    key2_down: i32
+    key2_left: i32
+    key2_right: i32
+    key2_a: i32
+    key2_b: i32
+    key2_c: i32
+    key2_start: i32
+    key2_x: i32
+    key2_y: i32
+    key2_z: i32
+    key2_mode: i32
+    hot_fullscreen: i32
+    hot_scale: i32
+    hot_aspect: i32
+    hot_open: i32
+    hot_reset: i32
+    hot_quit: i32
+    pad_up: i32
+    pad_down: i32
+    pad_left: i32
+    pad_right: i32
+    pad_a: i32
+    pad_b: i32
+    pad_c: i32
+    pad_start: i32
+    pad_x: i32
+    pad_y: i32
+    pad_z: i32
+    pad_mode: i32
+}
+
+priv fn raw_pad_from_name(name: str) -> i32 {
+    if name == "DpadUp" { 8 } else if name == "DpadDown" { 9 } else if name == "DpadLeft" { 10 } else if name == "DpadRight" { 11 }
+    else if name == "West" { 2 } else if name == "South" { 0 } else if name == "East" { 1 }
+    else if name == "Start" { 7 } else if name == "RightShoulder" { 5 } else if name == "LeftShoulder" { 4 }
+    else if name == "North" { 3 } else if name == "Back" { 6 }
+    else { -1 }
+}
+
+priv fn scancode_from_name(name: str) -> i32 {
+    if name == "Up" { 82 } else if name == "Down" { 81 } else if name == "Left" { 80 } else if name == "Right" { 79 }
+    else if name == "A" { 4 } else if name == "B" { 5 } else if name == "C" { 6 } else if name == "D" { 7 }
+    else if name == "E" { 8 } else if name == "F" { 9 } else if name == "G" { 10 } else if name == "H" { 11 }
+    else if name == "I" { 12 } else if name == "J" { 13 } else if name == "K" { 14 } else if name == "L" { 15 }
+    else if name == "M" { 16 } else if name == "N" { 17 } else if name == "O" { 18 } else if name == "P" { 19 }
+    else if name == "Q" { 20 } else if name == "R" { 21 } else if name == "S" { 22 } else if name == "T" { 23 }
+    else if name == "U" { 24 } else if name == "V" { 25 } else if name == "W" { 26 } else if name == "X" { 27 }
+    else if name == "Y" { 28 } else if name == "Z" { 29 }
+    else if name == "Return" { 40 } else if name == "Escape" { 41 } else if name == "Backspace" { 42 }
+    else if name == "RShift" { 229 } else if name == "F2" { 59 } else if name == "F3" { 60 }
+    else if name == "F5" { 62 } else if name == "F11" { 68 } else if name == "O" { 18 }
+    else { 0 }
+}
+
+priv fn json_str_or(cur: std.json.Cursor, key: str, fallback: str) -> str {
+    try {
+        cur.str_or(key, fallback)?
+    } catch {
+        std.json.Bad { .. } => fallback,
+    }
+}
+
+priv fn json_u64_or(cur: std.json.Cursor, key: str, fallback: u64) -> u64 {
+    try {
+        cur.u64_or(key, fallback)?
+    } catch {
+        std.json.Bad { .. } => fallback,
+    }
+}
+
+priv fn controls_default() -> ControlMap {
+    ControlMap {
+        pad_six: true
+        key_up: 82
+        key_down: 81
+        key_left: 80
+        key_right: 79
+        key_a: 4
+        key_b: 22
+        key_c: 7
+        key_start: 40
+        key_x: 20
+        key_y: 26
+        key_z: 8
+        key_mode: 42
+        key2_up: 12
+        key2_down: 14
+        key2_left: 13
+        key2_right: 15
+        key2_a: 9
+        key2_b: 10
+        key2_c: 11
+        key2_start: 229
+        key2_x: 21
+        key2_y: 23
+        key2_z: 28
+        key2_mode: 24
+        hot_fullscreen: 68
+        hot_scale: 59
+        hot_aspect: 60
+        hot_open: 18
+        hot_reset: 62
+        hot_quit: 41
+        pad_up: 8
+        pad_down: 9
+        pad_left: 10
+        pad_right: 11
+        pad_a: 2
+        pad_b: 0
+        pad_c: 1
+        pad_start: 7
+        pad_x: 5
+        pad_y: 4
+        pad_z: 3
+        pad_mode: 6
+    }
+}
+
+priv fn controls_from_json(text: str) -> ControlMap {
+    let mut_map = controls_default()
+    let parsed = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+    mut_map.pad_six = json_u64_or(parsed, "pad", 6) != 3
+    let kb = try {
+        parsed.field("keyboard")?
+    } catch {
+        std.json.Bad { .. } => parsed,
+    }
+    mut_map.key_up = scancode_from_name(json_str_or(kb, "up", "Up"))
+    mut_map.key_down = scancode_from_name(json_str_or(kb, "down", "Down"))
+    mut_map.key_left = scancode_from_name(json_str_or(kb, "left", "Left"))
+    mut_map.key_right = scancode_from_name(json_str_or(kb, "right", "Right"))
+    mut_map.key_a = scancode_from_name(json_str_or(kb, "a", "A"))
+    mut_map.key_b = scancode_from_name(json_str_or(kb, "b", "S"))
+    mut_map.key_c = scancode_from_name(json_str_or(kb, "c", "D"))
+    mut_map.key_start = scancode_from_name(json_str_or(kb, "start", "Return"))
+    mut_map.key_x = scancode_from_name(json_str_or(kb, "x", "Q"))
+    mut_map.key_y = scancode_from_name(json_str_or(kb, "y", "W"))
+    mut_map.key_z = scancode_from_name(json_str_or(kb, "z", "E"))
+    mut_map.key_mode = scancode_from_name(json_str_or(kb, "mode", "Backspace"))
+    let kb2 = try {
+        parsed.field("keyboard2")?
+    } catch {
+        std.json.Bad { .. } => parsed,
+    }
+    mut_map.key2_up = scancode_from_name(json_str_or(kb2, "up", "I"))
+    mut_map.key2_down = scancode_from_name(json_str_or(kb2, "down", "K"))
+    mut_map.key2_left = scancode_from_name(json_str_or(kb2, "left", "J"))
+    mut_map.key2_right = scancode_from_name(json_str_or(kb2, "right", "L"))
+    mut_map.key2_a = scancode_from_name(json_str_or(kb2, "a", "F"))
+    mut_map.key2_b = scancode_from_name(json_str_or(kb2, "b", "G"))
+    mut_map.key2_c = scancode_from_name(json_str_or(kb2, "c", "H"))
+    mut_map.key2_start = scancode_from_name(json_str_or(kb2, "start", "RShift"))
+    mut_map.key2_x = scancode_from_name(json_str_or(kb2, "x", "R"))
+    mut_map.key2_y = scancode_from_name(json_str_or(kb2, "y", "T"))
+    mut_map.key2_z = scancode_from_name(json_str_or(kb2, "z", "Y"))
+    mut_map.key2_mode = scancode_from_name(json_str_or(kb2, "mode", "U"))
+    let hot = try {
+        parsed.field("hotkeys")?
+    } catch {
+        std.json.Bad { .. } => parsed,
+    }
+    mut_map.hot_fullscreen = scancode_from_name(json_str_or(hot, "fullscreen", "F11"))
+    mut_map.hot_scale = scancode_from_name(json_str_or(hot, "scale", "F2"))
+    mut_map.hot_aspect = scancode_from_name(json_str_or(hot, "aspect", "F3"))
+    mut_map.hot_open = scancode_from_name(json_str_or(hot, "open", "O"))
+    mut_map.hot_reset = scancode_from_name(json_str_or(hot, "reset", "F5"))
+    mut_map.hot_quit = scancode_from_name(json_str_or(hot, "quit", "Escape"))
+    let gp = try {
+        parsed.field("gamepad")?
+    } catch {
+        std.json.Bad { .. } => parsed,
+    }
+    mut_map.pad_up = raw_pad_from_name(json_str_or(gp, "up", "DpadUp"))
+    mut_map.pad_down = raw_pad_from_name(json_str_or(gp, "down", "DpadDown"))
+    mut_map.pad_left = raw_pad_from_name(json_str_or(gp, "left", "DpadLeft"))
+    mut_map.pad_right = raw_pad_from_name(json_str_or(gp, "right", "DpadRight"))
+    mut_map.pad_a = raw_pad_from_name(json_str_or(gp, "a", "West"))
+    mut_map.pad_b = raw_pad_from_name(json_str_or(gp, "b", "South"))
+    mut_map.pad_c = raw_pad_from_name(json_str_or(gp, "c", "East"))
+    mut_map.pad_start = raw_pad_from_name(json_str_or(gp, "start", "Start"))
+    mut_map.pad_x = raw_pad_from_name(json_str_or(gp, "x", "RightShoulder"))
+    mut_map.pad_y = raw_pad_from_name(json_str_or(gp, "y", "LeftShoulder"))
+    mut_map.pad_z = raw_pad_from_name(json_str_or(gp, "z", "North"))
+    mut_map.pad_mode = raw_pad_from_name(json_str_or(gp, "mode", "Back"))
+    mut_map
+}
+
+priv fn raw_pad_down(raw: i32, bit: i32) -> bool {
+    bit >= 0 && ((raw >> bit) & 1) != 0
+}
+
+priv fn controls_map_gamepad(raw: i32, map: ControlMap) -> u16 {
+    let mut_bits = 0u16
+    if raw_pad_down(raw, map.pad_up) { mut_bits = mut_bits | 0x0001 }
+    if raw_pad_down(raw, map.pad_down) { mut_bits = mut_bits | 0x0002 }
+    if raw_pad_down(raw, map.pad_left) { mut_bits = mut_bits | 0x0004 }
+    if raw_pad_down(raw, map.pad_right) { mut_bits = mut_bits | 0x0008 }
+    if raw_pad_down(raw, map.pad_b) { mut_bits = mut_bits | 0x0010 }
+    if raw_pad_down(raw, map.pad_c) { mut_bits = mut_bits | 0x0020 }
+    if raw_pad_down(raw, map.pad_a) { mut_bits = mut_bits | 0x0040 }
+    if raw_pad_down(raw, map.pad_start) { mut_bits = mut_bits | 0x0080 }
+    if raw_pad_down(raw, map.pad_z) { mut_bits = mut_bits | 0x0100 }
+    if raw_pad_down(raw, map.pad_y) { mut_bits = mut_bits | 0x0200 }
+    if raw_pad_down(raw, map.pad_x) { mut_bits = mut_bits | 0x0400 }
+    if raw_pad_down(raw, map.pad_mode) { mut_bits = mut_bits | 0x0800 }
+    mut_bits
+}
+
+priv fn controls_load(path: str) -> ControlMap needs { std.sys.Fs } {
+    try {
+        if !(std.sys.Fs.exists(path)?) {
+            return controls_default()
+        }
+        controls_from_json(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => controls_default(),
+        std.Malformed { .. } => controls_default(),
+    }
+}
+
+priv fn button_bit(down: bool, bits: u16, mask: u16) -> u16 {
+    if down { bits | mask } else { bits & ~mask }
+}
+
+priv fn controls_apply_key(code: i32, down: bool, map: ControlMap, mut buttons0: u16, mut buttons1: u16) {
+    if code == map.key_up { buttons0 = button_bit(down, buttons0, 0x0001) }
+    if code == map.key_down { buttons0 = button_bit(down, buttons0, 0x0002) }
+    if code == map.key_left { buttons0 = button_bit(down, buttons0, 0x0004) }
+    if code == map.key_right { buttons0 = button_bit(down, buttons0, 0x0008) }
+    if code == map.key_b { buttons0 = button_bit(down, buttons0, 0x0010) }
+    if code == map.key_c { buttons0 = button_bit(down, buttons0, 0x0020) }
+    if code == map.key_a { buttons0 = button_bit(down, buttons0, 0x0040) }
+    if code == map.key_start { buttons0 = button_bit(down, buttons0, 0x0080) }
+    if code == map.key_z { buttons0 = button_bit(down, buttons0, 0x0100) }
+    if code == map.key_y { buttons0 = button_bit(down, buttons0, 0x0200) }
+    if code == map.key_x { buttons0 = button_bit(down, buttons0, 0x0400) }
+    if code == map.key_mode { buttons0 = button_bit(down, buttons0, 0x0800) }
+    if code == map.key2_up { buttons1 = button_bit(down, buttons1, 0x0001) }
+    if code == map.key2_down { buttons1 = button_bit(down, buttons1, 0x0002) }
+    if code == map.key2_left { buttons1 = button_bit(down, buttons1, 0x0004) }
+    if code == map.key2_right { buttons1 = button_bit(down, buttons1, 0x0008) }
+    if code == map.key2_b { buttons1 = button_bit(down, buttons1, 0x0010) }
+    if code == map.key2_c { buttons1 = button_bit(down, buttons1, 0x0020) }
+    if code == map.key2_a { buttons1 = button_bit(down, buttons1, 0x0040) }
+    if code == map.key2_start { buttons1 = button_bit(down, buttons1, 0x0080) }
+    if code == map.key2_z { buttons1 = button_bit(down, buttons1, 0x0100) }
+    if code == map.key2_y { buttons1 = button_bit(down, buttons1, 0x0200) }
+    if code == map.key2_x { buttons1 = button_bit(down, buttons1, 0x0400) }
+    if code == map.key2_mode { buttons1 = button_bit(down, buttons1, 0x0800) }
+}

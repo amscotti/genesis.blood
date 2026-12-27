@@ -1,0 +1,141 @@
+namespace genesis
+
+priv fn crc32_byte(crc: u32, value: u8) -> u32 {
+    let mut_c = crc ^ value.to_u32()
+    let mut_i = 0u32
+    loop {
+        if mut_i >= 8 {
+            break
+        }
+        if (mut_c & 1) != 0 {
+            mut_c = (mut_c >> 1) ^ 0xEDB88320
+        } else {
+            mut_c = mut_c >> 1
+        }
+        mut_i += 1
+    }
+    mut_c
+}
+
+priv fn crc32_bytes(data: Vec<u8>) -> u32 {
+    let mut_crc = 0xFFFFFFFFu32
+    for b in data {
+        mut_crc = crc32_byte(mut_crc, b)
+    }
+    mut_crc ^ 0xFFFFFFFF
+}
+
+priv fn adler32_bytes(data: Vec<u8>) -> u32 {
+    let mut_a = 1u32
+    let mut_b = 0u32
+    for b in data {
+        mut_a = (mut_a + b.to_u32()) % 65521
+        mut_b = (mut_b + mut_a) % 65521
+    }
+    (mut_b << 16) | mut_a
+}
+
+priv fn png_push_u32(mut out: Vec<u8>, value: u32) {
+    out.push(((value >> 24) & 0xFF).to_u8())
+    out.push(((value >> 16) & 0xFF).to_u8())
+    out.push(((value >> 8) & 0xFF).to_u8())
+    out.push((value & 0xFF).to_u8())
+}
+
+priv fn png_write_chunk(mut out: Vec<u8>, t0: u8, t1: u8, t2: u8, t3: u8, data: Vec<u8>) {
+    png_push_u32(mut out, data.len().to_u32())
+    let crc_src = Vec.with_capacity<u8>(4 + data.len())
+    crc_src.push(t0)
+    crc_src.push(t1)
+    crc_src.push(t2)
+    crc_src.push(t3)
+    out.push(t0)
+    out.push(t1)
+    out.push(t2)
+    out.push(t3)
+    for b in data {
+        crc_src.push(b)
+        out.push(b)
+    }
+    png_push_u32(mut out, crc32_bytes(crc_src))
+}
+
+priv fn zlib_store(raw: Vec<u8>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(raw.len() + 16 + (raw.len() / 65535) * 5)
+    out.push(0x78)
+    out.push(0x01)
+    let mut_at = 0u64
+    loop {
+        if mut_at >= raw.len() {
+            break
+        }
+        let remain = raw.len() - mut_at
+        let chunk = if remain > 65535 { 65535u64 } else { remain }
+        let last = mut_at + chunk >= raw.len()
+        out.push(if last { 1u8 } else { 0u8 })
+        out.push((chunk & 0xFF).to_u8())
+        out.push(((chunk >> 8) & 0xFF).to_u8())
+        let nlen = 65535u64 - chunk
+        out.push((nlen & 0xFF).to_u8())
+        out.push(((nlen >> 8) & 0xFF).to_u8())
+        let mut_i = 0u64
+        loop {
+            if mut_i >= chunk {
+                break
+            }
+            out.push(raw[mut_at + mut_i])
+            mut_i += 1
+        }
+        mut_at += chunk
+    }
+    let adler = adler32_bytes(raw)
+    png_push_u32(mut out, adler)
+    out
+}
+
+/// Encode a canonical RGB888 framebuffer as an 8-bit PNG.
+priv fn png_encode_rgb(rgb: Vec<u8>, width: u32, height: u32) -> Vec<u8> {
+    let raw = Vec.with_capacity<u8>((width.to_u64() * 3 + 1) * height.to_u64())
+    let stride = width.to_u64() * 3
+    let mut_y = 0u64
+    loop {
+        if mut_y >= height.to_u64() {
+            break
+        }
+        raw.push(0)
+        let mut_x = 0u64
+        loop {
+            if mut_x >= stride {
+                break
+            }
+            raw.push(rgb[mut_y * stride + mut_x])
+            mut_x += 1
+        }
+        mut_y += 1
+    }
+    let out = Vec.with_capacity<u8>(raw.len() + 64)
+    out.push(0x89)
+    out.push(0x50)
+    out.push(0x4E)
+    out.push(0x47)
+    out.push(0x0D)
+    out.push(0x0A)
+    out.push(0x1A)
+    out.push(0x0A)
+    let ihdr = Vec.with_capacity<u8>(13)
+    png_push_u32(mut ihdr, width)
+    png_push_u32(mut ihdr, height)
+    ihdr.push(8)
+    ihdr.push(2)
+    ihdr.push(0)
+    ihdr.push(0)
+    ihdr.push(0)
+    png_write_chunk(mut out, 0x49, 0x48, 0x44, 0x52, ihdr)
+    png_write_chunk(mut out, 0x49, 0x44, 0x41, 0x54, zlib_store(raw))
+    png_write_chunk(mut out, 0x49, 0x45, 0x4E, 0x44, [])
+    out
+}
+
+priv fn base64_encode_bytes(data: Vec<u8>) -> str {
+    std.enc.base64_str(data.view_of(), std.enc.Base64.Standard)
+}

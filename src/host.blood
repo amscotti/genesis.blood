@@ -1,0 +1,56 @@
+namespace genesis
+
+extern service HostIo {
+    fn read_stdin(mut buf: [u8]) -> i32 = "blood_host_read_stdin";
+    fn write_stdout(buf: [u8]) -> i32 = "blood_host_write_stdout";
+    fn sleep_ns(ns: u64) = "blood_host_sleep_ns";
+    fn rss_kb() -> u64 = "blood_host_rss_kb";
+}
+
+extern service HostSdl {
+    fn init() -> i32 = "blood_sdl_init";
+    fn quit() = "blood_sdl_quit";
+    fn compiled_version() -> i32 = "blood_sdl_compiled_version";
+    fn linked_version() -> i32 = "blood_sdl_linked_version";
+    fn open(width: i32, height: i32, title: [u8]) -> i32 = "blood_sdl_open";
+    fn set_fullscreen(on: i32) -> i32 = "blood_sdl_set_fullscreen";
+    fn fullscreen() -> i32 = "blood_sdl_fullscreen";
+    fn resize(width: i32, height: i32) -> i32 = "blood_sdl_resize";
+    fn window_w() -> i32 = "blood_sdl_window_w";
+    fn window_h() -> i32 = "blood_sdl_window_h";
+    fn set_scale(mode: i32, dar_43: i32) = "blood_sdl_set_scale";
+    fn present(rgb: [u8], width: i32, height: i32) -> i32 = "blood_sdl_present";
+    fn copy_present(mut out: [u8]) -> i32 = "blood_sdl_copy_present";
+    fn present_w() -> i32 = "blood_sdl_present_w";
+    fn present_h() -> i32 = "blood_sdl_present_h";
+    fn copy_window(mut out: [u8]) -> i32 = "blood_sdl_copy_window";
+    fn window_rgb_w() -> i32 = "blood_sdl_window_rgb_w";
+    fn window_rgb_h() -> i32 = "blood_sdl_window_rgb_h";
+    fn audio_queue(pcm: [u8]) -> i32 = "blood_sdl_audio_queue";
+    fn audio_queued() -> i32 = "blood_sdl_audio_queued";
+    fn audio_limit() -> i32 = "blood_sdl_audio_limit";
+    fn audio_set_limit(bytes: i32) = "blood_sdl_audio_set_limit";
+    fn poll() -> i32 = "blood_sdl_poll";
+    fn copy_drop(mut out: [u8]) -> i32 = "blood_sdl_copy_drop";
+    fn copy_dialog(mut out: [u8]) -> i32 = "blood_sdl_copy_dialog";
+    fn open_dialog() -> i32 = "blood_sdl_open_dialog";
+    fn gamepad_mask(port: i32) -> i32 = "blood_sdl_gamepad_mask";
+    fn copy_error(mut out: [u8]) -> i32 = "blood_sdl_copy_error";
+}
+
+priv fn bytes_from_cstr_buf(buf: Vec<u8>, n: i32) -> str {
+    if n <= 0 {
+        return ""
+    }
+    let take = if n.to_u64() < buf.len() { n.to_u64() } else { buf.len() }
+    std.text.from_utf8_lossy(buf.view_of()[..take])
+}
+
+priv fn pcm_bytes(pcm: Vec<i16>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(pcm.len() * 2)
+    for sample in pcm {
+        out.push((sample.to_u16() & 0xFF).to_u8())
+        out.push((sample.to_u16() >> 8).to_u8())
+    }
+    out
+}

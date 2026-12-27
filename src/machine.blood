@@ -1,0 +1,162 @@
+namespace genesis
+
+priv struct LiveMachine {
+    cpu: M68k
+    bus: M68kBus
+    region_sel: RegionSelect
+    frame: u32
+    six_override: i32
+    pal: bool
+    japan: bool
+    cart_path: str
+}
+
+priv fn live_boot(move cart: Cartridge, region_sel: RegionSelect, six_override: i32, path: str) -> LiveMachine {
+    let pal = region_sel is RegionSelect.Pal
+    let japan = region_sel is RegionSelect.NtscJ
+    let mut_bus = bus_genesis(move cart, pal, japan, six_override)
+    let mut_cpu = m68k_new()
+    let start_master = genesis_power_on_master(pal)
+    mut_cpu.clock = (start_master / 7).to_u64()
+    mut_bus.vdp.master = start_master
+    mut_bus.z80.tstates = (start_master / 15).to_u64()
+    let _reset = m68k_reset(mut mut_cpu, mut mut_bus)
+    mut_bus.vdp.master = (mut_cpu.clock * 7).to_u32()
+    mut_cpu.refresh_at = ((mut_cpu.clock / 128) * 128) + 128
+    mut_cpu.refresh_master = ((mut_bus.vdp.master / 896) * 896) + 896
+    LiveMachine {
+        cpu: mut_cpu
+        bus: mut_bus
+        region_sel: region_sel
+        frame: 0
+        six_override
+        pal
+        japan
+        cart_path: path.clone()
+    }
+}
+
+priv fn live_reset(mut machine: LiveMachine) needs { std.sys.Fs } fails { LoadError, CartridgeError, std.sys.IoError } {
+    let cart = load_cartridge_path(machine.cart_path)?
+    let booted = live_boot(move cart, machine.region_sel, machine.six_override, machine.cart_path)
+    machine.cpu = booted.cpu
+    machine.bus = booted.bus
+    machine.frame = 0
+}
+
+priv fn live_set_buttons(mut machine: LiveMachine, port: u8, buttons: u16) {
+    if port == 1 {
+        machine.bus.pad1.buttons = if machine.bus.pad1.six { buttons } else { buttons & 0x00FF }
+    } else {
+        machine.bus.pad0.buttons = if machine.bus.pad0.six { buttons } else { buttons & 0x00FF }
+    }
+}
+
+priv fn live_step_frame(mut machine: LiveMachine) {
+    genesis_frame(mut machine.bus, mut machine.cpu)
+    machine.frame += 1
+}
+
+priv fn live_rgb(machine: LiveMachine) -> Vec<u8> {
+    headless_capture_rgb(machine.bus)
+}
+
+priv fn live_width(machine: LiveMachine) -> u16 {
+    machine.bus.vdp.viewport_w
+}
+
+priv fn live_height(machine: LiveMachine) -> u16 {
+    machine.bus.vdp.viewport_h
+}
+
+priv fn live_drain_pcm(mut machine: LiveMachine) -> Vec<i16> {
+    std.mem.take(mut machine.bus.audio.pcm)
+}
+
+priv fn live_peek8(machine: LiveMachine, addr: u32) -> u8 {
+    let a = addr & 0x00FFFFFF
+    if a < 0x400000 {
+        return cart_read8(machine.bus.cart, a)
+    }
+    if a >= 0xA00000 && a <= 0xA0FFFF {
+        return machine.bus.zram[(a & 0x1FFF).to_u64()]
+    }
+    if a >= 0xE00000 {
+        return machine.bus.wram[(a & 0xFFFF).to_u64()]
+    }
+    if a >= 0xA10000 && a <= 0xA1001F {
+        return machine.bus.io_regs[((a >> 1) & 0x0F).to_u64()]
+    }
+    0xFF
+}
+
+priv fn live_poke8(mut machine: LiveMachine, addr: u32, value: u8) {
+    let a = addr & 0x00FFFFFF
+    if a >= 0xE00000 {
+        machine.bus.wram[(a & 0xFFFF).to_u64()] = value
+        return
+    }
+    if a >= 0xA00000 && a <= 0xA0FFFF {
+        machine.bus.zram[(a & 0x1FFF).to_u64()] = value
+        return
+    }
+    if a < 0x400000 {
+        cart_write8(mut machine.bus.cart, a, value)
+    }
+}
+
+priv fn live_save(machine: LiveMachine) -> Vec<u8> {
+    state_save(machine.cpu, machine.bus, machine.region_sel, machine.frame)
+}
+
+priv fn live_load(mut machine: LiveMachine, move data: Vec<u8>) -> () fails { StateError } {
+    let bus = machine.bus.clone()
+    let loaded = state_load(move data, move bus)?
+    machine.cpu = loaded.cpu
+    machine.bus = loaded.bus
+    machine.region_sel = loaded.region_sel
+    machine.frame = loaded.frame
+    machine.pal = machine.region_sel is RegionSelect.Pal
+    machine.japan = machine.region_sel is RegionSelect.NtscJ
+}
+
+/// Step N 68000 instructions while keeping the VDP, Z80, and audio clocks moving.
+priv fn live_step_instructions(mut machine: LiveMachine, count: u32) {
+    let mut_left = count
+    loop {
+        if mut_left == 0 {
+            break
+        }
+        let line_end = ((machine.bus.vdp.master / MCYCLES_PER_LINE) + 1) * MCYCLES_PER_LINE
+        let frame_cycles = machine.bus.vdp.lines_per_frame.to_u32() * MCYCLES_PER_LINE
+        genesis_run_68k_until(mut machine.bus, mut machine.cpu, line_end)
+        genesis_run_z80_until(mut machine.bus, line_end)
+        mut_left = mut_left - 1
+        if machine.bus.vdp.master >= frame_cycles {
+            audio_end_frame(mut machine.bus.audio, machine.bus.vdp.mcycles_vdp, mut machine.bus.ym, mut machine.bus.psg)
+            genesis_adjust_frame_cycles(mut machine.bus, mut machine.cpu)
+            machine.frame += 1
+        } else if (machine.bus.vdp.v_counter < machine.bus.vdp.viewport_h) && vdp_display_on(machine.bus.vdp) {
+            vdp_render_line(mut machine.bus.vdp, machine.bus.vdp.v_counter)
+        }
+    }
+}
+
+priv fn region_from_name(name: str, cart: Cartridge) -> RegionSelect {
+    if name == "ntsc-j" {
+        RegionSelect.NtscJ
+    } else if name == "pal" {
+        RegionSelect.Pal
+    } else if name == "ntsc-u" {
+        RegionSelect.NtscU
+    } else {
+        let detected = region_from_header(cart.header)
+        if detected is RegionKind.NtscJ {
+            RegionSelect.NtscJ
+        } else if detected is RegionKind.Pal {
+            RegionSelect.Pal
+        } else {
+            RegionSelect.NtscU
+        }
+    }
+}

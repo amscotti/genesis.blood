@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tiered conformance runner and Phase 6 scoreboard writer."""
+"""Tiered conformance runner and Phase 7 scoreboard writer."""
 
 from __future__ import annotations
 
@@ -14,13 +14,14 @@ import wave
 from pathlib import Path
 
 from audio_roms import write_roms
+from mcp_client import mcp_capture_rgb
 from oracle_run import CORE, ORACLE, ROOT, run_oracle, sha256_file
 from pngutil import pixel_diff
 
 MANIFEST = ROOT / "conformance" / "manifest.toml"
 REPORTS = ROOT / "conformance" / "reports"
 GENESIS = ROOT / "build" / "genesis"
-PHASE = 6
+PHASE = 7
 PHASE4_ROMS = {
     "vdpfifotesting",
     "spritemaskingtestrom",
@@ -618,11 +619,11 @@ def write_reports(scoreboard: dict, oracle_summary: dict | None) -> None:
     lines = [
         f"# Phase {PHASE} scoreboard",
         "",
-        "Phase 6 implements 3-button and 6-button joypads, NTSC/PAL timing,",
-        "versioned `.bgen` save states, and bounded rewind.",
-        "Scripted `inputtest.bin` checkpoints must match the Genesis Plus GX oracle",
-        "with 0 differing pixels for 3-button and 6-button combinations.",
-        "Earlier CPU, ZEX, VDP framebuffer, and audio gates still apply.",
+        "Phase 7 implements the SDL3 3.4.22 desktop front end and the MCP server,",
+        "then records the final conformance scoreboard.",
+        "Earlier CPU, ZEX, VDP framebuffer, audio, joypad, save-state, and rewind",
+        "gates still apply. MCP screenshots and SDL3 present captures are compared",
+        "against the same canonical RGB888 framebuffer.",
         "",
         f"- Passing conformance cases: **{scoreboard['passing']}** / {scoreboard['total']}",
         f"- Verified m68000 files: **{scoreboard.get('verified_m68000_passed')}** / {scoreboard.get('verified_m68000_total')}",
@@ -749,6 +750,297 @@ def write_reports(scoreboard: dict, oracle_summary: dict | None) -> None:
     print(f"wrote {json_path}")
 
 
+def visual_rom_cases(manifest: dict) -> list[dict]:
+    return rom_cases(manifest)
+
+
+def f32(value: float) -> float:
+    return struct.unpack("f", struct.pack("f", float(value)))[0]
+
+
+def sdl_dest_rect(fb_w: int, fb_h: int, win_w: int, win_h: int, mode: int = 0, dar_43: bool = True) -> tuple[int, int, int, int]:
+    src_w = f32(f32(fb_h) * f32(4.0) / f32(3.0)) if dar_43 and mode != 2 else f32(fb_w)
+    src_h = f32(fb_h)
+    scale_x = f32(f32(win_w) / src_w)
+    scale_y = f32(f32(win_h) / src_h)
+    scale = scale_x if scale_x < scale_y else scale_y
+    if mode == 0:
+        iscale = int(scale)
+        if iscale < 1:
+            iscale = 1
+        scale = f32(iscale)
+        if f32(src_w * scale) > f32(win_w) or f32(src_h * scale) > f32(win_h):
+            scale = scale_x if scale_x < scale_y else scale_y
+    dst_w = f32(src_w * scale)
+    dst_h = f32(src_h * scale)
+    dst_x = f32(f32(f32(win_w) - dst_w) * f32(0.5))
+    dst_y = f32(f32(f32(win_h) - dst_h) * f32(0.5))
+    return int(dst_x), int(dst_y), int(dst_w), int(dst_h)
+
+
+def expected_sdl_window(oracle_rgb: bytes, fb_w: int, fb_h: int, win_w: int, win_h: int) -> bytes:
+    dst_x, dst_y, dst_w, dst_h = sdl_dest_rect(fb_w, fb_h, win_w, win_h)
+    out = bytearray(win_w * win_h * 3)
+    if dst_w <= 0 or dst_h <= 0:
+        return bytes(out)
+    incx = (fb_w << 16) // dst_w
+    incy = (fb_h << 16) // dst_h
+    posy = incy // 2
+    for y in range(dst_h):
+        sy = posy >> 16
+        if sy >= fb_h:
+            sy = fb_h - 1
+        posy += incy
+        wy = dst_y + y
+        if wy < 0 or wy >= win_h:
+            continue
+        posx = incx // 2
+        for x in range(dst_w):
+            sx = posx >> 16
+            if sx >= fb_w:
+                sx = fb_w - 1
+            posx += incx
+            wx = dst_x + x
+            if wx < 0 or wx >= win_w:
+                continue
+            src = (sy * fb_w + sx) * 3
+            dst = (wy * win_w + wx) * 3
+            out[dst : dst + 3] = oracle_rgb[src : src + 3]
+    return bytes(out)
+
+
+def parse_sdl_meta(stdout: str) -> dict[str, str]:
+    meta: dict[str, str] = {}
+    for line in stdout.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            meta[key] = value
+    return meta
+
+
+def sdl_env() -> dict[str, str]:
+    import os
+
+    env = os.environ.copy()
+    env.setdefault("DISPLAY", ":1")
+    env.setdefault("SDL_AUDIODRIVER", "dummy")
+    env.setdefault("SDL_VIDEODRIVER", "x11")
+    lib = str(ROOT / "third_party" / "sdl3" / "lib")
+    env["LD_LIBRARY_PATH"] = lib + ((":" + env["LD_LIBRARY_PATH"]) if env.get("LD_LIBRARY_PATH") else "")
+    return env
+
+
+def rss_kb(pid: int) -> int:
+    status = Path(f"/proc/{pid}/status").read_text()
+    for line in status.splitlines():
+        if line.startswith("VmRSS:"):
+            return int(line.split()[1])
+    return 0
+
+
+def phase7_release_checks(manifest: dict) -> dict:
+    import time
+
+    results = {
+        "mcp": [],
+        "sdl": [],
+        "determinism": {},
+        "memory": {},
+        "ok": True,
+    }
+    for case in visual_rom_cases(manifest):
+        oracle = run_oracle(
+            case["path"],
+            case["region"],
+            case["frames"],
+            case["checkpoint_frame"],
+            REPORTS / "work" / "oracle-genesis" / case["id"],
+            case.get("press"),
+            case.get("pad"),
+            case.get("press2"),
+        )
+        mcp_w, mcp_h, mcp_rgb, _png = mcp_capture_rgb(case)
+        mcp_diff = pixel_diff(mcp_rgb, oracle["rgb"]) if mcp_w == oracle["width"] and mcp_h == oracle["height"] else oracle["width"] * oracle["height"]
+        mcp_ok = mcp_diff == 0
+        results["mcp"].append(
+            {
+                "id": case["id"],
+                "status": "pass" if mcp_ok else "fail",
+                "pixel_diff": mcp_diff,
+                "total_pixels": oracle["width"] * oracle["height"],
+            }
+        )
+        print(f"mcp {case['id']}: {'pass' if mcp_ok else 'fail'} pixel-diff {mcp_diff}/{oracle['width'] * oracle['height']}")
+        if not mcp_ok:
+            results["ok"] = False
+
+        work = REPORTS / "work" / "sdl" / case["id"]
+        work.mkdir(parents=True, exist_ok=True)
+        present = work / "present.rgb"
+        window = work / "window.rgb"
+        cmd = [
+            str(GENESIS),
+            "--sdl-verify",
+            str(case["checkpoint_frame"]),
+            "--present",
+            str(present),
+            "--window",
+            str(window),
+            "--region",
+            case["region"],
+        ]
+        if case.get("press"):
+            cmd.extend(["--press", str(case["press"])])
+        if case.get("press2"):
+            cmd.extend(["--press2", str(case["press2"])])
+        if case.get("pad"):
+            cmd.extend(["--pad", str(case["pad"])])
+        cmd.append(str(case["path"]))
+        proc = subprocess.run(cmd, check=False, capture_output=True, text=True, env=sdl_env())
+        sdl_ok = False
+        sdl_diff = oracle["width"] * oracle["height"]
+        message = (proc.stderr or proc.stdout).strip()
+        if proc.returncode == 0 and present.exists() and window.exists():
+            present_rgb = present.read_bytes()
+            window_rgb = window.read_bytes()
+            meta = parse_sdl_meta(proc.stdout)
+            win_w = int(meta.get("window_width", "0"))
+            win_h = int(meta.get("window_height", "0"))
+            if len(present_rgb) == len(oracle["rgb"]):
+                sdl_diff = pixel_diff(present_rgb, oracle["rgb"])
+            window_diff = win_w * win_h
+            window_ok = False
+            if win_w > 0 and win_h > 0 and len(window_rgb) == win_w * win_h * 3:
+                expected = expected_sdl_window(oracle["rgb"], oracle["width"], oracle["height"], win_w, win_h)
+                window_diff = pixel_diff(window_rgb, expected)
+                window_ok = window_diff == 0
+            sdl_ok = sdl_diff == 0 and window_ok and "sdl=3004022" in proc.stdout
+            if not window_ok:
+                message = f"SDL window scaled picture differs ({window_diff}/{win_w * win_h})"
+            elif "sdl=3004022" not in proc.stdout:
+                message = "SDL linked version is not 3.4.22"
+            else:
+                message = f"pixel-diff {sdl_diff}/{oracle['width'] * oracle['height']} window-diff {window_diff}/{win_w * win_h}"
+        results["sdl"].append(
+            {
+                "id": case["id"],
+                "status": "pass" if sdl_ok else "fail",
+                "pixel_diff": sdl_diff,
+                "total_pixels": oracle["width"] * oracle["height"],
+                "message": message,
+            }
+        )
+        print(f"sdl {case['id']}: {'pass' if sdl_ok else 'fail'} {message}")
+        if not sdl_ok:
+            results["ok"] = False
+
+    det_case = next(case for case in visual_rom_cases(manifest) if case["id"] == "testcard")
+    rgb_a = REPORTS / "work" / "determinism" / "a.rgb"
+    wav_a = REPORTS / "work" / "determinism" / "a.wav"
+    rgb_b = REPORTS / "work" / "determinism" / "b.rgb"
+    wav_b = REPORTS / "work" / "determinism" / "b.wav"
+    run_a = run_genesis(det_case, rgb_a, wav_a)
+    run_b = run_genesis(det_case, rgb_b, wav_b)
+    det_ok = (
+        run_a.returncode == 0
+        and run_b.returncode == 0
+        and rgb_a.read_bytes() == rgb_b.read_bytes()
+        and wav_a.read_bytes() == wav_b.read_bytes()
+    )
+    results["determinism"] = {
+        "status": "pass" if det_ok else "fail",
+        "rgb_identical": rgb_a.exists() and rgb_b.exists() and rgb_a.read_bytes() == rgb_b.read_bytes(),
+        "wav_identical": wav_a.exists() and wav_b.exists() and wav_a.read_bytes() == wav_b.read_bytes(),
+    }
+    print(f"determinism testcard: {results['determinism']['status']}")
+    if not det_ok:
+        results["ok"] = False
+
+    long_rgb = REPORTS / "work" / "memory" / "long.rgb"
+    long_rgb.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        str(GENESIS),
+        "--headless",
+        "--region",
+        det_case["region"],
+        "--frames",
+        "10000",
+        "--checkpoint",
+        "10000",
+        "--rgb",
+        str(long_rgb),
+        "--rewind-limit",
+        "120",
+        str(det_case["path"]),
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    samples = []
+    while proc.poll() is None:
+        samples.append(rss_kb(proc.pid))
+        time.sleep(0.25)
+    stdout, stderr = proc.communicate()
+    if proc.returncode != 0 or not long_rgb.exists():
+        mem_ok = False
+        message = (stderr or stdout).strip() or "long headless run failed"
+        start_rss = samples[0] if samples else 0
+        end_rss = samples[-1] if samples else 0
+    else:
+        warm = samples[len(samples) * 2 // 5] if samples else 0
+        late = samples[len(samples) * 9 // 10] if samples else 0
+        growth = late - warm
+        mem_ok = warm > 0 and late > 0 and growth <= 16384 and late <= warm + 16384
+        start_rss = warm
+        end_rss = late
+        message = f"rss_warm_kb={warm} rss_late_kb={late} growth_kb={growth} frames=10000 rewind_limit=120"
+    results["memory"] = {
+        "status": "pass" if mem_ok else "fail",
+        "rss_start_kb": start_rss,
+        "rss_end_kb": end_rss,
+        "message": message,
+    }
+    print(f"memory 10000 frames: {results['memory']['status']} {message}")
+    if not mem_ok:
+        results["ok"] = False
+    return results
+
+
+def append_phase7_report(release: dict) -> None:
+    md_path = REPORTS / f"phase-{PHASE}.md"
+    json_path = REPORTS / f"phase-{PHASE}.json"
+    payload = json.loads(json_path.read_text())
+    payload["phase7"] = release
+    json_path.write_text(json.dumps(payload, indent=2) + "\n")
+    lines = [
+        "",
+        "## Phase 7 release checks",
+        "",
+        "### MCP screenshots",
+        "",
+    ]
+    for case in release["mcp"]:
+        lines.append(f"- `{case['id']}`: {case['status']} (pixel-diff {case['pixel_diff']}/{case['total_pixels']})")
+    lines.extend(["", "### SDL3 present", ""])
+    for case in release["sdl"]:
+        lines.append(
+            f"- `{case['id']}`: {case['status']} (pixel-diff {case['pixel_diff']}/{case['total_pixels']}) — {case['message']}"
+        )
+    det = release["determinism"]
+    mem = release["memory"]
+    lines.extend(
+        [
+            "",
+            "### Determinism and memory",
+            "",
+            f"- Repeated headless testcard captures: {det['status']} "
+            f"(rgb_identical={det['rgb_identical']}, wav_identical={det['wav_identical']})",
+            f"- 10,000-frame resident memory: {mem['status']} — {mem['message']}",
+            "",
+        ]
+    )
+    md_path.write_text(md_path.read_text() + "\n".join(lines))
+    print(f"updated {md_path}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--engine", choices=["genesis", "oracle"], default="genesis")
@@ -790,7 +1082,7 @@ def main() -> int:
     write_reports(scoreboard, oracle_summary)
     if scoreboard.get("verified_m68000_total") != 125 or scoreboard.get("verified_m68000_passed") != 125:
         print(
-            "conform: Phase 6 requires 125/125 verified SingleStepTests/m68000 files",
+            "conform: Phase 7 requires 125/125 verified SingleStepTests/m68000 files",
             file=sys.stderr,
         )
         return 1
@@ -807,31 +1099,36 @@ def main() -> int:
     ]
     if load_failures:
         print(
-            "conform: Phase 6 requires every ROM framebuffer, including inputtest, to match the oracle: "
+            "conform: Phase 7 requires every ROM framebuffer, including inputtest, to match the oracle: "
             + ", ".join(load_failures),
             file=sys.stderr,
         )
         return 1
     if scoreboard.get("verified_z80_total") != 1604 or scoreboard.get("verified_z80_passed") != 1604:
         print(
-            "conform: Phase 6 requires 1604/1604 SingleStepTests/z80 files",
+            "conform: Phase 7 requires 1604/1604 SingleStepTests/z80 files",
             file=sys.stderr,
         )
         return 1
     if scoreboard.get("verified_z80_cases_passed") != 1_604_000 or scoreboard.get("verified_z80_cases_total") != 1_604_000:
         print(
-            "conform: Phase 6 requires 1604000/1604000 SingleStepTests/z80 cases",
+            "conform: Phase 7 requires 1604000/1604000 SingleStepTests/z80 cases",
             file=sys.stderr,
         )
         return 1
     if scoreboard.get("zex_total") != 2 or scoreboard.get("zex_passed") != 2:
-        print("conform: Phase 6 requires zexdoc.com and zexall.com to report OK", file=sys.stderr)
+        print("conform: Phase 7 requires zexdoc.com and zexall.com to report OK", file=sys.stderr)
         return 1
     if scoreboard.get("audio_total") != 3 or scoreboard.get("audio_passed") != 3:
-        print("conform: Phase 6 requires 3/3 synthetic FM/DAC/PSG audio cases", file=sys.stderr)
+        print("conform: Phase 7 requires 3/3 synthetic FM/DAC/PSG audio cases", file=sys.stderr)
+        return 1
+    release = phase7_release_checks(manifest)
+    append_phase7_report(release)
+    if not release["ok"]:
+        print("conform: Phase 7 MCP, SDL3, determinism, or memory checks failed", file=sys.stderr)
         return 1
     print(
-        f"conform: Phase 6 scoreboard passing={scoreboard['passing']} "
+        f"conform: Phase 7 scoreboard passing={scoreboard['passing']} "
         f"verified_m68000={scoreboard['verified_m68000_passed']}/"
         f"{scoreboard['verified_m68000_total']} "
         f"verified_z80={scoreboard['verified_z80_passed']}/"
