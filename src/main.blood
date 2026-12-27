@@ -12,7 +12,7 @@ priv fn write_err(msg: str) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn usage() -> str {
-    "usage: genesis [--version] [--headless] [--mcp] [--region auto|ntsc-u|ntsc-j|pal] <rom>\n"
+    "usage: genesis [--version] [--headless] [--mcp] [--region auto|ntsc-u|ntsc-j|pal] [--m68000-suite FILE] <rom>\n"
 }
 
 priv fn is_flag(arg: str) -> bool {
@@ -23,8 +23,9 @@ priv fn region_ok(name: str) -> bool {
     name == "auto" || name == "ntsc-u" || name == "ntsc-j" || name == "pal"
 }
 
-/// Phase 1 entry point: `--version` succeeds; ROM paths are loaded as cartridges,
-/// then execution fails loudly because the 68000 is not implemented yet.
+/// Phase 2 entry point: `--version` succeeds; `--m68000-suite` runs one
+/// SingleStepTests/m68000 json.bin file; ROM paths load as cartridges, then
+/// execution fails loudly because the VDP is not implemented yet.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -54,6 +55,7 @@ pub fn main() -> u8 {
             }
         }
         let rom = ""
+        let suite = ""
         let region_name = "auto"
         let i = 0u64
         loop {
@@ -63,6 +65,14 @@ pub fn main() -> u8 {
             let arg = args[i]
             if arg == "--mcp" {
                 return write_err("genesis: MCP server not implemented yet")
+            }
+            if arg == "--m68000-suite" {
+                if i + 1 >= args.len() {
+                    return write_err("genesis: --m68000-suite requires a json.bin path")
+                }
+                suite = args[i + 1].clone()
+                i += 2
+                continue
             }
             if arg == "--headless" || arg == "--version" || arg == "-V" {
                 i += 1
@@ -90,6 +100,42 @@ pub fn main() -> u8 {
             }
             rom = arg.clone()
             i += 1
+        }
+        if !(suite.is_empty()) {
+            let score = try {
+                run_suite_path(suite)?
+            } catch {
+                SuiteError.Truncated => {
+                    std.sys.Stdio.eprintln("genesis: truncated m68000 suite $suite")
+                    return 1
+                },
+                SuiteError.BadMagic => {
+                    std.sys.Stdio.eprintln("genesis: not a SingleStepTests/m68000 json.bin file: $suite")
+                    return 1
+                },
+                SuiteError.BadLength => {
+                    std.sys.Stdio.eprintln("genesis: malformed m68000 suite $suite")
+                    return 1
+                },
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("genesis: m68000 suite cannot be read: $suite")
+                    return 1
+                },
+            }
+            try {
+                std.sys.Stdio.write_out("passed ${score.passed} failed ${score.failed} total ${score.total}\n")?
+            } catch {
+                std.sys.IoError { .. } => {
+                    return 1
+                },
+            }
+            if score.failed != 0 {
+                if !(score.first_fail.is_empty()) {
+                    std.sys.Stdio.eprintln("genesis: first failing ${score.first_fail}")
+                }
+                return 1
+            }
+            return 0
         }
         if rom.is_empty() {
             std.sys.Stdio.eprintln(usage())
@@ -172,6 +218,6 @@ pub fn main() -> u8 {
         if !(loaded) {
             return 1
         }
-        write_err("genesis: CPU execution not implemented yet")
+        write_err("genesis: VDP execution not implemented yet")
     }
 }

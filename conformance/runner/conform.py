@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tiered conformance runner and Phase 1 scoreboard writer."""
+"""Tiered conformance runner and Phase 2 scoreboard writer."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from pngutil import pixel_diff
 MANIFEST = ROOT / "conformance" / "manifest.toml"
 REPORTS = ROOT / "conformance" / "reports"
 GENESIS = ROOT / "build" / "genesis"
-PHASE = 1
+PHASE = 2
 
 
 def load_manifest() -> dict:
@@ -162,9 +162,24 @@ def oracle_self_compare(cases: list[dict]) -> dict:
     }
 
 
+def parse_suite_score(text: str) -> dict | None:
+    for line in reversed(text.splitlines()):
+        parts = line.split()
+        if len(parts) == 6 and parts[0] == "passed" and parts[2] == "failed" and parts[4] == "total":
+            return {
+                "passed": int(parts[1]),
+                "failed": int(parts[3]),
+                "total": int(parts[5]),
+            }
+    return None
+
+
 def genesis_scoreboard(manifest: dict) -> dict:
     results = []
     passing = 0
+    verified_m68000_passed = 0
+    verified_m68000_total = 0
+    exception_reports = []
     for case in rom_cases(manifest):
         proc = run_genesis(case["path"])
         message = (proc.stderr or proc.stdout).strip()
@@ -185,6 +200,59 @@ def genesis_scoreboard(manifest: dict) -> dict:
         )
         print(f"genesis {case['id']}: exit={proc.returncode} {message}")
     for case in cpu_cases(manifest):
+        if case["suite"] == "m68000":
+            proc = subprocess.run(
+                [str(GENESIS), "--m68000-suite", str(case["path"])],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            message = ((proc.stdout or "") + (proc.stderr or "")).strip()
+            score = parse_suite_score(proc.stdout or "")
+            exception = case.get("exception", False)
+            complete = (
+                proc.returncode == 0
+                and score is not None
+                and score["failed"] == 0
+                and score["passed"] == score["total"]
+                and score["total"] > 0
+            )
+            if exception:
+                status = "exception"
+                exception_reports.append(
+                    {
+                        "id": case["id"],
+                        "score": score,
+                        "exit": proc.returncode,
+                        "message": message,
+                    }
+                )
+            elif complete:
+                status = "pass"
+                passing += 1
+                verified_m68000_passed += 1
+            else:
+                status = "fail"
+            if not exception:
+                verified_m68000_total += 1
+            results.append(
+                {
+                    "id": case["id"],
+                    "kind": "cpu",
+                    "suite": "m68000",
+                    "tier": case["tier"],
+                    "protocol": case["protocol"],
+                    "status": status,
+                    "exception": exception,
+                    "genesis_exit": proc.returncode,
+                    "message": message,
+                    "passed": None if score is None else score["passed"],
+                    "failed": None if score is None else score["failed"],
+                    "total": None if score is None else score["total"],
+                }
+            )
+            print(f"genesis {case['id']}: {status} {message}")
+            continue
         proc = subprocess.run(
             [str(GENESIS), "--headless", str(case["path"])],
             check=False,
@@ -192,15 +260,15 @@ def genesis_scoreboard(manifest: dict) -> dict:
             text=True,
         )
         message = (proc.stderr or proc.stdout).strip()
-        status = "exception" if case.get("exception") else "fail"
         results.append(
             {
                 "id": case["id"],
                 "kind": "cpu",
+                "suite": case["suite"],
                 "tier": case["tier"],
                 "protocol": case["protocol"],
-                "status": status,
-                "exception": case.get("exception", False),
+                "status": "fail",
+                "exception": False,
                 "genesis_exit": proc.returncode,
                 "message": message,
             }
@@ -210,6 +278,9 @@ def genesis_scoreboard(manifest: dict) -> dict:
         "phase": PHASE,
         "passing": passing,
         "total": len(results),
+        "verified_m68000_passed": verified_m68000_passed,
+        "verified_m68000_total": verified_m68000_total,
+        "exceptions": exception_reports,
         "cases": results,
     }
 
@@ -222,6 +293,9 @@ def write_reports(scoreboard: dict, oracle_summary: dict | None) -> None:
         "phase": PHASE,
         "passing": scoreboard["passing"],
         "total": scoreboard["total"],
+        "verified_m68000_passed": scoreboard.get("verified_m68000_passed"),
+        "verified_m68000_total": scoreboard.get("verified_m68000_total"),
+        "exceptions": scoreboard.get("exceptions"),
         "oracle": oracle_summary,
         "cases": scoreboard["cases"],
     }
@@ -230,11 +304,14 @@ def write_reports(scoreboard: dict, oracle_summary: dict | None) -> None:
     lines = [
         f"# Phase {PHASE} scoreboard",
         "",
-        "Phase 1 loads cartridges, mappers, and battery persistence.",
-        "The 68000 is not implemented yet, so `genesis` loads a ROM and then exits",
-        "nonzero with `CPU execution not implemented yet`. Conformance stays at zero.",
+        "Phase 2 implements the Motorola 68000. Each verified `SingleStepTests/m68000`",
+        "file must pass 2500/2500 on registers, RAM, prefetch, clocks, and bus cycles.",
+        "`TAS` and `TRAPV` are documented upstream suite exceptions: they are executed",
+        "and reported separately. Z80 suites and hardware ROM framebuffers remain",
+        "unimplemented until later phases.",
         "",
         f"- Passing conformance cases: **{scoreboard['passing']}** / {scoreboard['total']}",
+        f"- Verified m68000 files: **{scoreboard.get('verified_m68000_passed')}** / {scoreboard.get('verified_m68000_total')}",
         f"- Genesis binary: `{GENESIS}`",
         "",
     ]
@@ -256,27 +333,53 @@ def write_reports(scoreboard: dict, oracle_summary: dict | None) -> None:
             )
         lines.append("")
     lines.extend(["## Genesis conformance", ""])
-    rom_fails = [c for c in scoreboard["cases"] if c["kind"] == "rom"]
-    cpu_fails = [c for c in scoreboard["cases"] if c["kind"] == "cpu"]
-    lines.append(f"- ROM cases: {len(rom_fails)} recorded, 0 passing")
-    lines.append(f"- CPU suite files: {len(cpu_fails)} recorded, 0 passing")
-    exceptions = [c["id"] for c in cpu_fails if c.get("exception")]
-    if exceptions:
+    rom_cases_out = [c for c in scoreboard["cases"] if c["kind"] == "rom"]
+    m68000_cases = [c for c in scoreboard["cases"] if c.get("suite") == "m68000"]
+    other_cpu = [c for c in scoreboard["cases"] if c["kind"] == "cpu" and c.get("suite") != "m68000"]
+    rom_passing = sum(1 for c in rom_cases_out if c["status"] == "pass")
+    lines.append(f"- ROM cases: {len(rom_cases_out)} recorded, {rom_passing} passing")
+    lines.append(
+        f"- Verified m68000 files: {scoreboard.get('verified_m68000_passed')} / "
+        f"{scoreboard.get('verified_m68000_total')} passing"
+    )
+    lines.append(f"- Z80 / ZEXALL files: {len(other_cpu)} recorded, 0 passing (Phase 3)")
+    lines.append("")
+    lines.append("### Documented upstream suite exceptions")
+    lines.append("")
+    lines.append(
+        "`TAS.json.bin` and `TRAPV.json.bin` are executed and reported separately. "
+        "They are not counted in the 125-file verified gate."
+    )
+    lines.append("")
+    for item in scoreboard.get("exceptions") or []:
+        score = item.get("score") or {}
         lines.append(
-            "- Documented upstream suite exceptions (run and reported separately): "
-            + ", ".join(f"`{x}`" for x in exceptions)
+            f"- `{item['id']}`: passed {score.get('passed')} failed {score.get('failed')} "
+            f"total {score.get('total')} (exit {item['exit']})"
         )
+        if item.get("message"):
+            lines.append(f"  - {item['message'].splitlines()[0]}")
     lines.append("")
     lines.append("### ROM cases")
     lines.append("")
-    for case in rom_fails:
+    for case in rom_cases_out:
         lines.append(f"- `{case['id']}`: {case['status']} — {case['message']}")
     lines.append("")
-    lines.append("### CPU suites")
+    lines.append("### SingleStepTests/m68000 scoreboard")
+    lines.append("")
+    lines.append("| File | Status | Passed | Failed | Total |")
+    lines.append("| --- | --- | ---: | ---: | ---: |")
+    for case in m68000_cases:
+        lines.append(
+            f"| `{case['id']}` | {case['status']} | {case.get('passed')} | "
+            f"{case.get('failed')} | {case.get('total')} |"
+        )
+    lines.append("")
+    lines.append("### Z80 suites")
     lines.append("")
     lines.append(
-        f"{len(cpu_fails)} CPU suite files are fetched, checksum-verified, and listed as failing "
-        "because the 68000 and Z80 are not implemented yet."
+        f"{len(other_cpu)} Z80 and ZEXALL files are fetched and checksum-verified. "
+        "They fail because the Z80 is not implemented yet."
     )
     lines.append("")
     md_path.write_text("\n".join(lines) + "\n")
@@ -299,7 +402,7 @@ def main() -> int:
 
     if args.engine == "oracle":
         summary = oracle_self_compare(roms)
-        out = REPORTS / "phase-1-oracle-self.json"
+        out = REPORTS / "phase-2-oracle-self.json"
         REPORTS.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(summary, indent=2) + "\n")
         if not summary["all_identical"]:
@@ -323,22 +426,35 @@ def main() -> int:
         return 1
     scoreboard = genesis_scoreboard(manifest)
     write_reports(scoreboard, oracle_summary)
-    if scoreboard["passing"] != 0:
-        print("conform: Phase 1 expected zero passing cases until the 68000 exists", file=sys.stderr)
+    if scoreboard.get("verified_m68000_total") != 125 or scoreboard.get("verified_m68000_passed") != 125:
+        print(
+            "conform: Phase 2 requires 125/125 verified SingleStepTests/m68000 files",
+            file=sys.stderr,
+        )
         return 1
+    exceptions = {item["id"]: item for item in scoreboard.get("exceptions") or []}
+    for required in ("m68000/TAS.json.bin", "m68000/TRAPV.json.bin"):
+        item = exceptions.get(required)
+        if item is None or item.get("score") is None:
+            print(f"conform: {required} must be executed and reported separately", file=sys.stderr)
+            return 1
     load_failures = [
         case["id"]
         for case in scoreboard["cases"]
-        if case["kind"] == "rom" and "CPU execution not implemented yet" not in case["message"]
+        if case["kind"] == "rom" and "VDP execution not implemented yet" not in case["message"]
     ]
     if load_failures:
         print(
-            "conform: Phase 1 ROM cases must load, then fail on unimplemented CPU: "
+            "conform: Phase 2 ROM cases must load, then fail on unimplemented VDP: "
             + ", ".join(load_failures),
             file=sys.stderr,
         )
         return 1
-    print(f"conform: Phase 1 scoreboard passing={scoreboard['passing']} total={scoreboard['total']}")
+    print(
+        f"conform: Phase 2 scoreboard passing={scoreboard['passing']} "
+        f"verified_m68000={scoreboard['verified_m68000_passed']}/"
+        f"{scoreboard['verified_m68000_total']} total={scoreboard['total']}"
+    )
     return 0
 
 

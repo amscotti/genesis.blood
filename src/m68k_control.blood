@@ -1,0 +1,122 @@
+namespace genesis
+
+priv fn m68k_branch_target(cpu: M68k, opcode: u16) -> u32 {
+    let base = u32_sub(cpu.pc, 2)
+    let displacement = opcode & 0xFF
+    if displacement != 0 {
+        return u32_add(base, sign8(displacement.to_u32()))
+    }
+    u32_add(base, sign16(cpu.irc.to_u32()))
+}
+
+priv fn m68k_op_bra(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    cpu.cycles += 2
+    m68k_jump(mut cpu, mut bus, m68k_branch_target(cpu, opcode))?
+}
+
+priv fn m68k_op_bcc(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    if m68k_condition((opcode >> 8) & 0xF, cpu.sr) {
+        cpu.cycles += 2
+        m68k_jump(mut cpu, mut bus, m68k_branch_target(cpu, opcode))?
+        return
+    }
+    cpu.cycles += 4
+    if (opcode & 0xFF) == 0 {
+        m68k_extension(mut cpu, mut bus)?
+    }
+    m68k_prefetch(mut cpu, mut bus)?
+}
+
+priv fn m68k_op_bsr(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    let target = m68k_branch_target(cpu, opcode)
+    let returns = if (opcode & 0xFF) == 0 { cpu.pc } else { u32_sub(cpu.pc, 2) }
+    cpu.cycles += 2
+    m68k_push_long(mut cpu, mut bus, returns)?
+    cpu.fault_pc = target
+    m68k_jump(mut cpu, mut bus, target)?
+}
+
+priv fn m68k_op_dbcc(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    let register = opcode & 7
+    if m68k_condition((opcode >> 8) & 0xF, cpu.sr) {
+        cpu.cycles += 4
+        m68k_extension(mut cpu, mut bus)?
+        m68k_prefetch(mut cpu, mut bus)?
+        return
+    }
+    cpu.cycles += 2
+    let target = u32_add(u32_sub(cpu.pc, 2), sign16(cpu.irc.to_u32()))
+    m68k_commit_pc(mut cpu)
+    let count = cpu.r[register.to_u64()].wrapping_sub(1) & 0xFFFF
+    cpu.irc = m68k_read_program_word(mut cpu, mut bus, target)?
+    if count != 0xFFFF {
+        cpu.pc = u32_add(target, 2)
+    } else {
+        m68k_extension(mut cpu, mut bus)?
+    }
+    cpu.r[register.to_u64()] = (cpu.r[register.to_u64()] & 0xFFFF0000) | count
+    m68k_prefetch(mut cpu, mut bus)?
+}
+
+priv fn m68k_op_scc(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    let value: u32 = if m68k_condition((opcode >> 8) & 0xF, cpu.sr) { 0xFF } else { 0 }
+    let kind = ea_kind(opcode & 0x3F)
+    let register = opcode & 7
+    if kind == EA_DN {
+        m68k_prefetch(mut cpu, mut bus)?
+        if value != 0 {
+            cpu.cycles += 2
+        }
+        cpu.r[register.to_u64()] = (cpu.r[register.to_u64()] & 0xFFFFFF00) | value
+        return
+    }
+    let address = m68k_ea_address(mut cpu, mut bus, kind, register, 1)?
+    m68k_read_byte(mut cpu, mut bus, address)
+    m68k_prefetch(mut cpu, mut bus)?
+    m68k_write_byte(mut cpu, mut bus, address, value)
+}
+
+priv fn m68k_op_jmp(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    let kind = ea_kind(opcode & 0x3F)
+    let target = m68k_control_address(mut cpu, mut bus, kind, opcode & 7)?
+    if kind == EA_DISP || kind == EA_ABSW || kind == EA_PCDISP {
+        cpu.cycles += 2
+    } else if kind == EA_INDEX || kind == EA_PCINDEX {
+        cpu.cycles += 6
+    }
+    m68k_jump(mut cpu, mut bus, target)?
+}
+
+priv fn m68k_op_jsr(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    let kind = ea_kind(opcode & 0x3F)
+    let target = m68k_control_address(mut cpu, mut bus, kind, opcode & 7)?
+    let returns = if kind == EA_IND { u32_sub(cpu.pc, 2) } else { cpu.pc }
+    if kind == EA_DISP || kind == EA_ABSW || kind == EA_PCDISP {
+        cpu.cycles += 2
+    } else if kind == EA_INDEX || kind == EA_PCINDEX {
+        cpu.cycles += 6
+    }
+    if kind != EA_IND {
+        m68k_commit_pc(mut cpu)
+    }
+    cpu.irc = m68k_read_program_word(mut cpu, mut bus, target)?
+    cpu.pc = u32_add(target, 2)
+    m68k_push_long(mut cpu, mut bus, returns)?
+    m68k_prefetch(mut cpu, mut bus)?
+}
+
+priv fn m68k_op_rts(mut cpu: M68k, mut bus: M68kBus, _opcode: u16) -> () fails { GroupZero } {
+    let target = m68k_pop_long(mut cpu, mut bus)?
+    m68k_jump(mut cpu, mut bus, target)?
+}
+
+priv fn m68k_op_rtr(mut cpu: M68k, mut bus: M68kBus, _opcode: u16) -> () fails { GroupZero } {
+    let ccr = m68k_pop_word(mut cpu, mut bus)?
+    m68k_set_ccr(mut cpu, ccr)
+    let target = m68k_pop_long(mut cpu, mut bus)?
+    m68k_jump(mut cpu, mut bus, target)?
+}
+
+priv fn m68k_op_nop(mut cpu: M68k, mut bus: M68kBus, _opcode: u16) -> () fails { GroupZero } {
+    m68k_prefetch(mut cpu, mut bus)?
+}

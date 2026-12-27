@@ -29,4 +29,4 @@ Blood 0.0.23 is pinned in `package.blood`. `./tools/install-blood.sh` installs t
 - `./dev conform` writes the phase scoreboard
 - `./dev screenshots` writes 3x-upscaled side-by-side comparison PNGs
 
-In Phase 1, `genesis --version` prints the version. A `.md`, `.bin`, `.gen`, or single-ROM `.zip` cartridge is loaded, then the process exits nonzero with `CPU execution not implemented yet` because the 68000 is not implemented. Interleaved `.smd` images, empty or multi-ROM archives, and unsupported hardware fail loudly.
+In Phase 2, `genesis --version` prints the version. `genesis --m68000-suite FILE` runs one pinned `SingleStepTests/m68000` `json.bin` file and prints `passed N failed N total N`. A `.md`, `.bin`, `.gen`, or single-ROM `.zip` cartridge is loaded, then the process exits nonzero with `VDP execution not implemented yet` because video output is not implemented. Interleaved `.smd` images, empty or multi-ROM archives, and unsupported hardware fail loudly.

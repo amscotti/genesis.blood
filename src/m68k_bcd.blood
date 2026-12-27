@@ -1,0 +1,108 @@
+namespace genesis
+
+priv fn m68k_set_bcd_flags(mut cpu: M68k, flags: u16) {
+    cpu.sr = (cpu.sr & 0xFF00) | (flags & (SR_X | SR_N | SR_V | SR_C)) | (cpu.sr & flags & SR_Z)
+}
+
+priv fn decimal_add(destination: u32, source: u32, extend: u32) -> (u32, u16) {
+    let binary = destination + source + extend
+    let low_carry = (destination & 0xF) + (source & 0xF) + extend > 0xF
+    let uncorrected = binary & 0xFF
+    let mut_correction = 0u32
+    if low_carry || (uncorrected & 0xF) > 9 {
+        mut_correction = 0x06
+    }
+    if binary > 0xFF || uncorrected > 0x99 {
+        mut_correction = mut_correction | 0x60
+    }
+    let corrected = uncorrected + mut_correction
+    let result = corrected & 0xFF
+    let flags0: u16 = if result == 0 { SR_Z } else { 0 }
+    let flags1 = if binary > 0xFF || corrected > 0xFF { flags0 | SR_X | SR_C } else { flags0 }
+    let flags2 = if (result & 0x80) != 0 { flags1 | SR_N } else { flags1 }
+    let flags = if (result & 0x80) != 0 && (uncorrected & 0x80) == 0 { flags2 | SR_V } else { flags2 }
+    (result, flags)
+}
+
+priv fn decimal_subtract(destination: u32, source: u32, extend: u32) -> (u32, u16) {
+    let binary = destination.to_i32() - source.to_i32() - extend.to_i32()
+    let low_borrow = (destination & 0xF).to_i32() - (source & 0xF).to_i32() - extend.to_i32() < 0
+    let uncorrected = binary.to_u32() & 0xFF
+    let mut_correction = 0u32
+    if low_borrow {
+        mut_correction = 0x06
+    }
+    if binary < 0 {
+        mut_correction = mut_correction | 0x60
+    }
+    let corrected = uncorrected.to_i32() - mut_correction.to_i32()
+    let result = corrected.to_u32() & 0xFF
+    let flags0: u16 = if result == 0 { SR_Z } else { 0 }
+    let flags1 = if binary < 0 || corrected < 0 { flags0 | SR_X | SR_C } else { flags0 }
+    let flags2 = if (result & 0x80) != 0 { flags1 | SR_N } else { flags1 }
+    let flags = if (uncorrected & 0x80) != 0 && (result & 0x80) == 0 { flags2 | SR_V } else { flags2 }
+    (result, flags)
+}
+
+priv fn m68k_bcd_pair(mut cpu: M68k, mut bus: M68kBus, opcode: u16, add: bool) -> () fails { GroupZero } {
+    let rx = (opcode >> 9) & 7
+    let ry = opcode & 7
+    let extend = ((cpu.sr >> 4) & 1).to_u32()
+    if (opcode & 8) == 0 {
+        let pair = if add {
+            decimal_add(cpu.r[rx.to_u64()] & 0xFF, cpu.r[ry.to_u64()] & 0xFF, extend)
+        } else {
+            decimal_subtract(cpu.r[rx.to_u64()] & 0xFF, cpu.r[ry.to_u64()] & 0xFF, extend)
+        }
+        m68k_set_bcd_flags(mut cpu, pair.1)
+        m68k_prefetch(mut cpu, mut bus)?
+        cpu.cycles += 2
+        m68k_write_register(mut cpu, rx, 1, pair.0)
+        return
+    }
+    cpu.cycles += 2
+    m68k_commit_pc(mut cpu)
+    let source_address = u32_sub(cpu.r[8 + ry.to_u64()], m68k_step_size(ry, 1))
+    cpu.r[8 + ry.to_u64()] = source_address
+    let source = m68k_read_byte(mut cpu, mut bus, source_address).to_u32()
+    let destination_address = u32_sub(cpu.r[8 + rx.to_u64()], m68k_step_size(rx, 1))
+    cpu.r[8 + rx.to_u64()] = destination_address
+    let sample = cpu.cycles.to_i32()
+    let destination = m68k_read_byte(mut cpu, mut bus, destination_address).to_u32()
+    let pair = if add {
+        decimal_add(destination, source, extend)
+    } else {
+        decimal_subtract(destination, source, extend)
+    }
+    m68k_set_bcd_flags(mut cpu, pair.1)
+    m68k_prefetch(mut cpu, mut bus)?
+    cpu.ipl_clock = sample
+    m68k_write_byte(mut cpu, mut bus, destination_address, pair.0)
+}
+
+priv fn m68k_op_abcd(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_bcd_pair(mut cpu, mut bus, opcode, true)?
+}
+
+priv fn m68k_op_sbcd(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_bcd_pair(mut cpu, mut bus, opcode, false)?
+}
+
+priv fn m68k_op_nbcd(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    let kind = ea_kind(opcode & 0x3F)
+    let register = opcode & 7
+    let extend = ((cpu.sr >> 4) & 1).to_u32()
+    if kind == EA_DN {
+        let pair = decimal_subtract(0, cpu.r[register.to_u64()] & 0xFF, extend)
+        m68k_set_bcd_flags(mut cpu, pair.1)
+        m68k_prefetch(mut cpu, mut bus)?
+        cpu.cycles += 2
+        m68k_write_register(mut cpu, register, 1, pair.0)
+        return
+    }
+    let address = m68k_ea_address(mut cpu, mut bus, kind, register, 1)?
+    let pair = decimal_subtract(0, m68k_read_byte(mut cpu, mut bus, address).to_u32(), extend)
+    m68k_set_bcd_flags(mut cpu, pair.1)
+    m68k_prefetch(mut cpu, mut bus)?
+    m68k_write_byte(mut cpu, mut bus, address, pair.0)
+}

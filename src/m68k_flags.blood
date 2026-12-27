@@ -1,0 +1,124 @@
+namespace genesis
+
+priv fn m68k_condition(cc: u16, sr: u16) -> bool {
+    let n = (sr & SR_N) != 0
+    let z = (sr & SR_Z) != 0
+    let v = (sr & SR_V) != 0
+    let c = (sr & SR_C) != 0
+    match cc {
+        0 => true,
+        1 => false,
+        2 => !(c) && !(z),
+        3 => c || z,
+        4 => !(c),
+        5 => c,
+        6 => !(z),
+        7 => z,
+        8 => !(v),
+        9 => v,
+        10 => !(n),
+        11 => n,
+        12 => n == v,
+        13 => n != v,
+        14 => !(z) && n == v,
+        _ => z || n != v,
+    }
+}
+
+priv fn m68k_flags_logic(mut cpu: M68k, result: u32, size: u64) {
+    let ccr = cpu.sr & (0xFF00 | SR_X)
+    let mut_ccr = if (result & msb_size(size)) != 0 {
+        ccr | SR_N
+    } else {
+        ccr
+    }
+    cpu.sr = if (result & mask_size(size)) == 0 {
+        mut_ccr | SR_Z
+    } else {
+        mut_ccr
+    }
+}
+
+priv fn m68k_flags_low_word(mut cpu: M68k, value: u32) {
+    let ccr = cpu.sr & (0xFF00 | SR_X)
+    let with_n = if (value & 0x8000) != 0 {
+        ccr | SR_N
+    } else {
+        ccr
+    }
+    cpu.sr = if (value & 0xFFFF) == 0 {
+        with_n | SR_Z
+    } else {
+        with_n
+    }
+}
+
+priv fn m68k_flags_high_word(mut cpu: M68k, value: u32) {
+    let ccr = cpu.sr & ~SR_N
+    let with_n = if (value & 0x80000000) != 0 {
+        ccr | SR_N
+    } else {
+        ccr
+    }
+    cpu.sr = if (value & 0xFFFF0000) != 0 {
+        with_n & ~SR_Z
+    } else {
+        with_n
+    }
+}
+
+priv fn m68k_flags_add(mut cpu: M68k, destination: u32, source: u32, result: u64, size: u64) {
+    let msb = msb_size(size)
+    let mask = mask_size(size)
+    let bits = result.to_u32()
+    let ccr0 = cpu.sr & 0xFF00
+    let ccr1 = if (bits & msb) != 0 { ccr0 | SR_N } else { ccr0 }
+    let ccr2 = if (bits & mask) == 0 { ccr1 | SR_Z } else { ccr1 }
+    let ccr3 = if ((source ^ bits) & (destination ^ bits) & msb) != 0 { ccr2 | SR_V } else { ccr2 }
+    cpu.sr = if result > mask.to_u64() { ccr3 | SR_X | SR_C } else { ccr3 }
+}
+
+priv fn m68k_flags_sub(mut cpu: M68k, destination: u32, source: u32, result: i64, size: u64) {
+    let msb = msb_size(size)
+    let mask = mask_size(size)
+    let bits = result.to_u32()
+    let ccr0 = cpu.sr & 0xFF00
+    let ccr1 = if (bits & msb) != 0 { ccr0 | SR_N } else { ccr0 }
+    let ccr2 = if (bits & mask) == 0 { ccr1 | SR_Z } else { ccr1 }
+    let dest_x = destination ^ bits
+    let ccr3 = if ((source ^ destination) & dest_x & msb) != 0 { ccr2 | SR_V } else { ccr2 }
+    cpu.sr = if result < 0 { ccr3 | SR_X | SR_C } else { ccr3 }
+}
+
+priv fn m68k_flags_cmp(mut cpu: M68k, destination: u32, source: u32, result: i64, size: u64) {
+    let msb = msb_size(size)
+    let mask = mask_size(size)
+    let bits = result.to_u32()
+    let ccr0 = cpu.sr & (0xFF00 | SR_X)
+    let ccr1 = if (bits & msb) != 0 { ccr0 | SR_N } else { ccr0 }
+    let ccr2 = if (bits & mask) == 0 { ccr1 | SR_Z } else { ccr1 }
+    let ccr3 = if ((source ^ destination) & (bits ^ destination) & msb) != 0 { ccr2 | SR_V } else { ccr2 }
+    cpu.sr = if result < 0 { ccr3 | SR_C } else { ccr3 }
+}
+
+priv fn m68k_flags_addx(mut cpu: M68k, destination: u32, source: u32, result: u64, size: u64) {
+    let msb = msb_size(size)
+    let mask = mask_size(size)
+    let bits = result.to_u32()
+    let ccr0 = cpu.sr & (0xFF00 | SR_Z)
+    let ccr1 = if (bits & msb) != 0 { ccr0 | SR_N } else { ccr0 }
+    let ccr2 = if (bits & mask) != 0 { ccr1 & ~SR_Z } else { ccr1 }
+    let ccr3 = if ((source ^ bits) & (destination ^ bits) & msb) != 0 { ccr2 | SR_V } else { ccr2 }
+    cpu.sr = if result > mask.to_u64() { ccr3 | SR_X | SR_C } else { ccr3 }
+}
+
+priv fn m68k_flags_subx(mut cpu: M68k, destination: u32, source: u32, result: i64, size: u64) {
+    let msb = msb_size(size)
+    let mask = mask_size(size)
+    let bits = result.to_u32()
+    let ccr0 = cpu.sr & (0xFF00 | SR_Z)
+    let ccr1 = if (bits & msb) != 0 { ccr0 | SR_N } else { ccr0 }
+    let ccr2 = if (bits & mask) != 0 { ccr1 & ~SR_Z } else { ccr1 }
+    let ccr3 = if ((source ^ destination) & (bits ^ destination) & msb) != 0 { ccr2 | SR_V } else { ccr2 }
+    cpu.sr = if result < 0 { ccr3 | SR_X | SR_C } else { ccr3 }
+}

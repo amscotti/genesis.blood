@@ -1,0 +1,621 @@
+namespace genesis
+
+/// Status-register bits (PRM 1.3.1).
+priv const SR_T: u16 = 0x8000
+priv const SR_S: u16 = 0x2000
+priv const SR_IPL: u16 = 0x0700
+priv const SR_X: u16 = 0x0010
+priv const SR_N: u16 = 0x0008
+priv const SR_Z: u16 = 0x0004
+priv const SR_V: u16 = 0x0002
+priv const SR_C: u16 = 0x0001
+priv const CCR_BITS: u16 = 0x001F
+priv const SR_BITS: u16 = 0xA71F
+
+priv const MASK24: u32 = 0x00FFFFFF
+
+priv const FC_USER_DATA: u8 = 1
+priv const FC_USER_PROG: u8 = 2
+priv const FC_SUP_DATA: u8 = 5
+priv const FC_SUP_PROG: u8 = 6
+
+priv const VEC_BUS: u8 = 2
+priv const VEC_ADDR: u8 = 3
+priv const VEC_ILLEGAL: u8 = 4
+priv const VEC_DIV0: u8 = 5
+priv const VEC_CHK: u8 = 6
+priv const VEC_TRAPV: u8 = 7
+priv const VEC_PRIV: u8 = 8
+priv const VEC_TRACE: u8 = 9
+priv const VEC_LINEA: u8 = 10
+priv const VEC_LINEF: u8 = 11
+priv const VEC_UNINIT: u8 = 15
+priv const VEC_SPURIOUS: u8 = 24
+priv const VEC_AUTO: u8 = 24
+priv const VEC_TRAP0: u8 = 32
+
+priv const ACK_AUTO: i16 = -1
+priv const ACK_SPURIOUS: i16 = -2
+
+/// Group 0 abort: address error or bus error.
+@derive(Copy, Eq, Show)
+priv struct GroupZero {
+    vector: u8
+    address: u32
+    write: bool
+    program: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum TxnKind {
+    Idle
+    Write
+    Read
+    Tas
+    ReadError
+    WriteError
+}
+
+/// One logged bus cycle in SingleStepTests/m68000 shape.
+@derive(Copy, Eq, Show)
+priv struct M68kTxn {
+    kind: TxnKind
+    cycles: u32
+    fc: u8
+    addr: u32
+    data: u16
+    uds: u8
+    lds: u8
+    word: bool
+}
+
+/// Host bus used by the CPU. The suite host is 16 MiB of RAM; the Genesis
+/// host is wired in later phases.
+priv struct M68kBus {
+    ram: Vec<u8>
+    log: Vec<M68kTxn>
+    logging: bool
+    tas_writes_back: bool
+}
+
+/// Motorola 68000 register file, prefetch queue, and exception state.
+priv struct M68k {
+    r: [u32; 16]
+    other_sp: u32
+    sr: u16
+    ir: u16
+    irc: u16
+    pc: u32
+    fault_pc: u32
+    opcode: u16
+    cycles: u32
+    ipl_clock: i32
+    clock: u64
+    ipl: u8
+    nmi_edge: bool
+    trace_pending: bool
+    untraced: bool
+    processing_exception: bool
+    stopped: bool
+    halted: bool
+}
+
+priv fn m68k_new() -> M68k {
+    M68k {
+        r: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        other_sp: 0
+        sr: SR_S | SR_IPL
+        ir: 0
+        irc: 0
+        pc: 0
+        fault_pc: 0
+        opcode: 0
+        cycles: 0
+        ipl_clock: -1
+        clock: 0
+        ipl: 0
+        nmi_edge: false
+        trace_pending: false
+        untraced: false
+        processing_exception: false
+        stopped: false
+        halted: false
+    }
+}
+
+priv fn bus_new(logging: bool, tas_writes_back: bool) -> M68kBus {
+    M68kBus {
+        ram: Vec.filled(16_777_216, 0u8)
+        log: []
+        logging
+        tas_writes_back
+    }
+}
+
+priv fn u32_add(a: u32, b: u32) -> u32 {
+    a.wrapping_add(b)
+}
+
+priv fn u32_sub(a: u32, b: u32) -> u32 {
+    a.wrapping_sub(b)
+}
+
+priv fn mask_size(size: u64) -> u32 {
+    if size == 1 {
+        0xFF
+    } else if size == 2 {
+        0xFFFF
+    } else {
+        0xFFFFFFFF
+    }
+}
+
+priv fn msb_size(size: u64) -> u32 {
+    if size == 1 {
+        0x80
+    } else if size == 2 {
+        0x8000
+    } else {
+        0x80000000
+    }
+}
+
+priv fn sign8(value: u32) -> u32 {
+    let b = value & 0xFF
+    if (b & 0x80) != 0 {
+        b | 0xFFFFFF00
+    } else {
+        b
+    }
+}
+
+priv fn sign16(value: u32) -> u32 {
+    let w = value & 0xFFFF
+    if (w & 0x8000) != 0 {
+        w | 0xFFFF0000
+    } else {
+        w
+    }
+}
+
+priv fn word_to_long(value: u32) -> u32 {
+    sign16(value)
+}
+
+priv fn bus_word(bus: M68kBus, addr: u32) -> u16 {
+    let a = (addr & MASK24).to_u64()
+    let hi = bus.ram[a].to_u16()
+    let lo = bus.ram[a + 1].to_u16()
+    (hi << 8) | lo
+}
+
+priv fn bus_set_word(mut bus: M68kBus, addr: u32, value: u16) {
+    let a = (addr & MASK24).to_u64()
+    bus.ram[a] = (value >> 8).to_u8()
+    bus.ram[a + 1] = (value & 0xFF).to_u8()
+}
+
+priv fn bus_log(mut bus: M68kBus, kind: TxnKind, fc: u8, addr: u32, data: u16, uds: u8, lds: u8, word: bool) {
+    if !(bus.logging) {
+        return
+    }
+    bus.log.push(M68kTxn { kind, cycles: 4, fc, addr: addr & MASK24, data, uds, lds, word })
+}
+
+priv fn bus_host_read_word(mut bus: M68kBus, addr: u32, fc: u8) -> u16 {
+    let value = bus_word(bus, addr)
+    bus_log(mut bus, TxnKind.Read, fc, addr & ~1, value, 1, 1, true)
+    value
+}
+
+priv fn bus_host_write_word(mut bus: M68kBus, addr: u32, value: u16, fc: u8) {
+    bus_set_word(mut bus, addr, value)
+    bus_log(mut bus, TxnKind.Write, fc, addr & ~1, value, 1, 1, true)
+}
+
+priv fn bus_host_read_byte(mut bus: M68kBus, addr: u32, fc: u8) -> u8 {
+    let even = addr & ~1
+    let word = bus_word(bus, even)
+    if (addr & 1) != 0 {
+        bus_log(mut bus, TxnKind.Read, fc, even, word & 0xFF, 0, 1, false)
+        (word & 0xFF).to_u8()
+    } else {
+        bus_log(mut bus, TxnKind.Read, fc, even, word & 0xFF00, 1, 0, false)
+        (word >> 8).to_u8()
+    }
+}
+
+priv fn bus_host_write_byte(mut bus: M68kBus, addr: u32, value: u8, fc: u8) {
+    let even = addr & ~1
+    let word = bus_word(bus, even)
+    if (addr & 1) != 0 {
+        bus_set_word(mut bus, even, (word & 0xFF00) | value.to_u16())
+        bus_log(mut bus, TxnKind.Write, fc, even, value.to_u16(), 0, 1, false)
+    } else {
+        bus_set_word(mut bus, even, (word & 0x00FF) | (value.to_u16() << 8))
+        bus_log(mut bus, TxnKind.Write, fc, even, value.to_u16() << 8, 1, 0, false)
+    }
+}
+
+priv fn m68k_fc(cpu: M68k, program: bool) -> u8 {
+    if (cpu.sr & SR_S) != 0 {
+        if program {
+            FC_SUP_PROG
+        } else {
+            FC_SUP_DATA
+        }
+    } else if program {
+        FC_USER_PROG
+    } else {
+        FC_USER_DATA
+    }
+}
+
+priv fn m68k_usp(cpu: M68k) -> u32 {
+    if (cpu.sr & SR_S) != 0 {
+        cpu.other_sp
+    } else {
+        cpu.r[15]
+    }
+}
+
+priv fn m68k_ssp(cpu: M68k) -> u32 {
+    if (cpu.sr & SR_S) != 0 {
+        cpu.r[15]
+    } else {
+        cpu.other_sp
+    }
+}
+
+priv fn m68k_set_usp(mut cpu: M68k, value: u32) {
+    if (cpu.sr & SR_S) != 0 {
+        cpu.other_sp = value
+    } else {
+        cpu.r[15] = value
+    }
+}
+
+priv fn m68k_set_ssp(mut cpu: M68k, value: u32) {
+    if (cpu.sr & SR_S) != 0 {
+        cpu.r[15] = value
+    } else {
+        cpu.other_sp = value
+    }
+}
+
+priv fn m68k_set_sr(mut cpu: M68k, value: u16) {
+    let next = value & SR_BITS
+    if ((next ^ cpu.sr) & SR_S) != 0 {
+        let tmp = cpu.r[15]
+        cpu.r[15] = cpu.other_sp
+        cpu.other_sp = tmp
+    }
+    cpu.sr = next
+}
+
+priv fn m68k_set_ccr(mut cpu: M68k, value: u16) {
+    cpu.sr = (cpu.sr & 0xFF00) | (value & CCR_BITS)
+}
+
+priv fn m68k_fault(vector: u8, address: u32, write: bool, program: bool) -> GroupZero {
+    GroupZero { vector, address, write, program }
+}
+
+priv fn m68k_read_word(mut cpu: M68k, mut bus: M68kBus, address: u32) -> u16 fails { GroupZero } {
+    if (address & 1) != 0 {
+        fail m68k_fault(VEC_ADDR, address, false, false)
+    }
+    cpu.cycles += 4
+    bus_host_read_word(mut bus, address, m68k_fc(cpu, false))
+}
+
+priv fn m68k_read_byte(mut cpu: M68k, mut bus: M68kBus, address: u32) -> u8 {
+    cpu.cycles += 4
+    bus_host_read_byte(mut bus, address, m68k_fc(cpu, false))
+}
+
+priv fn m68k_read_long(mut cpu: M68k, mut bus: M68kBus, address: u32) -> u32 fails { GroupZero } {
+    let high = m68k_read_word(mut cpu, mut bus, address)?
+    let low = m68k_read_word(mut cpu, mut bus, u32_add(address, 2))?
+    (high.to_u32() << 16) | low.to_u32()
+}
+
+priv fn m68k_write_word(mut cpu: M68k, mut bus: M68kBus, address: u32, value: u32) -> () fails { GroupZero } {
+    if (address & 1) != 0 {
+        fail m68k_fault(VEC_ADDR, address, true, false)
+    }
+    cpu.cycles += 4
+    bus_host_write_word(mut bus, address, (value & 0xFFFF).to_u16(), m68k_fc(cpu, false))
+}
+
+priv fn m68k_write_byte(mut cpu: M68k, mut bus: M68kBus, address: u32, value: u32) {
+    cpu.cycles += 4
+    bus_host_write_byte(mut bus, address, (value & 0xFF).to_u8(), m68k_fc(cpu, false))
+}
+
+priv fn m68k_write_long(mut cpu: M68k, mut bus: M68kBus, address: u32, value: u32) -> () fails { GroupZero } {
+    if (address & 1) != 0 {
+        fail m68k_fault(VEC_ADDR, address, true, false)
+    }
+    m68k_write_word(mut cpu, mut bus, address, value >> 16)?
+    m68k_write_word(mut cpu, mut bus, u32_add(address, 2), value)?
+}
+
+priv fn m68k_write_long_low_first(mut cpu: M68k, mut bus: M68kBus, address: u32, value: u32) -> () fails { GroupZero } {
+    m68k_write_word(mut cpu, mut bus, u32_add(address, 2), value)?
+    m68k_write_word(mut cpu, mut bus, address, value >> 16)?
+}
+
+priv fn m68k_read(mut cpu: M68k, mut bus: M68kBus, size: u64, address: u32) -> u32 fails { GroupZero } {
+    if size == 2 {
+        m68k_read_word(mut cpu, mut bus, address)?.to_u32()
+    } else if size == 1 {
+        m68k_read_byte(mut cpu, mut bus, address).to_u32()
+    } else {
+        m68k_read_long(mut cpu, mut bus, address)?
+    }
+}
+
+priv fn m68k_write(mut cpu: M68k, mut bus: M68kBus, size: u64, address: u32, value: u32) -> () fails { GroupZero } {
+    if size == 2 {
+        m68k_write_word(mut cpu, mut bus, address, value)?
+    } else {
+        m68k_write_byte(mut cpu, mut bus, address, value)
+    }
+}
+
+priv fn m68k_read_program_word(mut cpu: M68k, mut bus: M68kBus, address: u32) -> u16 fails { GroupZero } {
+    if (address & 1) != 0 {
+        fail m68k_fault(VEC_ADDR, address, false, true)
+    }
+    cpu.cycles += 4
+    bus_host_read_word(mut bus, address, m68k_fc(cpu, true))
+}
+
+priv fn m68k_read_program_operand(mut cpu: M68k, mut bus: M68kBus, size: u64, address: u32) -> u32 fails { GroupZero } {
+    if size == 1 {
+        cpu.cycles += 4
+        return bus_host_read_byte(mut bus, address, m68k_fc(cpu, true)).to_u32()
+    }
+    let high = m68k_read_program_word(mut cpu, mut bus, address)?
+    if size == 2 {
+        return high.to_u32()
+    }
+    let low = m68k_read_program_word(mut cpu, mut bus, u32_add(address, 2))?
+    (high.to_u32() << 16) | low.to_u32()
+}
+
+priv fn m68k_commit_pc(mut cpu: M68k) {
+    cpu.fault_pc = cpu.pc
+}
+
+priv fn m68k_extension(mut cpu: M68k, mut bus: M68kBus) -> u16 fails { GroupZero } {
+    let value = cpu.irc
+    let address = cpu.pc
+    if (address & 1) != 0 {
+        fail m68k_fault(VEC_ADDR, address, false, true)
+    }
+    cpu.cycles += 4
+    cpu.irc = bus_host_read_word(mut bus, address, m68k_fc(cpu, true))
+    cpu.pc = u32_add(address, 2)
+    value
+}
+
+priv fn m68k_extension_long(mut cpu: M68k, mut bus: M68kBus) -> u32 fails { GroupZero } {
+    let high = m68k_extension(mut cpu, mut bus)?
+    let low = m68k_extension(mut cpu, mut bus)?
+    (high.to_u32() << 16) | low.to_u32()
+}
+
+priv fn m68k_prefetch(mut cpu: M68k, mut bus: M68kBus) -> () fails { GroupZero } {
+    let address = cpu.pc
+    cpu.fault_pc = address
+    cpu.ir = cpu.irc
+    cpu.opcode = cpu.irc
+    cpu.ipl_clock = cpu.cycles.to_i32()
+    if (address & 1) != 0 {
+        fail m68k_fault(VEC_ADDR, address, false, true)
+    }
+    cpu.cycles += 4
+    cpu.irc = bus_host_read_word(mut bus, address, m68k_fc(cpu, true))
+    cpu.pc = u32_add(address, 2)
+}
+
+priv fn m68k_prefetch_before_write(mut cpu: M68k, mut bus: M68kBus) -> () fails { GroupZero } {
+    let address = cpu.pc
+    cpu.fault_pc = address
+    cpu.ir = cpu.irc
+    cpu.ipl_clock = cpu.cycles.to_i32()
+    if (address & 1) != 0 {
+        fail m68k_fault(VEC_ADDR, address, false, true)
+    }
+    cpu.cycles += 4
+    cpu.irc = bus_host_read_word(mut bus, address, m68k_fc(cpu, true))
+    cpu.pc = u32_add(address, 2)
+}
+
+priv fn m68k_jump(mut cpu: M68k, mut bus: M68kBus, target: u32) -> () fails { GroupZero } {
+    cpu.irc = m68k_read_program_word(mut cpu, mut bus, target)?
+    cpu.pc = u32_add(target, 2)
+    m68k_prefetch(mut cpu, mut bus)?
+}
+
+priv fn m68k_jump_idle(mut cpu: M68k, mut bus: M68kBus, target: u32) -> () fails { GroupZero } {
+    cpu.irc = m68k_read_program_word(mut cpu, mut bus, target)?
+    cpu.pc = u32_add(target, 2)
+    cpu.cycles += 2
+    m68k_prefetch(mut cpu, mut bus)?
+}
+
+priv fn m68k_push_long(mut cpu: M68k, mut bus: M68kBus, value: u32) -> () fails { GroupZero } {
+    let sp = u32_sub(cpu.r[15], 4)
+    cpu.r[15] = sp
+    m68k_write_long(mut cpu, mut bus, sp, value)?
+}
+
+priv fn m68k_pop_word(mut cpu: M68k, mut bus: M68kBus) -> u16 fails { GroupZero } {
+    let sp = cpu.r[15]
+    let value = m68k_read_word(mut cpu, mut bus, sp)?
+    cpu.r[15] = u32_add(sp, 2)
+    value
+}
+
+priv fn m68k_pop_long(mut cpu: M68k, mut bus: M68kBus) -> u32 fails { GroupZero } {
+    let sp = cpu.r[15]
+    let value = m68k_read_long(mut cpu, mut bus, sp)?
+    cpu.r[15] = u32_add(sp, 4)
+    value
+}
+
+priv fn m68k_enter_supervisor(mut cpu: M68k) -> u16 {
+    let saved = cpu.sr
+    m68k_set_sr(mut cpu, (saved | SR_S) & ~SR_T)
+    saved
+}
+
+priv fn m68k_read_vector(mut cpu: M68k, mut bus: M68kBus, vector: u8) -> u32 fails { GroupZero } {
+    let address = vector.to_u32() << 2
+    let high = m68k_read_word(mut cpu, mut bus, address)?
+    let low = m68k_read_word(mut cpu, mut bus, u32_add(address, 2))?
+    (high.to_u32() << 16) | low.to_u32()
+}
+
+priv fn m68k_exception(mut cpu: M68k, mut bus: M68kBus, vector: u8, pc: u32, idle: u32, saved_opt: Option<u16>, by_instruction: bool) -> () fails { GroupZero } {
+    let entered = m68k_enter_supervisor(mut cpu)
+    let saved = if saved_opt is Option.Some(v) {
+        v
+    } else {
+        entered
+    }
+    cpu.trace_pending = false
+    cpu.cycles += idle
+    cpu.processing_exception = !(by_instruction)
+    let sp = u32_sub(cpu.r[15], 6)
+    cpu.r[15] = sp
+    m68k_write_word(mut cpu, mut bus, u32_add(sp, 4), pc)?
+    m68k_write_word(mut cpu, mut bus, sp, saved.to_u32())?
+    m68k_write_word(mut cpu, mut bus, u32_add(sp, 2), pc >> 16)?
+    cpu.fault_pc = pc
+    let target = m68k_read_vector(mut cpu, mut bus, vector)?
+    m68k_jump_idle(mut cpu, mut bus, target)?
+    cpu.processing_exception = false
+}
+
+priv fn m68k_group_zero(mut cpu: M68k, mut bus: M68kBus, fault: GroupZero) {
+    if fault.vector == VEC_ADDR {
+        let even = fault.address & ~1
+        bus_log(mut bus, if fault.write { TxnKind.WriteError } else { TxnKind.ReadError }, m68k_fc(cpu, fault.program), even, 0, 1, 1, true)
+    }
+    cpu.cycles += 12
+    let information = (cpu.opcode & 0xFFE0).to_u32() | (if fault.write { 0 } else { 0x10 }) | (if cpu.processing_exception { 0x08 } else { 0 }) | m68k_fc(cpu, fault.program).to_u32()
+    cpu.processing_exception = false
+    let saved = m68k_enter_supervisor(mut cpu)
+    cpu.trace_pending = false
+    let pc = cpu.fault_pc
+    let sp = u32_sub(cpu.r[15], 14)
+    cpu.r[15] = sp
+    let stacked = try {
+        m68k_write_word(mut cpu, mut bus, u32_add(sp, 12), pc)?
+        m68k_write_word(mut cpu, mut bus, u32_add(sp, 8), saved.to_u32())?
+        m68k_write_word(mut cpu, mut bus, u32_add(sp, 10), pc >> 16)?
+        m68k_write_word(mut cpu, mut bus, u32_add(sp, 6), cpu.opcode.to_u32())?
+        m68k_write_word(mut cpu, mut bus, u32_add(sp, 4), fault.address)?
+        m68k_write_word(mut cpu, mut bus, sp, information)?
+        m68k_write_word(mut cpu, mut bus, u32_add(sp, 2), fault.address >> 16)?
+        let target = m68k_read_vector(mut cpu, mut bus, fault.vector)?
+        m68k_jump_idle(mut cpu, mut bus, target)?
+        true
+    } catch {
+        GroupZero { .. } => false,
+    }
+    if !(stacked) {
+        cpu.halted = true
+        cpu.ipl_clock = -1
+    }
+}
+
+priv fn m68k_next_pc(cpu: M68k) -> u32 {
+    if cpu.stopped {
+        cpu.pc
+    } else {
+        u32_sub(cpu.pc, 4)
+    }
+}
+
+priv fn m68k_e_clock_wait(mut cpu: M68k) -> u32 {
+    let now = cpu.clock + cpu.cycles.to_u64() - 4
+    let phase = (now % 10).to_u32()
+    (if phase < 7 { 10 - phase } else { 20 - phase }) + 1
+}
+
+priv fn m68k_interrupt(mut cpu: M68k, mut bus: M68kBus, level: u8, ack: i16) -> () fails { GroupZero } {
+    if level == 7 {
+        cpu.nmi_edge = false
+    }
+    cpu.opcode = cpu.ir
+    let pc = m68k_next_pc(cpu)
+    cpu.stopped = false
+    cpu.cycles += 6
+    let saved = cpu.sr
+    m68k_set_sr(mut cpu, ((saved | SR_S) & ~SR_T & ~SR_IPL) | (level.to_u16() << 8))
+    cpu.processing_exception = true
+    let sp0 = cpu.r[15]
+    m68k_write_word(mut cpu, mut bus, u32_sub(sp0, 2), pc)?
+    cpu.cycles += 4
+    let vector = if ack == ACK_AUTO {
+        cpu.cycles += m68k_e_clock_wait(mut cpu)
+        VEC_AUTO + level
+    } else if ack == ACK_SPURIOUS {
+        VEC_SPURIOUS
+    } else if ack >= 0 && ack <= 255 {
+        ack.to_u8()
+    } else {
+        VEC_UNINIT
+    }
+    cpu.cycles += 4
+    let sp = u32_sub(sp0, 6)
+    cpu.r[15] = sp
+    m68k_write_word(mut cpu, mut bus, sp, saved.to_u32())?
+    m68k_write_word(mut cpu, mut bus, u32_add(sp, 2), pc >> 16)?
+    let target = m68k_read_vector(mut cpu, mut bus, vector)?
+    m68k_jump_idle(mut cpu, mut bus, target)?
+    cpu.processing_exception = false
+}
+
+/// External reset: SSP from 0, PC from 4, supervisor mode, mask 7.
+priv fn m68k_reset(mut cpu: M68k, mut bus: M68kBus) -> u32 {
+    cpu.processing_exception = false
+    cpu.cycles = 0
+    cpu.halted = false
+    cpu.stopped = false
+    cpu.trace_pending = false
+    cpu.nmi_edge = false
+    m68k_set_sr(mut cpu, (cpu.sr | SR_S | SR_IPL) & ~SR_T)
+    cpu.cycles += 14
+    let reset_ok = try {
+        let ssp_hi = m68k_read_program_word(mut cpu, mut bus, 0)?
+        let ssp_lo = m68k_read_program_word(mut cpu, mut bus, 2)?
+        cpu.r[15] = (ssp_hi.to_u32() << 16) | ssp_lo.to_u32()
+        let pc_hi = m68k_read_program_word(mut cpu, mut bus, 4)?
+        let pc_lo = m68k_read_program_word(mut cpu, mut bus, 6)?
+        let pc = (pc_hi.to_u32() << 16) | pc_lo.to_u32()
+        cpu.fault_pc = pc
+        m68k_jump_idle(mut cpu, mut bus, pc)?
+        true
+    } catch {
+        GroupZero { .. } => false,
+    }
+    if !(reset_ok) {
+        cpu.halted = true
+        cpu.ipl_clock = -1
+    }
+    cpu.clock += cpu.cycles.to_u64()
+    cpu.cycles
+}
+
+priv fn m68k_set_ipl(mut cpu: M68k, level: u8) {
+    if level == 7 && cpu.ipl != 7 {
+        cpu.nmi_edge = true
+    }
+    cpu.ipl = level
+}

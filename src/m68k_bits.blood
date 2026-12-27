@@ -1,0 +1,82 @@
+namespace genesis
+
+priv const BIT_TEST: u8 = 0
+priv const BIT_CHANGE: u8 = 1
+priv const BIT_CLEAR: u8 = 2
+priv const BIT_SET: u8 = 3
+
+priv fn m68k_set_z_bit(mut cpu: M68k, value: u32, number: u32) {
+    if ((value >> number) & 1) != 0 {
+        cpu.sr = cpu.sr & ~SR_Z
+    } else {
+        cpu.sr = cpu.sr | SR_Z
+    }
+}
+
+priv fn m68k_apply_bit(value: u32, number: u32, operation: u8) -> u32 {
+    let bit: u32 = 1 << number
+    if operation == BIT_CHANGE {
+        return value ^ bit
+    }
+    if operation == BIT_CLEAR {
+        return value & ~bit
+    }
+    value | bit
+}
+
+priv fn m68k_bit_operation(mut cpu: M68k, mut bus: M68kBus, opcode: u16, operation: u8) -> () fails { GroupZero } {
+    let number0 = if (opcode & 0x0100) != 0 {
+        cpu.r[((opcode >> 9) & 7).to_u64()]
+    } else {
+        m68k_commit_pc(mut cpu)
+        m68k_extension(mut cpu, mut bus)?.to_u32() & 0xFF
+    }
+    let kind = ea_kind(opcode & 0x3F)
+    let register = opcode & 7
+    if kind == EA_DN {
+        let number = number0 & 31
+        let value = cpu.r[register.to_u64()]
+        m68k_set_z_bit(mut cpu, value, number)
+        m68k_prefetch(mut cpu, mut bus)?
+        if operation == BIT_TEST {
+            cpu.cycles += 2
+            return
+        }
+        cpu.cycles += if operation == BIT_CLEAR { 4 } else { 2 }
+        if number >= 16 {
+            cpu.cycles += 2
+        }
+        cpu.r[register.to_u64()] = m68k_apply_bit(value, number, operation)
+        return
+    }
+    let number = number0 & 7
+    if kind == EA_IMM {
+        let value = m68k_extension(mut cpu, mut bus)?.to_u32() & 0xFF
+        m68k_set_z_bit(mut cpu, value, number)
+        m68k_prefetch(mut cpu, mut bus)?
+        cpu.cycles += 2
+        return
+    }
+    let fetched = m68k_ea_fetch(mut cpu, mut bus, kind, register, 1)?
+    m68k_set_z_bit(mut cpu, fetched.1, number)
+    m68k_prefetch(mut cpu, mut bus)?
+    if operation != BIT_TEST {
+        m68k_write_byte(mut cpu, mut bus, fetched.0, m68k_apply_bit(fetched.1, number, operation))
+    }
+}
+
+priv fn m68k_op_btst(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_bit_operation(mut cpu, mut bus, opcode, BIT_TEST)?
+}
+
+priv fn m68k_op_bchg(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_bit_operation(mut cpu, mut bus, opcode, BIT_CHANGE)?
+}
+
+priv fn m68k_op_bclr(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_bit_operation(mut cpu, mut bus, opcode, BIT_CLEAR)?
+}
+
+priv fn m68k_op_bset(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_bit_operation(mut cpu, mut bus, opcode, BIT_SET)?
+}

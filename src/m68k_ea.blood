@@ -1,0 +1,200 @@
+namespace genesis
+
+priv const EA_DN: i8 = 0
+priv const EA_AN: i8 = 1
+priv const EA_IND: i8 = 2
+priv const EA_POST: i8 = 3
+priv const EA_PRE: i8 = 4
+priv const EA_DISP: i8 = 5
+priv const EA_INDEX: i8 = 6
+priv const EA_ABSW: i8 = 7
+priv const EA_ABSL: i8 = 8
+priv const EA_PCDISP: i8 = 9
+priv const EA_PCINDEX: i8 = 10
+priv const EA_IMM: i8 = 11
+
+priv fn ea_kind(field: u16) -> i8 {
+    let mode = field >> 3
+    let register = field & 7
+    if mode < 7 {
+        return mode.to_i8()
+    }
+    match register {
+        0 => EA_ABSW,
+        1 => EA_ABSL,
+        2 => EA_PCDISP,
+        3 => EA_PCINDEX,
+        4 => EA_IMM,
+        _ => -1,
+    }
+}
+
+priv fn ea_is_data(kind: i8) -> bool {
+    kind >= 0 && kind != EA_AN
+}
+
+priv fn ea_is_memory(kind: i8) -> bool {
+    kind >= EA_IND
+}
+
+priv fn ea_is_control(kind: i8) -> bool {
+    kind == EA_IND || kind == EA_DISP || kind == EA_INDEX || kind == EA_ABSW || kind == EA_ABSL || kind == EA_PCDISP || kind == EA_PCINDEX
+}
+
+priv fn ea_is_alterable(kind: i8) -> bool {
+    kind >= 0 && kind <= EA_ABSL
+}
+
+priv fn ea_is_data_alterable(kind: i8) -> bool {
+    ea_is_data(kind) && ea_is_alterable(kind)
+}
+
+priv fn ea_is_memory_alterable(kind: i8) -> bool {
+    ea_is_memory(kind) && ea_is_alterable(kind)
+}
+
+priv fn m68k_step_size(register: u16, size: u64) -> u32 {
+    if size == 1 && register == 7 {
+        2
+    } else {
+        size.to_u32()
+    }
+}
+
+priv fn m68k_indexed(cpu: M68k, base: u32, extension: u16) -> u32 {
+    let mut_index = cpu.r[(extension >> 12).to_u64()]
+    let index = if (extension & 0x0800) == 0 {
+        sign16(mut_index)
+    } else {
+        mut_index
+    }
+    u32_add(u32_add(base, index), sign8(extension.to_u32()))
+}
+
+priv fn m68k_index(mut cpu: M68k, mut bus: M68kBus, base: u32) -> u32 fails { GroupZero } {
+    m68k_indexed(cpu, base, m68k_extension(mut cpu, mut bus)?)
+}
+
+priv fn m68k_ea_address(mut cpu: M68k, mut bus: M68kBus, kind: i8, register: u16, size: u64) -> u32 fails { GroupZero } {
+    if kind == EA_IND {
+        return cpu.r[8 + register.to_u64()]
+    }
+    if kind == EA_POST {
+        let address = cpu.r[8 + register.to_u64()]
+        cpu.r[8 + register.to_u64()] = u32_add(address, m68k_step_size(register, size))
+        return address
+    }
+    if kind == EA_PRE {
+        cpu.cycles += 2
+        m68k_commit_pc(mut cpu)
+        let address = u32_sub(cpu.r[8 + register.to_u64()], m68k_step_size(register, size))
+        cpu.r[8 + register.to_u64()] = address
+        return address
+    }
+    if kind == EA_DISP {
+        return u32_add(cpu.r[8 + register.to_u64()], sign16(m68k_extension(mut cpu, mut bus)?.to_u32()))
+    }
+    if kind == EA_INDEX {
+        cpu.cycles += 2
+        return m68k_index(mut cpu, mut bus, cpu.r[8 + register.to_u64()])?
+    }
+    if kind == EA_ABSW {
+        m68k_commit_pc(mut cpu)
+        return word_to_long(m68k_extension(mut cpu, mut bus)?.to_u32())
+    }
+    if kind == EA_ABSL {
+        let high = m68k_extension(mut cpu, mut bus)?
+        m68k_commit_pc(mut cpu)
+        return (high.to_u32() << 16) | m68k_extension(mut cpu, mut bus)?.to_u32()
+    }
+    if kind == EA_PCDISP {
+        let base = u32_sub(cpu.pc, 2)
+        return u32_add(base, sign16(m68k_extension(mut cpu, mut bus)?.to_u32()))
+    }
+    if kind == EA_PCINDEX {
+        cpu.cycles += 2
+        return m68k_index(mut cpu, mut bus, u32_sub(cpu.pc, 2))?
+    }
+    0
+}
+
+priv fn m68k_ea_read(mut cpu: M68k, mut bus: M68kBus, kind: i8, register: u16, size: u64) -> u32 fails { GroupZero } {
+    if kind == EA_DN {
+        return cpu.r[register.to_u64()] & mask_size(size)
+    }
+    if kind == EA_AN {
+        return cpu.r[8 + register.to_u64()] & mask_size(size)
+    }
+    if kind == EA_IMM {
+        if size == 4 {
+            return m68k_extension_long(mut cpu, mut bus)?
+        }
+        return m68k_extension(mut cpu, mut bus)?.to_u32() & mask_size(size)
+    }
+    let fetched = m68k_ea_fetch(mut cpu, mut bus, kind, register, size)?
+    fetched.1
+}
+
+priv fn m68k_ea_fetch(mut cpu: M68k, mut bus: M68kBus, kind: i8, register: u16, size: u64) -> (u32, u32) fails { GroupZero } {
+    if size == 4 && kind == EA_POST {
+        let address = cpu.r[8 + register.to_u64()]
+        let high = m68k_read_word(mut cpu, mut bus, address)?
+        cpu.r[8 + register.to_u64()] = u32_add(address, 4)
+        let low = m68k_read_word(mut cpu, mut bus, u32_add(address, 2))?
+        return (address, (high.to_u32() << 16) | low.to_u32())
+    }
+    if size == 4 && kind == EA_PRE {
+        cpu.cycles += 2
+        let address = u32_sub(cpu.r[8 + register.to_u64()], 4)
+        cpu.r[8 + register.to_u64()] = address
+        return (address, m68k_read_long(mut cpu, mut bus, address)?)
+    }
+    let address = m68k_ea_address(mut cpu, mut bus, kind, register, size)?
+    if kind >= EA_PCDISP {
+        return (address, m68k_read_program_operand(mut cpu, mut bus, size, address)?)
+    }
+    (address, m68k_read(mut cpu, mut bus, size, address)?)
+}
+
+priv fn m68k_write_register(mut cpu: M68k, register: u16, size: u64, value: u32) {
+    if size == 4 {
+        cpu.r[register.to_u64()] = value
+    } else {
+        let mask = mask_size(size)
+        let i = register.to_u64()
+        cpu.r[i] = (cpu.r[i] & ~mask) | (value & mask)
+    }
+}
+
+priv fn m68k_control_ea(mut cpu: M68k, mut bus: M68kBus, kind: i8, register: u16) -> u32 fails { GroupZero } {
+    if kind == EA_IND {
+        return cpu.r[8 + register.to_u64()]
+    }
+    m68k_ea_address(mut cpu, mut bus, kind, register, 4)?
+}
+
+priv fn m68k_control_address(mut cpu: M68k, mut bus: M68kBus, kind: i8, register: u16) -> u32 fails { GroupZero } {
+    if kind == EA_IND {
+        return cpu.r[8 + register.to_u64()]
+    }
+    if kind == EA_DISP {
+        return u32_add(cpu.r[8 + register.to_u64()], sign16(cpu.irc.to_u32()))
+    }
+    if kind == EA_INDEX {
+        return m68k_indexed(cpu, cpu.r[8 + register.to_u64()], cpu.irc)
+    }
+    if kind == EA_ABSW {
+        return word_to_long(cpu.irc.to_u32())
+    }
+    if kind == EA_ABSL {
+        let high = m68k_extension(mut cpu, mut bus)?
+        return (high.to_u32() << 16) | cpu.irc.to_u32()
+    }
+    if kind == EA_PCDISP {
+        return u32_add(u32_sub(cpu.pc, 2), sign16(cpu.irc.to_u32()))
+    }
+    if kind == EA_PCINDEX {
+        return m68k_indexed(cpu, u32_sub(cpu.pc, 2), cpu.irc)
+    }
+    0
+}

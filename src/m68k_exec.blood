@@ -1,0 +1,55 @@
+namespace genesis
+
+/// Run one instruction or one exception entry; return its clock count.
+priv fn m68k_step(mut cpu: M68k, mut bus: M68kBus) -> u32 {
+    cpu.ipl_clock = -1
+    if cpu.halted {
+        cpu.cycles = 4
+        cpu.clock += 4
+        return 4
+    }
+    cpu.cycles = 0
+    let ran = try {
+        let level = cpu.ipl
+        if cpu.trace_pending {
+            cpu.trace_pending = false
+            cpu.opcode = cpu.ir
+            m68k_exception(mut cpu, mut bus, VEC_TRACE, m68k_next_pc(cpu), 4, Option.None, false)?
+            cpu.stopped = false
+        } else if level != 0 && (level > ((cpu.sr >> 8) & 7).to_u8() || (level == 7 && cpu.nmi_edge)) {
+            m68k_interrupt(mut cpu, mut bus, level, ACK_AUTO)?
+        } else if cpu.stopped {
+            cpu.cycles = 4
+        } else {
+            let opcode = cpu.ir
+            cpu.opcode = opcode
+            cpu.fault_pc = u32_sub(cpu.pc, 2)
+            let traced = (cpu.sr & SR_T) != 0
+            if traced {
+                cpu.untraced = false
+            }
+            m68k_execute(mut cpu, mut bus, opcode)?
+            if traced && !(cpu.untraced) {
+                cpu.trace_pending = true
+            }
+        }
+        true
+    } catch {
+        GroupZero { vector, address, write, program } => {
+            m68k_group_zero(mut cpu, mut bus, GroupZero { vector, address, write, program })
+            true
+        },
+    }
+    if ran {
+        cpu.clock += cpu.cycles.to_u64()
+    }
+    cpu.cycles
+}
+
+priv fn bus_poke_word(mut bus: M68kBus, addr: u32, value: u16) {
+    bus_set_word(mut bus, addr, value)
+}
+
+priv fn bus_peek_word(bus: M68kBus, addr: u32) -> u16 {
+    bus_word(bus, addr)
+}

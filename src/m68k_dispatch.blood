@@ -1,0 +1,353 @@
+namespace genesis
+
+@derive(Copy, Eq)
+priv enum M68kOp {
+    OriToCcr
+    OriToSr
+    Ori
+    AndiToCcr
+    AndiToSr
+    Andi
+    Subi
+    Addi
+    EoriToCcr
+    EoriToSr
+    Eori
+    Cmpi
+    Btst
+    Bchg
+    Bclr
+    Bset
+    Movep
+    Move
+    Movea
+    MoveFromSr
+    Negx
+    Clr
+    MoveToCcr
+    Neg
+    MoveToSr
+    Not
+    Nbcd
+    Swap
+    Pea
+    Ext
+    Movem
+    Illegal
+    Tas
+    Tst
+    Trap
+    Link
+    Unlk
+    MoveUsp
+    Reset
+    Nop
+    Stop
+    Rte
+    Rts
+    Trapv
+    Rtr
+    Jsr
+    Jmp
+    Chk
+    Lea
+    Addq
+    Subq
+    Dbcc
+    Scc
+    Bra
+    Bsr
+    Bcc
+    Moveq
+    Divu
+    Divs
+    Sbcd
+    Or
+    Suba
+    Subx
+    Sub
+    Cmpa
+    Cmpm
+    Cmp
+    Eor
+    Mulu
+    Muls
+    Abcd
+    Exg
+    And
+    Adda
+    Addx
+    Add
+    AsdMemory
+    LsdMemory
+    RoxdMemory
+    RodMemory
+    Asd
+    Lsd
+    Roxd
+    Rod
+    LineA
+    LineF
+}
+
+priv fn sized_ok(opcode: u16, category_ok: bool) -> bool {
+    let size_bits = (opcode >> 6) & 3
+    let kind = ea_kind(opcode & 0x3F)
+    if size_bits == 3 || !(category_ok) || kind < 0 {
+        return false
+    }
+    !((size_bits == 0 && kind == EA_AN))
+}
+
+priv fn any_size_register(opcode: u16) -> bool {
+    ((opcode >> 6) & 3) != 3
+}
+
+priv fn move_ok(opcode: u16) -> bool {
+    let source = ea_kind(opcode & 0x3F)
+    let destination = ea_kind(((opcode >> 3) & 0x38) | ((opcode >> 9) & 7))
+    if source < 0 || !(ea_is_data_alterable(destination)) {
+        return false
+    }
+    !(((opcode >> 12) == 1 && source == EA_AN))
+}
+
+priv fn movea_ok(opcode: u16) -> bool {
+    ea_kind(opcode & 0x3F) >= 0
+}
+
+priv fn ea_data(opcode: u16) -> bool {
+    let kind = ea_kind(opcode & 0x3F)
+    kind >= 0 && ea_is_data(kind)
+}
+
+priv fn ea_data_alterable(opcode: u16) -> bool {
+    let kind = ea_kind(opcode & 0x3F)
+    kind >= 0 && ea_is_data_alterable(kind)
+}
+
+priv fn ea_memory_alterable(opcode: u16) -> bool {
+    let kind = ea_kind(opcode & 0x3F)
+    kind >= 0 && ea_is_memory_alterable(kind)
+}
+
+priv fn ea_control(opcode: u16) -> bool {
+    let kind = ea_kind(opcode & 0x3F)
+    kind >= 0 && ea_is_control(kind)
+}
+
+priv fn ea_alterable(opcode: u16) -> bool {
+    let kind = ea_kind(opcode & 0x3F)
+    kind >= 0 && ea_is_alterable(kind)
+}
+
+priv fn ea_control_alterable_or_pre(opcode: u16) -> bool {
+    let kind = ea_kind(opcode & 0x3F)
+    kind == EA_PRE || (kind >= 0 && ea_is_control(kind) && ea_is_alterable(kind))
+}
+
+priv fn ea_control_or_post(opcode: u16) -> bool {
+    let kind = ea_kind(opcode & 0x3F)
+    kind == EA_POST || (kind >= 0 && ea_is_control(kind))
+}
+
+priv fn rule(opcode: u16, mask: u16, value: u16) -> bool {
+    (opcode & mask) == value
+}
+
+priv fn m68k_decode(opcode: u16) -> M68kOp {
+    if rule(opcode, 0xFFFF, 0x003C) { return M68kOp.OriToCcr }
+    if rule(opcode, 0xFFFF, 0x007C) { return M68kOp.OriToSr }
+    if rule(opcode, 0xFF00, 0x0000) && sized_ok(opcode, ea_data_alterable(opcode)) { return M68kOp.Ori }
+    if rule(opcode, 0xFFFF, 0x023C) { return M68kOp.AndiToCcr }
+    if rule(opcode, 0xFFFF, 0x027C) { return M68kOp.AndiToSr }
+    if rule(opcode, 0xFF00, 0x0200) && sized_ok(opcode, ea_data_alterable(opcode)) { return M68kOp.Andi }
+    if rule(opcode, 0xFF00, 0x0400) && sized_ok(opcode, ea_data_alterable(opcode)) { return M68kOp.Subi }
+    if rule(opcode, 0xFF00, 0x0600) && sized_ok(opcode, ea_data_alterable(opcode)) { return M68kOp.Addi }
+    if rule(opcode, 0xFFFF, 0x0A3C) { return M68kOp.EoriToCcr }
+    if rule(opcode, 0xFFFF, 0x0A7C) { return M68kOp.EoriToSr }
+    if rule(opcode, 0xFF00, 0x0A00) && sized_ok(opcode, ea_data_alterable(opcode)) { return M68kOp.Eori }
+    if rule(opcode, 0xFF00, 0x0C00) && sized_ok(opcode, ea_data_alterable(opcode)) { return M68kOp.Cmpi }
+    if rule(opcode, 0xFFC0, 0x0800) && ea_data(opcode) && ea_kind(opcode & 0x3F) != EA_IMM { return M68kOp.Btst }
+    if rule(opcode, 0xFFC0, 0x0840) && ea_data_alterable(opcode) { return M68kOp.Bchg }
+    if rule(opcode, 0xFFC0, 0x0880) && ea_data_alterable(opcode) { return M68kOp.Bclr }
+    if rule(opcode, 0xFFC0, 0x08C0) && ea_data_alterable(opcode) { return M68kOp.Bset }
+    if rule(opcode, 0xF1C0, 0x0100) && ea_data(opcode) { return M68kOp.Btst }
+    if rule(opcode, 0xF1C0, 0x0140) && ea_data_alterable(opcode) { return M68kOp.Bchg }
+    if rule(opcode, 0xF1C0, 0x0180) && ea_data_alterable(opcode) { return M68kOp.Bclr }
+    if rule(opcode, 0xF1C0, 0x01C0) && ea_data_alterable(opcode) { return M68kOp.Bset }
+    if rule(opcode, 0xF138, 0x0108) { return M68kOp.Movep }
+    if rule(opcode, 0xF000, 0x1000) && move_ok(opcode) { return M68kOp.Move }
+    if rule(opcode, 0xF000, 0x3000) && move_ok(opcode) { return M68kOp.Move }
+    if rule(opcode, 0xF000, 0x2000) && move_ok(opcode) { return M68kOp.Move }
+    if rule(opcode, 0xF1C0, 0x3040) && movea_ok(opcode) { return M68kOp.Movea }
+    if rule(opcode, 0xF1C0, 0x2040) && movea_ok(opcode) { return M68kOp.Movea }
+    if rule(opcode, 0xFFC0, 0x40C0) && ea_data_alterable(opcode) { return M68kOp.MoveFromSr }
+    if rule(opcode, 0xFF00, 0x4000) && sized_ok(opcode, ea_data_alterable(opcode)) { return M68kOp.Negx }
+    if rule(opcode, 0xFF00, 0x4200) && sized_ok(opcode, ea_data_alterable(opcode)) { return M68kOp.Clr }
+    if rule(opcode, 0xFFC0, 0x44C0) && ea_data(opcode) { return M68kOp.MoveToCcr }
+    if rule(opcode, 0xFF00, 0x4400) && sized_ok(opcode, ea_data_alterable(opcode)) { return M68kOp.Neg }
+    if rule(opcode, 0xFFC0, 0x46C0) && ea_data(opcode) { return M68kOp.MoveToSr }
+    if rule(opcode, 0xFF00, 0x4600) && sized_ok(opcode, ea_data_alterable(opcode)) { return M68kOp.Not }
+    if rule(opcode, 0xFFC0, 0x4800) && ea_data_alterable(opcode) { return M68kOp.Nbcd }
+    if rule(opcode, 0xFFF8, 0x4840) { return M68kOp.Swap }
+    if rule(opcode, 0xFFC0, 0x4840) && ea_control(opcode) { return M68kOp.Pea }
+    if rule(opcode, 0xFFF8, 0x4880) { return M68kOp.Ext }
+    if rule(opcode, 0xFFF8, 0x48C0) { return M68kOp.Ext }
+    if rule(opcode, 0xFF80, 0x4880) && ea_control_alterable_or_pre(opcode) { return M68kOp.Movem }
+    if rule(opcode, 0xFFFF, 0x4AFC) { return M68kOp.Illegal }
+    if rule(opcode, 0xFFC0, 0x4AC0) && ea_data_alterable(opcode) { return M68kOp.Tas }
+    if rule(opcode, 0xFF00, 0x4A00) && sized_ok(opcode, ea_data_alterable(opcode)) { return M68kOp.Tst }
+    if rule(opcode, 0xFF80, 0x4C80) && ea_control_or_post(opcode) { return M68kOp.Movem }
+    if rule(opcode, 0xFFF0, 0x4E40) { return M68kOp.Trap }
+    if rule(opcode, 0xFFF8, 0x4E50) { return M68kOp.Link }
+    if rule(opcode, 0xFFF8, 0x4E58) { return M68kOp.Unlk }
+    if rule(opcode, 0xFFF0, 0x4E60) { return M68kOp.MoveUsp }
+    if rule(opcode, 0xFFFF, 0x4E70) { return M68kOp.Reset }
+    if rule(opcode, 0xFFFF, 0x4E71) { return M68kOp.Nop }
+    if rule(opcode, 0xFFFF, 0x4E72) { return M68kOp.Stop }
+    if rule(opcode, 0xFFFF, 0x4E73) { return M68kOp.Rte }
+    if rule(opcode, 0xFFFF, 0x4E75) { return M68kOp.Rts }
+    if rule(opcode, 0xFFFF, 0x4E76) { return M68kOp.Trapv }
+    if rule(opcode, 0xFFFF, 0x4E77) { return M68kOp.Rtr }
+    if rule(opcode, 0xFFC0, 0x4E80) && ea_control(opcode) { return M68kOp.Jsr }
+    if rule(opcode, 0xFFC0, 0x4EC0) && ea_control(opcode) { return M68kOp.Jmp }
+    if rule(opcode, 0xF1C0, 0x4180) && ea_data(opcode) { return M68kOp.Chk }
+    if rule(opcode, 0xF1C0, 0x41C0) && ea_control(opcode) { return M68kOp.Lea }
+    if rule(opcode, 0xF100, 0x5000) && sized_ok(opcode, ea_alterable(opcode)) { return M68kOp.Addq }
+    if rule(opcode, 0xF100, 0x5100) && sized_ok(opcode, ea_alterable(opcode)) { return M68kOp.Subq }
+    if rule(opcode, 0xF0F8, 0x50C8) { return M68kOp.Dbcc }
+    if rule(opcode, 0xF0C0, 0x50C0) && ea_data_alterable(opcode) { return M68kOp.Scc }
+    if rule(opcode, 0xFF00, 0x6000) { return M68kOp.Bra }
+    if rule(opcode, 0xFF00, 0x6100) { return M68kOp.Bsr }
+    if rule(opcode, 0xF000, 0x6000) && ((opcode >> 8) & 0xF) >= 2 { return M68kOp.Bcc }
+    if rule(opcode, 0xF100, 0x7000) { return M68kOp.Moveq }
+    if rule(opcode, 0xF1C0, 0x80C0) && ea_data(opcode) { return M68kOp.Divu }
+    if rule(opcode, 0xF1C0, 0x81C0) && ea_data(opcode) { return M68kOp.Divs }
+    if rule(opcode, 0xF1F0, 0x8100) { return M68kOp.Sbcd }
+    if rule(opcode, 0xF100, 0x8000) && sized_ok(opcode, ea_data(opcode)) { return M68kOp.Or }
+    if rule(opcode, 0xF100, 0x8100) && sized_ok(opcode, ea_memory_alterable(opcode)) { return M68kOp.Or }
+    if rule(opcode, 0xF0C0, 0x90C0) && ea_kind(opcode & 0x3F) >= 0 { return M68kOp.Suba }
+    if rule(opcode, 0xF130, 0x9100) && any_size_register(opcode) { return M68kOp.Subx }
+    if rule(opcode, 0xF100, 0x9000) && sized_ok(opcode, ea_kind(opcode & 0x3F) >= 0) { return M68kOp.Sub }
+    if rule(opcode, 0xF100, 0x9100) && sized_ok(opcode, ea_memory_alterable(opcode)) { return M68kOp.Sub }
+    if rule(opcode, 0xF0C0, 0xB0C0) && ea_kind(opcode & 0x3F) >= 0 { return M68kOp.Cmpa }
+    if rule(opcode, 0xF138, 0xB108) && any_size_register(opcode) { return M68kOp.Cmpm }
+    if rule(opcode, 0xF100, 0xB000) && sized_ok(opcode, ea_kind(opcode & 0x3F) >= 0) { return M68kOp.Cmp }
+    if rule(opcode, 0xF100, 0xB100) && sized_ok(opcode, ea_data_alterable(opcode)) { return M68kOp.Eor }
+    if rule(opcode, 0xF1C0, 0xC0C0) && ea_data(opcode) { return M68kOp.Mulu }
+    if rule(opcode, 0xF1C0, 0xC1C0) && ea_data(opcode) { return M68kOp.Muls }
+    if rule(opcode, 0xF1F0, 0xC100) { return M68kOp.Abcd }
+    if rule(opcode, 0xF1F8, 0xC140) { return M68kOp.Exg }
+    if rule(opcode, 0xF1F8, 0xC148) { return M68kOp.Exg }
+    if rule(opcode, 0xF1F8, 0xC188) { return M68kOp.Exg }
+    if rule(opcode, 0xF100, 0xC000) && sized_ok(opcode, ea_data(opcode)) { return M68kOp.And }
+    if rule(opcode, 0xF100, 0xC100) && sized_ok(opcode, ea_memory_alterable(opcode)) { return M68kOp.And }
+    if rule(opcode, 0xF0C0, 0xD0C0) && ea_kind(opcode & 0x3F) >= 0 { return M68kOp.Adda }
+    if rule(opcode, 0xF130, 0xD100) && any_size_register(opcode) { return M68kOp.Addx }
+    if rule(opcode, 0xF100, 0xD000) && sized_ok(opcode, ea_kind(opcode & 0x3F) >= 0) { return M68kOp.Add }
+    if rule(opcode, 0xF100, 0xD100) && sized_ok(opcode, ea_memory_alterable(opcode)) { return M68kOp.Add }
+    if rule(opcode, 0xFEC0, 0xE0C0) && ea_memory_alterable(opcode) { return M68kOp.AsdMemory }
+    if rule(opcode, 0xFEC0, 0xE2C0) && ea_memory_alterable(opcode) { return M68kOp.LsdMemory }
+    if rule(opcode, 0xFEC0, 0xE4C0) && ea_memory_alterable(opcode) { return M68kOp.RoxdMemory }
+    if rule(opcode, 0xFEC0, 0xE6C0) && ea_memory_alterable(opcode) { return M68kOp.RodMemory }
+    if rule(opcode, 0xF018, 0xE000) && any_size_register(opcode) { return M68kOp.Asd }
+    if rule(opcode, 0xF018, 0xE008) && any_size_register(opcode) { return M68kOp.Lsd }
+    if rule(opcode, 0xF018, 0xE010) && any_size_register(opcode) { return M68kOp.Roxd }
+    if rule(opcode, 0xF018, 0xE018) && any_size_register(opcode) { return M68kOp.Rod }
+    let family = opcode >> 12
+    if family == 0xA { return M68kOp.LineA }
+    if family == 0xF { return M68kOp.LineF }
+    M68kOp.Illegal
+}
+
+priv fn m68k_execute(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    match m68k_decode(opcode) {
+        M68kOp.OriToCcr => m68k_op_ori_to_ccr(mut cpu, mut bus, opcode)?,
+        M68kOp.OriToSr => m68k_op_ori_to_sr(mut cpu, mut bus, opcode)?,
+        M68kOp.Ori => m68k_op_ori(mut cpu, mut bus, opcode)?,
+        M68kOp.AndiToCcr => m68k_op_andi_to_ccr(mut cpu, mut bus, opcode)?,
+        M68kOp.AndiToSr => m68k_op_andi_to_sr(mut cpu, mut bus, opcode)?,
+        M68kOp.Andi => m68k_op_andi(mut cpu, mut bus, opcode)?,
+        M68kOp.Subi => m68k_op_subi(mut cpu, mut bus, opcode)?,
+        M68kOp.Addi => m68k_op_addi(mut cpu, mut bus, opcode)?,
+        M68kOp.EoriToCcr => m68k_op_eori_to_ccr(mut cpu, mut bus, opcode)?,
+        M68kOp.EoriToSr => m68k_op_eori_to_sr(mut cpu, mut bus, opcode)?,
+        M68kOp.Eori => m68k_op_eori(mut cpu, mut bus, opcode)?,
+        M68kOp.Cmpi => m68k_op_cmpi(mut cpu, mut bus, opcode)?,
+        M68kOp.Btst => m68k_op_btst(mut cpu, mut bus, opcode)?,
+        M68kOp.Bchg => m68k_op_bchg(mut cpu, mut bus, opcode)?,
+        M68kOp.Bclr => m68k_op_bclr(mut cpu, mut bus, opcode)?,
+        M68kOp.Bset => m68k_op_bset(mut cpu, mut bus, opcode)?,
+        M68kOp.Movep => m68k_op_movep(mut cpu, mut bus, opcode)?,
+        M68kOp.Move => m68k_op_move(mut cpu, mut bus, opcode)?,
+        M68kOp.Movea => m68k_op_movea(mut cpu, mut bus, opcode)?,
+        M68kOp.MoveFromSr => m68k_op_move_from_sr(mut cpu, mut bus, opcode)?,
+        M68kOp.Negx => m68k_op_negx(mut cpu, mut bus, opcode)?,
+        M68kOp.Clr => m68k_op_clr(mut cpu, mut bus, opcode)?,
+        M68kOp.MoveToCcr => m68k_op_move_to_ccr(mut cpu, mut bus, opcode)?,
+        M68kOp.Neg => m68k_op_neg(mut cpu, mut bus, opcode)?,
+        M68kOp.MoveToSr => m68k_op_move_to_sr(mut cpu, mut bus, opcode)?,
+        M68kOp.Not => m68k_op_not(mut cpu, mut bus, opcode)?,
+        M68kOp.Nbcd => m68k_op_nbcd(mut cpu, mut bus, opcode)?,
+        M68kOp.Swap => m68k_op_swap(mut cpu, mut bus, opcode)?,
+        M68kOp.Pea => m68k_op_pea(mut cpu, mut bus, opcode)?,
+        M68kOp.Ext => m68k_op_ext(mut cpu, mut bus, opcode)?,
+        M68kOp.Movem => m68k_op_movem(mut cpu, mut bus, opcode)?,
+        M68kOp.Illegal => m68k_op_illegal(mut cpu, mut bus, opcode)?,
+        M68kOp.Tas => m68k_op_tas(mut cpu, mut bus, opcode)?,
+        M68kOp.Tst => m68k_op_tst(mut cpu, mut bus, opcode)?,
+        M68kOp.Trap => m68k_op_trap(mut cpu, mut bus, opcode)?,
+        M68kOp.Link => m68k_op_link(mut cpu, mut bus, opcode)?,
+        M68kOp.Unlk => m68k_op_unlk(mut cpu, mut bus, opcode)?,
+        M68kOp.MoveUsp => m68k_op_move_usp(mut cpu, mut bus, opcode)?,
+        M68kOp.Reset => m68k_op_reset(mut cpu, mut bus, opcode)?,
+        M68kOp.Nop => m68k_op_nop(mut cpu, mut bus, opcode)?,
+        M68kOp.Stop => m68k_op_stop(mut cpu, mut bus, opcode)?,
+        M68kOp.Rte => m68k_op_rte(mut cpu, mut bus, opcode)?,
+        M68kOp.Rts => m68k_op_rts(mut cpu, mut bus, opcode)?,
+        M68kOp.Trapv => m68k_op_trapv(mut cpu, mut bus, opcode)?,
+        M68kOp.Rtr => m68k_op_rtr(mut cpu, mut bus, opcode)?,
+        M68kOp.Jsr => m68k_op_jsr(mut cpu, mut bus, opcode)?,
+        M68kOp.Jmp => m68k_op_jmp(mut cpu, mut bus, opcode)?,
+        M68kOp.Chk => m68k_op_chk(mut cpu, mut bus, opcode)?,
+        M68kOp.Lea => m68k_op_lea(mut cpu, mut bus, opcode)?,
+        M68kOp.Addq => m68k_op_addq(mut cpu, mut bus, opcode)?,
+        M68kOp.Subq => m68k_op_subq(mut cpu, mut bus, opcode)?,
+        M68kOp.Dbcc => m68k_op_dbcc(mut cpu, mut bus, opcode)?,
+        M68kOp.Scc => m68k_op_scc(mut cpu, mut bus, opcode)?,
+        M68kOp.Bra => m68k_op_bra(mut cpu, mut bus, opcode)?,
+        M68kOp.Bsr => m68k_op_bsr(mut cpu, mut bus, opcode)?,
+        M68kOp.Bcc => m68k_op_bcc(mut cpu, mut bus, opcode)?,
+        M68kOp.Moveq => m68k_op_moveq(mut cpu, mut bus, opcode)?,
+        M68kOp.Divu => m68k_op_divu(mut cpu, mut bus, opcode)?,
+        M68kOp.Divs => m68k_op_divs(mut cpu, mut bus, opcode)?,
+        M68kOp.Sbcd => m68k_op_sbcd(mut cpu, mut bus, opcode)?,
+        M68kOp.Or => m68k_op_or(mut cpu, mut bus, opcode)?,
+        M68kOp.Suba => m68k_op_suba(mut cpu, mut bus, opcode)?,
+        M68kOp.Subx => m68k_op_subx(mut cpu, mut bus, opcode)?,
+        M68kOp.Sub => m68k_op_sub(mut cpu, mut bus, opcode)?,
+        M68kOp.Cmpa => m68k_op_cmpa(mut cpu, mut bus, opcode)?,
+        M68kOp.Cmpm => m68k_op_cmpm(mut cpu, mut bus, opcode)?,
+        M68kOp.Cmp => m68k_op_cmp(mut cpu, mut bus, opcode)?,
+        M68kOp.Eor => m68k_op_eor(mut cpu, mut bus, opcode)?,
+        M68kOp.Mulu => m68k_op_mulu(mut cpu, mut bus, opcode)?,
+        M68kOp.Muls => m68k_op_muls(mut cpu, mut bus, opcode)?,
+        M68kOp.Abcd => m68k_op_abcd(mut cpu, mut bus, opcode)?,
+        M68kOp.Exg => m68k_op_exg(mut cpu, mut bus, opcode)?,
+        M68kOp.And => m68k_op_and(mut cpu, mut bus, opcode)?,
+        M68kOp.Adda => m68k_op_adda(mut cpu, mut bus, opcode)?,
+        M68kOp.Addx => m68k_op_addx(mut cpu, mut bus, opcode)?,
+        M68kOp.Add => m68k_op_add(mut cpu, mut bus, opcode)?,
+        M68kOp.AsdMemory => m68k_op_asd_memory(mut cpu, mut bus, opcode)?,
+        M68kOp.LsdMemory => m68k_op_lsd_memory(mut cpu, mut bus, opcode)?,
+        M68kOp.RoxdMemory => m68k_op_roxd_memory(mut cpu, mut bus, opcode)?,
+        M68kOp.RodMemory => m68k_op_rod_memory(mut cpu, mut bus, opcode)?,
+        M68kOp.Asd => m68k_op_asd(mut cpu, mut bus, opcode)?,
+        M68kOp.Lsd => m68k_op_lsd(mut cpu, mut bus, opcode)?,
+        M68kOp.Roxd => m68k_op_roxd(mut cpu, mut bus, opcode)?,
+        M68kOp.Rod => m68k_op_rod(mut cpu, mut bus, opcode)?,
+        M68kOp.LineA => m68k_op_line_a(mut cpu, mut bus, opcode)?,
+        M68kOp.LineF => m68k_op_line_f(mut cpu, mut bus, opcode)?,
+    }
+}
