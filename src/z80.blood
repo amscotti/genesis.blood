@@ -1,0 +1,579 @@
+namespace genesis
+
+priv const Z80_FC: u8 = 0x01
+priv const Z80_FN: u8 = 0x02
+priv const Z80_FPV: u8 = 0x04
+priv const Z80_FX: u8 = 0x08
+priv const Z80_FH: u8 = 0x10
+priv const Z80_FY: u8 = 0x20
+priv const Z80_FZ: u8 = 0x40
+priv const Z80_FS: u8 = 0x80
+
+priv const Z80_HL: u8 = 0
+priv const Z80_IX: u8 = 1
+priv const Z80_IY: u8 = 2
+
+@derive(Copy, Eq, Show)
+priv enum Z80BusKind {
+    Suite
+    Genesis
+    Cpm
+}
+
+@derive(Copy, Eq, Show)
+priv struct Z80Cycle {
+    addr: u16
+    data: u8
+    data_known: bool
+    pins: u8
+}
+
+@derive(Copy, Eq, Show)
+priv struct Z80Port {
+    addr: u16
+    data: u8
+    write: bool
+}
+
+/// Z80 register file, prefix state, and interrupt flip-flops.
+@derive(Copy, Eq, Show)
+priv struct Z80 {
+    a: u8
+    b: u8
+    c: u8
+    d: u8
+    e: u8
+    f: u8
+    h: u8
+    l: u8
+    i: u8
+    r: u8
+    ix: u16
+    iy: u16
+    sp: u16
+    pc: u16
+    wz: u16
+    af_: u16
+    bc_: u16
+    de_: u16
+    hl_: u16
+    iff1: bool
+    iff2: bool
+    im: u8
+    ei: bool
+    p: bool
+    q: u8
+    sq: bool
+    halt: bool
+    irq: bool
+    rprefix: u8
+    prefix: u16
+    data: u8
+    tstates: u64
+    suite: bool
+}
+
+/// Host bus for the Z80. Suite mode is 64 KiB of RAM with logged T-states.
+priv struct Z80Bus {
+    kind: Z80BusKind
+    ram: Vec<u8>
+    log: Vec<Z80Cycle>
+    ports: Vec<Z80Port>
+    port_in: Vec<u8>
+    port_in_at: u64
+    logging: bool
+    last_addr: u16
+    cpm_out: Vec<u8>
+    genesis_zram: Vec<u8>
+    genesis_bank: u32
+    genesis_rom: Vec<u8>
+    genesis_wram: Vec<u8>
+}
+
+priv fn z80_new() -> Z80 {
+    Z80 {
+        a: 0
+        b: 0
+        c: 0
+        d: 0
+        e: 0
+        f: 0
+        h: 0
+        l: 0
+        i: 0
+        r: 0
+        ix: 0
+        iy: 0
+        sp: 0xFFFF
+        pc: 0
+        wz: 0
+        af_: 0
+        bc_: 0
+        de_: 0
+        hl_: 0
+        iff1: false
+        iff2: false
+        im: 0
+        ei: false
+        p: false
+        q: 0
+        sq: false
+        halt: false
+        irq: false
+        rprefix: Z80_HL
+        prefix: 0
+        data: 0
+        tstates: 0
+        suite: false
+    }
+}
+
+priv fn z80_bus_suite(logging: bool) -> Z80Bus {
+    Z80Bus {
+        kind: Z80BusKind.Suite
+        ram: Vec.filled(65_536, 0u8)
+        log: []
+        ports: []
+        port_in: []
+        port_in_at: 0
+        logging
+        last_addr: 0
+        cpm_out: []
+        genesis_zram: []
+        genesis_bank: 0
+        genesis_rom: []
+        genesis_wram: []
+    }
+}
+
+priv fn z80_u8(value: u16) -> u8 {
+    (value & 0xFF).to_u8()
+}
+
+priv fn z80_u16_add(a: u16, b: u16) -> u16 {
+    a.wrapping_add(b)
+}
+
+priv fn z80_u16_sub(a: u16, b: u16) -> u16 {
+    a.wrapping_sub(b)
+}
+
+priv fn z80_inc_r(mut cpu: Z80) {
+    cpu.r = (cpu.r & 0x80) | ((cpu.r.wrapping_add(1)) & 0x7F)
+}
+
+priv fn z80_parity(value: u8) -> bool {
+    let v = value ^ (value >> 4)
+    let w = v ^ (v >> 2)
+    let x = w ^ (w >> 1)
+    (x & 1) == 0
+}
+
+priv fn z80_set_xy(mut cpu: Z80, value: u8) {
+    cpu.f = (cpu.f & ~(Z80_FX | Z80_FY)) | (value & (Z80_FX | Z80_FY))
+}
+
+priv fn z80_set_sz(mut cpu: Z80, value: u8) {
+    let mut_f = cpu.f & ~(Z80_FS | Z80_FZ)
+    let with_s = if (value & 0x80) != 0 {
+        mut_f | Z80_FS
+    } else {
+        mut_f
+    }
+    cpu.f = if value == 0 {
+        with_s | Z80_FZ
+    } else {
+        with_s
+    }
+}
+
+priv fn z80_set_szxy(mut cpu: Z80, value: u8) {
+    z80_set_sz(mut cpu, value)
+    z80_set_xy(mut cpu, value)
+}
+
+priv fn z80_flag(cpu: Z80, mask: u8) -> bool {
+    (cpu.f & mask) != 0
+}
+
+priv fn z80_set_flag(mut cpu: Z80, mask: u8, on: bool) {
+    if on {
+        cpu.f = cpu.f | mask
+    } else {
+        cpu.f = cpu.f & ~mask
+    }
+}
+
+priv fn z80_log(mut bus: Z80Bus, addr: u16, data: u8, data_known: bool, pins: u8) {
+    bus.last_addr = addr
+    if !(bus.logging) {
+        return
+    }
+    bus.log.push(Z80Cycle { addr, data, data_known, pins })
+}
+
+priv fn z80_wait(mut cpu: Z80, mut bus: Z80Bus, count: u32) {
+    for _i in 0..count {
+        z80_log(mut bus, bus.last_addr, 0, false, 0)
+        cpu.tstates += 1
+    }
+}
+
+priv fn z80_mem_read_raw(mut bus: Z80Bus, addr: u16) -> u8 {
+    match bus.kind {
+        Z80BusKind.Suite => bus.ram[addr.to_u64()],
+        Z80BusKind.Cpm => bus.ram[addr.to_u64()],
+        Z80BusKind.Genesis => z80_genesis_read(mut bus, addr),
+    }
+}
+
+priv fn z80_mem_write_raw(mut bus: Z80Bus, addr: u16, value: u8) {
+    match bus.kind {
+        Z80BusKind.Suite => {
+            bus.ram[addr.to_u64()] = value
+        },
+        Z80BusKind.Cpm => {
+            bus.ram[addr.to_u64()] = value
+        },
+        Z80BusKind.Genesis => {
+            z80_genesis_write(mut bus, addr, value)
+        },
+    }
+}
+
+priv fn z80_read(mut cpu: Z80, mut bus: Z80Bus, addr: u16) -> u8 {
+    let value = z80_mem_read_raw(mut bus, addr)
+    z80_log(mut bus, addr, 0, false, 0)
+    z80_log(mut bus, addr, 0, false, 0x05)
+    z80_log(mut bus, addr, value, true, 0)
+    cpu.tstates += 3
+    value
+}
+
+priv fn z80_write(mut cpu: Z80, mut bus: Z80Bus, addr: u16, value: u8) {
+    z80_mem_write_raw(mut bus, addr, value)
+    z80_log(mut bus, addr, 0, false, 0)
+    z80_log(mut bus, addr, value, true, 0x06)
+    z80_log(mut bus, addr, 0, false, 0)
+    cpu.tstates += 3
+}
+
+priv fn z80_in(mut cpu: Z80, mut bus: Z80Bus, addr: u16) -> u8 {
+    let value = match bus.kind {
+        Z80BusKind.Suite => {
+            let got = if bus.port_in_at < bus.port_in.len() {
+                bus.port_in[bus.port_in_at]
+            } else {
+                0xFF
+            }
+            bus.port_in_at += 1
+            got
+        },
+        Z80BusKind.Cpm => 0xFF,
+        Z80BusKind.Genesis => z80_genesis_in(bus, addr),
+    }
+    if bus.logging {
+        bus.ports.push(Z80Port { addr, data: value, write: false })
+    }
+    z80_log(mut bus, addr, 0, false, 0)
+    z80_log(mut bus, addr, 0, false, 0)
+    z80_log(mut bus, addr, 0, false, 0x09)
+    z80_log(mut bus, addr, value, true, 0)
+    cpu.tstates += 4
+    value
+}
+
+priv fn z80_out(mut cpu: Z80, mut bus: Z80Bus, addr: u16, value: u8) {
+    match bus.kind {
+        Z80BusKind.Suite => {},
+        Z80BusKind.Cpm => {},
+        Z80BusKind.Genesis => {
+            z80_genesis_out(bus, addr, value)
+        },
+    }
+    if bus.logging {
+        bus.ports.push(Z80Port { addr, data: value, write: true })
+    }
+    z80_log(mut bus, addr, 0, false, 0)
+    z80_log(mut bus, addr, 0, false, 0)
+    z80_log(mut bus, addr, value, true, 0x0A)
+    z80_log(mut bus, addr, 0, false, 0)
+    cpu.tstates += 4
+}
+
+priv fn z80_operand(mut cpu: Z80, mut bus: Z80Bus) -> u8 {
+    let value = z80_read(mut cpu, mut bus, cpu.pc)
+    cpu.pc = z80_u16_add(cpu.pc, 1)
+    value
+}
+
+priv fn z80_operands(mut cpu: Z80, mut bus: Z80Bus) -> u16 {
+    let lo = z80_operand(mut cpu, mut bus)
+    let hi = z80_operand(mut cpu, mut bus)
+    lo.to_u16() | (hi.to_u16() << 8)
+}
+
+priv fn z80_fetch(mut cpu: Z80, mut bus: Z80Bus, refresh: bool, full: bool) -> u8 {
+    let pc = cpu.pc
+    z80_log(mut bus, pc, 0, false, 0)
+    z80_log(mut bus, pc, 0, false, 0x05)
+    let op = z80_mem_read_raw(mut bus, pc)
+    let ir = if refresh {
+        (cpu.i.to_u16() << 8) | cpu.r.to_u16()
+    } else {
+        pc
+    }
+    z80_log(mut bus, ir, op, true, 0)
+    cpu.tstates += 3
+    if full {
+        z80_log(mut bus, ir, 0, false, 0)
+        cpu.tstates += 1
+    }
+    cpu.pc = z80_u16_add(pc, 1)
+    op
+}
+
+priv fn z80_signed(value: u8) -> u16 {
+    if value >= 0x80 {
+        (value.to_u16()) | 0xFF00
+    } else {
+        value.to_u16()
+    }
+}
+
+priv fn z80_hl(cpu: Z80) -> u16 {
+    (cpu.h.to_u16() << 8) | cpu.l.to_u16()
+}
+
+priv fn z80_bc(cpu: Z80) -> u16 {
+    (cpu.b.to_u16() << 8) | cpu.c.to_u16()
+}
+
+priv fn z80_de(cpu: Z80) -> u16 {
+    (cpu.d.to_u16() << 8) | cpu.e.to_u16()
+}
+
+priv fn z80_af(cpu: Z80) -> u16 {
+    (cpu.a.to_u16() << 8) | cpu.f.to_u16()
+}
+
+priv fn z80_index(cpu: Z80) -> u16 {
+    match cpu.rprefix {
+        Z80_IX => cpu.ix,
+        Z80_IY => cpu.iy,
+        _ => z80_hl(cpu),
+    }
+}
+
+priv fn z80_set_hl_raw(mut cpu: Z80, value: u16) {
+    cpu.h = (value >> 8).to_u8()
+    cpu.l = (value & 0xFF).to_u8()
+}
+
+priv fn z80_set_index(mut cpu: Z80, value: u16) {
+    match cpu.rprefix {
+        Z80_IX => {
+            cpu.ix = value
+        },
+        Z80_IY => {
+            cpu.iy = value
+        },
+        _ => {
+            z80_set_hl_raw(mut cpu, value)
+        },
+    }
+}
+
+priv fn z80_read_r(cpu: Z80, code: u8) -> u8 {
+    match code {
+        0 => cpu.b,
+        1 => cpu.c,
+        2 => cpu.d,
+        3 => cpu.e,
+        4 => {
+            match cpu.rprefix {
+                Z80_IX => (cpu.ix >> 8).to_u8(),
+                Z80_IY => (cpu.iy >> 8).to_u8(),
+                _ => cpu.h,
+            }
+        },
+        5 => {
+            match cpu.rprefix {
+                Z80_IX => (cpu.ix & 0xFF).to_u8(),
+                Z80_IY => (cpu.iy & 0xFF).to_u8(),
+                _ => cpu.l,
+            }
+        },
+        7 => cpu.a,
+        8 => cpu.h,
+        9 => cpu.l,
+        10 => cpu.i,
+        11 => cpu.r,
+        _ => 0,
+    }
+}
+
+priv fn z80_write_r(mut cpu: Z80, code: u8, value: u8) {
+    match code {
+        0 => {
+            cpu.b = value
+        },
+        1 => {
+            cpu.c = value
+        },
+        2 => {
+            cpu.d = value
+        },
+        3 => {
+            cpu.e = value
+        },
+        4 => {
+            match cpu.rprefix {
+                Z80_IX => {
+                    cpu.ix = (value.to_u16() << 8) | (cpu.ix & 0xFF)
+                },
+                Z80_IY => {
+                    cpu.iy = (value.to_u16() << 8) | (cpu.iy & 0xFF)
+                },
+                _ => {
+                    cpu.h = value
+                },
+            }
+        },
+        5 => {
+            match cpu.rprefix {
+                Z80_IX => {
+                    cpu.ix = (cpu.ix & 0xFF00) | value.to_u16()
+                },
+                Z80_IY => {
+                    cpu.iy = (cpu.iy & 0xFF00) | value.to_u16()
+                },
+                _ => {
+                    cpu.l = value
+                },
+            }
+        },
+        7 => {
+            cpu.a = value
+        },
+        8 => {
+            cpu.h = value
+        },
+        9 => {
+            cpu.l = value
+        },
+        10 => {
+            cpu.i = value
+        },
+        11 => {
+            cpu.r = value
+        },
+        _ => {},
+    }
+}
+
+priv fn z80_read_rr(cpu: Z80, code: u8) -> u16 {
+    match code {
+        0 => z80_bc(cpu),
+        1 => z80_de(cpu),
+        2 => z80_index(cpu),
+        3 => cpu.sp,
+        4 => z80_af(cpu),
+        5 => z80_hl(cpu),
+        _ => 0,
+    }
+}
+
+priv fn z80_write_rr(mut cpu: Z80, code: u8, value: u16) {
+    match code {
+        0 => {
+            cpu.b = (value >> 8).to_u8()
+            cpu.c = (value & 0xFF).to_u8()
+        },
+        1 => {
+            cpu.d = (value >> 8).to_u8()
+            cpu.e = (value & 0xFF).to_u8()
+        },
+        2 => {
+            z80_set_index(mut cpu, value)
+        },
+        3 => {
+            cpu.sp = value
+        },
+        4 => {
+            cpu.a = (value >> 8).to_u8()
+            cpu.f = (value & 0xFF).to_u8()
+        },
+        5 => {
+            z80_set_hl_raw(mut cpu, value)
+        },
+        _ => {},
+    }
+}
+
+priv fn z80_displace(mut cpu: Z80, mut bus: Z80Bus, wclocks: u32) -> u16 {
+    if cpu.rprefix == Z80_HL {
+        return z80_hl(cpu)
+    }
+    let d = z80_operand(mut cpu, mut bus)
+    if wclocks != 0 {
+        z80_wait(mut cpu, mut bus, wclocks)
+    }
+    cpu.wz = z80_u16_add(z80_index(cpu), z80_signed(d))
+    cpu.wz
+}
+
+priv fn z80_push(mut cpu: Z80, mut bus: Z80Bus, value: u16) {
+    cpu.sp = z80_u16_sub(cpu.sp, 1)
+    z80_write(mut cpu, mut bus, cpu.sp, (value >> 8).to_u8())
+    cpu.sp = z80_u16_sub(cpu.sp, 1)
+    z80_write(mut cpu, mut bus, cpu.sp, (value & 0xFF).to_u8())
+}
+
+priv fn z80_pop(mut cpu: Z80, mut bus: Z80Bus) -> u16 {
+    let lo = z80_read(mut cpu, mut bus, cpu.sp)
+    cpu.sp = z80_u16_add(cpu.sp, 1)
+    let hi = z80_read(mut cpu, mut bus, cpu.sp)
+    cpu.sp = z80_u16_add(cpu.sp, 1)
+    lo.to_u16() | (hi.to_u16() << 8)
+}
+
+priv fn z80_cond(cpu: Z80, cc: u8) -> bool {
+    match cc {
+        0 => !(z80_flag(cpu, Z80_FZ)),
+        1 => z80_flag(cpu, Z80_FZ),
+        2 => !(z80_flag(cpu, Z80_FC)),
+        3 => z80_flag(cpu, Z80_FC),
+        4 => !(z80_flag(cpu, Z80_FPV)),
+        5 => z80_flag(cpu, Z80_FPV),
+        6 => !(z80_flag(cpu, Z80_FS)),
+        _ => z80_flag(cpu, Z80_FS),
+    }
+}
+
+priv fn z80_set_q(mut cpu: Z80) {
+    if cpu.sq {
+        cpu.q = cpu.f
+    } else {
+        cpu.q = 0
+    }
+}
+
+priv fn z80_reset(mut cpu: Z80) {
+    cpu.a = 0xFF
+    cpu.f = 0xFF
+    cpu.i = 0
+    cpu.r = 0
+    cpu.pc = 0
+    cpu.sp = 0xFFFF
+    cpu.iff1 = false
+    cpu.iff2 = false
+    cpu.im = 0
+    cpu.ei = false
+    cpu.p = false
+    cpu.q = 0
+    cpu.halt = false
+    cpu.ix = 0
+    cpu.iy = 0
+    cpu.wz = 0
+}

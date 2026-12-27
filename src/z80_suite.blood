@@ -1,0 +1,487 @@
+namespace genesis
+
+@derive(Copy, Eq, Show)
+priv enum Z80SuiteError {
+    BadJson
+    Truncated
+}
+
+@derive(Copy, Eq, Show)
+priv struct Z80RamPair {
+    addr: u16
+    value: u8
+}
+
+priv struct Z80SuiteCycle {
+    addr: u16
+    data: u8
+    data_known: bool
+    pins: str
+}
+
+priv struct Z80SuiteState {
+    pc: u16
+    sp: u16
+    a: u8
+    b: u8
+    c: u8
+    d: u8
+    e: u8
+    f: u8
+    h: u8
+    l: u8
+    i: u8
+    r: u8
+    ei: bool
+    wz: u16
+    ix: u16
+    iy: u16
+    af_: u16
+    bc_: u16
+    de_: u16
+    hl_: u16
+    im: u8
+    p: bool
+    q: u8
+    iff1: bool
+    iff2: bool
+    ram: Vec<Z80RamPair>
+}
+
+priv struct Z80SuiteCase {
+    name: str
+    initial: Z80SuiteState
+    final_state: Z80SuiteState
+    cycles: Vec<Z80SuiteCycle>
+    ports: Vec<Z80Port>
+}
+
+priv fn z80_skip_ws(bytes: [u8], at: u64) -> u64 {
+    let i = at
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c != ' ' && c != '\n' && c != '\r' && c != '\t' {
+            break
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn z80_expect(bytes: [u8], at: u64, want: u8) -> u64 fails { Z80SuiteError } {
+    let i = z80_skip_ws(bytes, at)
+    if i >= bytes.len() {
+        fail Z80SuiteError.Truncated
+    }
+    if bytes[i] != want {
+        fail Z80SuiteError.BadJson
+    }
+    i + 1
+}
+
+priv fn z80_parse_u64(bytes: [u8], at: u64) -> (u64, u64) fails { Z80SuiteError } {
+    let i = z80_skip_ws(bytes, at)
+    if i >= bytes.len() {
+        fail Z80SuiteError.Truncated
+    }
+    if bytes[i] < '0' || bytes[i] > '9' {
+        fail Z80SuiteError.BadJson
+    }
+    let value = 0u64
+    let pos = i
+    while pos < bytes.len() && bytes[pos] >= '0' && bytes[pos] <= '9' {
+        value = value * 10 + (bytes[pos] - '0').to_u64()
+        pos += 1
+    }
+    (value, pos)
+}
+
+priv fn z80_parse_str(bytes: [u8], at: u64) -> (str, u64) fails { Z80SuiteError } {
+    let i = z80_expect(bytes, at, '"')?
+    let start = i
+    let pos = i
+    while pos < bytes.len() && bytes[pos] != '"' {
+        pos += 1
+    }
+    if pos >= bytes.len() {
+        fail Z80SuiteError.Truncated
+    }
+    let text = std.text.from_utf8_lossy(bytes[start..pos])
+    (text, pos + 1)
+}
+
+priv fn z80_skip_value(bytes: [u8], at: u64) -> u64 fails { Z80SuiteError } {
+    let i = z80_skip_ws(bytes, at)
+    if i >= bytes.len() {
+        fail Z80SuiteError.Truncated
+    }
+    let c = bytes[i]
+    if c == '"' {
+        let parsed = z80_parse_str(bytes, i)?
+        return parsed.1
+    }
+    if c == '{' || c == '[' {
+        let close = if c == '{' { '}' } else { ']' }
+        let depth = 1u64
+        let pos = i + 1
+        while pos < bytes.len() && depth != 0 {
+            if bytes[pos] == '"' {
+                let parsed = z80_parse_str(bytes, pos)?
+                pos = parsed.1
+                continue
+            }
+            if bytes[pos] == c {
+                depth += 1
+            } else if bytes[pos] == close {
+                depth -= 1
+            }
+            pos += 1
+        }
+        return pos
+    }
+    if c == 'n' {
+        if i + 4 > bytes.len() {
+            fail Z80SuiteError.Truncated
+        }
+        return i + 4
+    }
+    if c == 't' {
+        return i + 4
+    }
+    if c == 'f' {
+        return i + 5
+    }
+    let parsed = z80_parse_u64(bytes, i)?
+    parsed.1
+}
+
+priv fn z80_find_key(bytes: [u8], at: u64, key: str) -> u64 fails { Z80SuiteError } {
+    let i = z80_expect(bytes, at, '{')?
+    let pos = i
+    loop {
+        pos = z80_skip_ws(bytes, pos)
+        if pos >= bytes.len() {
+            fail Z80SuiteError.Truncated
+        }
+        if bytes[pos] == '}' {
+            fail Z80SuiteError.BadJson
+        }
+        let parsed = z80_parse_str(bytes, pos)?
+        pos = z80_expect(bytes, parsed.1, ':')?
+        if parsed.0 == key {
+            break pos
+        }
+        pos = z80_skip_value(bytes, pos)?
+        pos = z80_skip_ws(bytes, pos)
+        if pos < bytes.len() && bytes[pos] == ',' {
+            pos += 1
+        }
+    }
+}
+
+priv fn z80_obj_u64(bytes: [u8], obj: u64, key: str) -> u64 fails { Z80SuiteError } {
+    let at = z80_find_key(bytes, obj, key)?
+    let parsed = z80_parse_u64(bytes, at)?
+    parsed.0
+}
+
+priv fn z80_parse_ram_at(bytes: [u8], at: u64) -> (Vec<Z80RamPair>, u64) fails { Z80SuiteError } {
+    let pos = z80_expect(bytes, at, '[')?
+    let out: Vec<Z80RamPair> = []
+    loop {
+        pos = z80_skip_ws(bytes, pos)
+        if pos >= bytes.len() {
+            fail Z80SuiteError.Truncated
+        }
+        if bytes[pos] == ']' {
+            break (out, pos + 1)
+        }
+        pos = z80_expect(bytes, pos, '[')?
+        let addr = z80_parse_u64(bytes, pos)?
+        pos = z80_expect(bytes, addr.1, ',')?
+        let value = z80_parse_u64(bytes, pos)?
+        pos = z80_expect(bytes, value.1, ']')?
+        out.push(Z80RamPair { addr: addr.0.to_u16(), value: value.0.to_u8() })
+        pos = z80_skip_ws(bytes, pos)
+        if pos < bytes.len() && bytes[pos] == ',' {
+            pos += 1
+        }
+    }
+}
+
+priv fn z80_parse_state_at(bytes: [u8], obj: u64) -> Z80SuiteState fails { Z80SuiteError } {
+    let ram_at = z80_find_key(bytes, obj, "ram")?
+    let ram = z80_parse_ram_at(bytes, ram_at)?
+    Z80SuiteState {
+        pc: z80_obj_u64(bytes, obj, "pc")?.to_u16()
+        sp: z80_obj_u64(bytes, obj, "sp")?.to_u16()
+        a: z80_obj_u64(bytes, obj, "a")?.to_u8()
+        b: z80_obj_u64(bytes, obj, "b")?.to_u8()
+        c: z80_obj_u64(bytes, obj, "c")?.to_u8()
+        d: z80_obj_u64(bytes, obj, "d")?.to_u8()
+        e: z80_obj_u64(bytes, obj, "e")?.to_u8()
+        f: z80_obj_u64(bytes, obj, "f")?.to_u8()
+        h: z80_obj_u64(bytes, obj, "h")?.to_u8()
+        l: z80_obj_u64(bytes, obj, "l")?.to_u8()
+        i: z80_obj_u64(bytes, obj, "i")?.to_u8()
+        r: z80_obj_u64(bytes, obj, "r")?.to_u8()
+        ei: z80_obj_u64(bytes, obj, "ei")? != 0
+        wz: z80_obj_u64(bytes, obj, "wz")?.to_u16()
+        ix: z80_obj_u64(bytes, obj, "ix")?.to_u16()
+        iy: z80_obj_u64(bytes, obj, "iy")?.to_u16()
+        af_: z80_obj_u64(bytes, obj, "af_")?.to_u16()
+        bc_: z80_obj_u64(bytes, obj, "bc_")?.to_u16()
+        de_: z80_obj_u64(bytes, obj, "de_")?.to_u16()
+        hl_: z80_obj_u64(bytes, obj, "hl_")?.to_u16()
+        im: z80_obj_u64(bytes, obj, "im")?.to_u8()
+        p: z80_obj_u64(bytes, obj, "p")? != 0
+        q: z80_obj_u64(bytes, obj, "q")?.to_u8()
+        iff1: z80_obj_u64(bytes, obj, "iff1")? != 0
+        iff2: z80_obj_u64(bytes, obj, "iff2")? != 0
+        ram: ram.0
+    }
+}
+
+priv fn z80_parse_cycles_at(bytes: [u8], at: u64) -> Vec<Z80SuiteCycle> fails { Z80SuiteError } {
+    let pos = z80_expect(bytes, at, '[')?
+    let out: Vec<Z80SuiteCycle> = []
+    loop {
+        pos = z80_skip_ws(bytes, pos)
+        if pos >= bytes.len() {
+            fail Z80SuiteError.Truncated
+        }
+        if bytes[pos] == ']' {
+            break out
+        }
+        pos = z80_expect(bytes, pos, '[')?
+        let addr = z80_parse_u64(bytes, pos)?
+        pos = z80_expect(bytes, addr.1, ',')?
+        pos = z80_skip_ws(bytes, pos)
+        let data_known = true
+        let data = 0u8
+        if pos + 4 <= bytes.len() && bytes[pos] == 'n' {
+            data_known = false
+            pos += 4
+        } else {
+            let parsed = z80_parse_u64(bytes, pos)?
+            data = parsed.0.to_u8()
+            pos = parsed.1
+        }
+        pos = z80_expect(bytes, pos, ',')?
+        let pins = z80_parse_str(bytes, pos)?
+        pos = z80_expect(bytes, pins.1, ']')?
+        out.push(Z80SuiteCycle { addr: addr.0.to_u16(), data, data_known, pins: pins.0 })
+        pos = z80_skip_ws(bytes, pos)
+        if pos < bytes.len() && bytes[pos] == ',' {
+            pos += 1
+        }
+    }
+}
+
+priv fn z80_parse_ports_obj(bytes: [u8], obj: u64) -> Vec<Z80Port> fails { Z80SuiteError } {
+    let found = try {
+        z80_find_key(bytes, obj, "ports")?
+    } catch {
+        Z80SuiteError.BadJson => {
+            return []
+        },
+        Z80SuiteError.Truncated => {
+            fail Z80SuiteError.Truncated
+        },
+    }
+    let pos = z80_expect(bytes, found, '[')?
+    let out: Vec<Z80Port> = []
+    loop {
+        pos = z80_skip_ws(bytes, pos)
+        if pos >= bytes.len() {
+            fail Z80SuiteError.Truncated
+        }
+        if bytes[pos] == ']' {
+            break out
+        }
+        pos = z80_expect(bytes, pos, '[')?
+        let addr = z80_parse_u64(bytes, pos)?
+        pos = z80_expect(bytes, addr.1, ',')?
+        let data = z80_parse_u64(bytes, pos)?
+        pos = z80_expect(bytes, data.1, ',')?
+        let dir = z80_parse_str(bytes, pos)?
+        pos = z80_expect(bytes, dir.1, ']')?
+        out.push(Z80Port { addr: addr.0.to_u16(), data: data.0.to_u8(), write: dir.0 == "w" })
+        pos = z80_skip_ws(bytes, pos)
+        if pos < bytes.len() && bytes[pos] == ',' {
+            pos += 1
+        }
+    }
+}
+
+priv fn z80_parse_case_at(bytes: [u8], obj: u64) -> Z80SuiteCase fails { Z80SuiteError } {
+    let name_at = z80_find_key(bytes, obj, "name")?
+    let name = z80_parse_str(bytes, name_at)?
+    let initial_at = z80_find_key(bytes, obj, "initial")?
+    let final_at = z80_find_key(bytes, obj, "final")?
+    let cycles_at = z80_find_key(bytes, obj, "cycles")?
+    Z80SuiteCase {
+        name: name.0
+        initial: z80_parse_state_at(bytes, initial_at)?
+        final_state: z80_parse_state_at(bytes, final_at)?
+        cycles: z80_parse_cycles_at(bytes, cycles_at)?
+        ports: z80_parse_ports_obj(bytes, obj)?
+    }
+}
+
+priv fn z80_pins_of(cycle: Z80Cycle) -> str {
+    let r = if (cycle.pins & 0x01) != 0 { "r" } else { "-" }
+    let w = if (cycle.pins & 0x02) != 0 { "w" } else { "-" }
+    let m = if (cycle.pins & 0x04) != 0 { "m" } else { "-" }
+    let i = if (cycle.pins & 0x08) != 0 { "i" } else { "-" }
+    "$r$w$m$i"
+}
+
+priv fn z80_load_state(mut cpu: Z80, mut bus: Z80Bus, state: Z80SuiteState) {
+    for elem in mut bus.ram {
+        elem = 0
+    }
+    cpu.pc = state.pc
+    cpu.sp = state.sp
+    cpu.a = state.a
+    cpu.b = state.b
+    cpu.c = state.c
+    cpu.d = state.d
+    cpu.e = state.e
+    cpu.f = state.f
+    cpu.h = state.h
+    cpu.l = state.l
+    cpu.i = state.i
+    cpu.r = state.r
+    cpu.ei = false
+    cpu.wz = state.wz
+    cpu.ix = state.ix
+    cpu.iy = state.iy
+    cpu.af_ = state.af_
+    cpu.bc_ = state.bc_
+    cpu.de_ = state.de_
+    cpu.hl_ = state.hl_
+    cpu.im = state.im
+    cpu.p = false
+    cpu.q = state.q
+    cpu.iff1 = state.iff1
+    cpu.iff2 = state.iff2
+    cpu.halt = false
+    cpu.irq = false
+    cpu.tstates = 0
+    cpu.suite = true
+    for i in 0..state.ram.len() {
+        bus.ram[state.ram[i].addr.to_u64()] = state.ram[i].value
+    }
+}
+
+priv fn z80_state_match(cpu: Z80, bus: Z80Bus, state: Z80SuiteState) -> bool {
+    if cpu.a != state.a || cpu.b != state.b || cpu.c != state.c || cpu.d != state.d || cpu.e != state.e {
+        return false
+    }
+    if cpu.f != state.f || cpu.h != state.h || cpu.l != state.l || cpu.i != state.i || cpu.r != state.r {
+        return false
+    }
+    if cpu.pc != state.pc || cpu.sp != state.sp || cpu.wz != state.wz || cpu.ix != state.ix || cpu.iy != state.iy {
+        return false
+    }
+    if cpu.af_ != state.af_ || cpu.bc_ != state.bc_ || cpu.de_ != state.de_ || cpu.hl_ != state.hl_ {
+        return false
+    }
+    if cpu.im != state.im || cpu.ei != state.ei || cpu.p != state.p || cpu.q != state.q {
+        return false
+    }
+    if cpu.iff1 != state.iff1 || cpu.iff2 != state.iff2 {
+        return false
+    }
+    for i in 0..state.ram.len() {
+        if bus.ram[state.ram[i].addr.to_u64()] != state.ram[i].value {
+            return false
+        }
+    }
+    true
+}
+
+priv fn z80_cycles_match(bus: Z80Bus, cycles: Vec<Z80SuiteCycle>) -> bool {
+    if bus.log.len() != cycles.len() {
+        return false
+    }
+    for i in 0..cycles.len() {
+        let got = bus.log[i]
+        let want = cycles[i]
+        if got.addr != want.addr {
+            return false
+        }
+        if z80_pins_of(got) != want.pins {
+            return false
+        }
+        if want.data_known && (!(got.data_known) || got.data != want.data) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn z80_ports_match(bus: Z80Bus, ports: Vec<Z80Port>) -> bool {
+    if bus.ports.len() != ports.len() {
+        return false
+    }
+    for i in 0..ports.len() {
+        let got = bus.ports[i]
+        let want = ports[i]
+        if got.addr != want.addr || got.data != want.data || got.write != want.write {
+            return false
+        }
+    }
+    true
+}
+
+priv fn run_z80_suite_bytes(bytes: [u8]) -> SuiteScore fails { Z80SuiteError } {
+    let pos = z80_expect(bytes, 0, '[')?
+    let passed = 0u32
+    let failed = 0u32
+    let total = 0u32
+    let first_fail = ""
+    loop {
+        pos = z80_skip_ws(bytes, pos)
+        if pos >= bytes.len() {
+            fail Z80SuiteError.Truncated
+        }
+        if bytes[pos] == ']' {
+            break
+        }
+        let case = z80_parse_case_at(bytes, pos)?
+        pos = z80_skip_value(bytes, pos)?
+        pos = z80_skip_ws(bytes, pos)
+        if pos < bytes.len() && bytes[pos] == ',' {
+            pos += 1
+        }
+        total += 1
+        let cpu = z80_new()
+        let bus = z80_bus_suite(true)
+        z80_load_state(mut cpu, mut bus, case.initial)
+        bus.port_in.clear()
+        for i in 0..case.ports.len() {
+            if !(case.ports[i].write) {
+                bus.port_in.push(case.ports[i].data)
+            }
+        }
+        bus.log.clear()
+        bus.ports.clear()
+        z80_step(mut cpu, mut bus)
+        if z80_state_match(cpu, bus, case.final_state) && z80_cycles_match(bus, case.cycles) && z80_ports_match(bus, case.ports) {
+            passed += 1
+        } else {
+            failed += 1
+            if first_fail.is_empty() {
+                first_fail = case.name.clone()
+            }
+        }
+    }
+    SuiteScore { passed, failed, total, first_fail }
+}
+
+priv fn run_z80_suite_path(path: str) -> SuiteScore needs { std.sys.Fs } fails { Z80SuiteError, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    run_z80_suite_bytes(bytes.view_of())?
+}

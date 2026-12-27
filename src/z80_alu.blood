@@ -1,0 +1,375 @@
+namespace genesis
+
+priv fn z80_add8(mut cpu: Z80, value: u8, carry_in: u8) {
+    let a = cpu.a
+    let sum = a.to_u16() + value.to_u16() + carry_in.to_u16()
+    let result = z80_u8(sum)
+    let mut_f = 0u8
+    let with_s = if (result & 0x80) != 0 { mut_f | Z80_FS } else { mut_f }
+    let with_z = if result == 0 { with_s | Z80_FZ } else { with_s }
+    let with_h = if ((a ^ value ^ result) & 0x10) != 0 { with_z | Z80_FH } else { with_z }
+    let with_xy = with_h | (result & (Z80_FX | Z80_FY))
+    let with_pv = if ((a ^ value ^ 0x80) & (a ^ result) & 0x80) != 0 { with_xy | Z80_FPV } else { with_xy }
+    cpu.f = if sum > 0xFF { with_pv | Z80_FC } else { with_pv }
+    cpu.a = result
+}
+
+priv fn z80_sub8(mut cpu: Z80, value: u8, carry_in: u8, store: bool) {
+    let a = cpu.a
+    let diff = a.to_u16().wrapping_sub(value.to_u16()).wrapping_sub(carry_in.to_u16())
+    let result = z80_u8(diff)
+    let mut_f = Z80_FN
+    let with_s = if (result & 0x80) != 0 { mut_f | Z80_FS } else { mut_f }
+    let with_z = if result == 0 { with_s | Z80_FZ } else { with_s }
+    let with_h = if ((a ^ value ^ result) & 0x10) != 0 { with_z | Z80_FH } else { with_z }
+    let xy_src = if store { result } else { value }
+    let with_xy = with_h | (xy_src & (Z80_FX | Z80_FY))
+    let with_pv = if ((a ^ value) & (a ^ result) & 0x80) != 0 { with_xy | Z80_FPV } else { with_xy }
+    cpu.f = if (diff & 0x100) != 0 { with_pv | Z80_FC } else { with_pv }
+    if store {
+        cpu.a = result
+    }
+}
+
+priv fn z80_and8(mut cpu: Z80, value: u8) {
+    cpu.a = cpu.a & value
+    let result = cpu.a
+    let mut_f = Z80_FH
+    let with_sz = {
+        let s = if (result & 0x80) != 0 { mut_f | Z80_FS } else { mut_f }
+        if result == 0 { s | Z80_FZ } else { s }
+    }
+    let with_xy = with_sz | (result & (Z80_FX | Z80_FY))
+    cpu.f = if z80_parity(result) { with_xy | Z80_FPV } else { with_xy }
+}
+
+priv fn z80_or8(mut cpu: Z80, value: u8) {
+    cpu.a = cpu.a | value
+    let result = cpu.a
+    let mut_f = 0u8
+    let with_sz = {
+        let s = if (result & 0x80) != 0 { mut_f | Z80_FS } else { mut_f }
+        if result == 0 { s | Z80_FZ } else { s }
+    }
+    let with_xy = with_sz | (result & (Z80_FX | Z80_FY))
+    cpu.f = if z80_parity(result) { with_xy | Z80_FPV } else { with_xy }
+}
+
+priv fn z80_xor8(mut cpu: Z80, value: u8) {
+    cpu.a = cpu.a ^ value
+    let result = cpu.a
+    let mut_f = 0u8
+    let with_sz = {
+        let s = if (result & 0x80) != 0 { mut_f | Z80_FS } else { mut_f }
+        if result == 0 { s | Z80_FZ } else { s }
+    }
+    let with_xy = with_sz | (result & (Z80_FX | Z80_FY))
+    cpu.f = if z80_parity(result) { with_xy | Z80_FPV } else { with_xy }
+}
+
+priv fn z80_alu(mut cpu: Z80, op: u8, value: u8) {
+    let carry = if z80_flag(cpu, Z80_FC) { 1u8 } else { 0u8 }
+    match op {
+        0 => {
+            z80_add8(mut cpu, value, 0)
+        },
+        1 => {
+            z80_add8(mut cpu, value, carry)
+        },
+        2 => {
+            z80_sub8(mut cpu, value, 0, true)
+        },
+        3 => {
+            z80_sub8(mut cpu, value, carry, true)
+        },
+        4 => {
+            z80_and8(mut cpu, value)
+        },
+        5 => {
+            z80_xor8(mut cpu, value)
+        },
+        6 => {
+            z80_or8(mut cpu, value)
+        },
+        _ => {
+            z80_sub8(mut cpu, value, 0, false)
+        },
+    }
+}
+
+priv fn z80_inc8(mut cpu: Z80, value: u8) -> u8 {
+    let result = value.wrapping_add(1)
+    let carry = cpu.f & Z80_FC
+    let mut_f = carry
+    let with_s = if (result & 0x80) != 0 { mut_f | Z80_FS } else { mut_f }
+    let with_z = if result == 0 { with_s | Z80_FZ } else { with_s }
+    let with_h = if (result & 0x0F) == 0 { with_z | Z80_FH } else { with_z }
+    let with_xy = with_h | (result & (Z80_FX | Z80_FY))
+    cpu.f = if value == 0x7F { with_xy | Z80_FPV } else { with_xy }
+    result
+}
+
+priv fn z80_dec8(mut cpu: Z80, value: u8) -> u8 {
+    let result = value.wrapping_sub(1)
+    let carry = cpu.f & Z80_FC
+    let mut_f = carry | Z80_FN
+    let with_s = if (result & 0x80) != 0 { mut_f | Z80_FS } else { mut_f }
+    let with_z = if result == 0 { with_s | Z80_FZ } else { with_s }
+    let with_h = if (result & 0x0F) == 0x0F { with_z | Z80_FH } else { with_z }
+    let with_xy = with_h | (result & (Z80_FX | Z80_FY))
+    cpu.f = if value == 0x80 { with_xy | Z80_FPV } else { with_xy }
+    result
+}
+
+priv fn z80_add16(mut cpu: Z80, mut bus: Z80Bus, right: u16) {
+    cpu.wz = z80_u16_add(z80_index(cpu), 1)
+    let saved_s = cpu.f & Z80_FS
+    let saved_z = cpu.f & Z80_FZ
+    let saved_pv = cpu.f & Z80_FPV
+    z80_wait(mut cpu, mut bus, 4)
+    let lo_src = z80_read_r(cpu, 5)
+    let lo = z80_add_bytes(lo_src, (right & 0xFF).to_u8(), 0)
+    cpu.f = lo.1
+    z80_wait(mut cpu, mut bus, 3)
+    let hi_src = z80_read_r(cpu, 4)
+    let hi = z80_add_bytes(hi_src, (right >> 8).to_u8(), if z80_flag(cpu, Z80_FC) { 1 } else { 0 })
+    cpu.f = (hi.1 & ~(Z80_FS | Z80_FZ | Z80_FPV)) | saved_s | saved_z | saved_pv
+    z80_write_r(mut cpu, 5, lo.0)
+    z80_write_r(mut cpu, 4, hi.0)
+}
+
+priv fn z80_adc16(mut cpu: Z80, mut bus: Z80Bus, right: u16) {
+    cpu.wz = z80_u16_add(z80_hl(cpu), 1)
+    z80_wait(mut cpu, mut bus, 4)
+    let lo = z80_add_bytes(cpu.l, (right & 0xFF).to_u8(), if z80_flag(cpu, Z80_FC) { 1 } else { 0 })
+    cpu.f = lo.1
+    z80_wait(mut cpu, mut bus, 3)
+    let hi = z80_add_bytes(cpu.h, (right >> 8).to_u8(), if z80_flag(cpu, Z80_FC) { 1 } else { 0 })
+    cpu.f = hi.1
+    cpu.l = lo.0
+    cpu.h = hi.0
+    z80_set_flag(mut cpu, Z80_FZ, z80_hl(cpu) == 0)
+}
+
+priv fn z80_sbc16(mut cpu: Z80, mut bus: Z80Bus, right: u16) {
+    cpu.wz = z80_u16_add(z80_hl(cpu), 1)
+    z80_wait(mut cpu, mut bus, 4)
+    let lo = z80_sub_bytes(cpu.l, (right & 0xFF).to_u8(), if z80_flag(cpu, Z80_FC) { 1 } else { 0 })
+    cpu.f = lo.1
+    z80_wait(mut cpu, mut bus, 3)
+    let hi = z80_sub_bytes(cpu.h, (right >> 8).to_u8(), if z80_flag(cpu, Z80_FC) { 1 } else { 0 })
+    cpu.f = hi.1
+    cpu.l = lo.0
+    cpu.h = hi.0
+    z80_set_flag(mut cpu, Z80_FZ, z80_hl(cpu) == 0)
+}
+
+priv fn z80_add_bytes(a: u8, value: u8, carry_in: u8) -> (u8, u8) {
+    let sum = a.to_u16() + value.to_u16() + carry_in.to_u16()
+    let result = z80_u8(sum)
+    let mut_f = 0u8
+    let with_s = if (result & 0x80) != 0 { mut_f | Z80_FS } else { mut_f }
+    let with_z = if result == 0 { with_s | Z80_FZ } else { with_s }
+    let with_h = if ((a ^ value ^ result) & 0x10) != 0 { with_z | Z80_FH } else { with_z }
+    let with_xy = with_h | (result & (Z80_FX | Z80_FY))
+    let with_pv = if ((a ^ value ^ 0x80) & (a ^ result) & 0x80) != 0 { with_xy | Z80_FPV } else { with_xy }
+    let flags = if sum > 0xFF { with_pv | Z80_FC } else { with_pv }
+    (result, flags)
+}
+
+priv fn z80_sub_bytes(a: u8, value: u8, carry_in: u8) -> (u8, u8) {
+    let diff = a.to_u16().wrapping_sub(value.to_u16()).wrapping_sub(carry_in.to_u16())
+    let result = z80_u8(diff)
+    let mut_f = Z80_FN
+    let with_s = if (result & 0x80) != 0 { mut_f | Z80_FS } else { mut_f }
+    let with_z = if result == 0 { with_s | Z80_FZ } else { with_s }
+    let with_h = if ((a ^ value ^ result) & 0x10) != 0 { with_z | Z80_FH } else { with_z }
+    let with_xy = with_h | (result & (Z80_FX | Z80_FY))
+    let with_pv = if ((a ^ value) & (a ^ result) & 0x80) != 0 { with_xy | Z80_FPV } else { with_xy }
+    let flags = if (diff & 0x100) != 0 { with_pv | Z80_FC } else { with_pv }
+    (result, flags)
+}
+
+priv fn z80_daa(mut cpu: Z80) {
+    let old = cpu.a
+    if z80_flag(cpu, Z80_FC) || cpu.a > 0x99 {
+        if z80_flag(cpu, Z80_FN) {
+            cpu.a = cpu.a.wrapping_sub(0x60)
+        } else {
+            cpu.a = cpu.a.wrapping_add(0x60)
+        }
+        z80_set_flag(mut cpu, Z80_FC, true)
+    }
+    if z80_flag(cpu, Z80_FH) || (cpu.a & 0x0F) > 0x09 {
+        if z80_flag(cpu, Z80_FN) {
+            cpu.a = cpu.a.wrapping_sub(0x06)
+        } else {
+            cpu.a = cpu.a.wrapping_add(0x06)
+        }
+    }
+    let result = cpu.a
+    let keep_n = cpu.f & Z80_FN
+    let keep_c = cpu.f & Z80_FC
+    let mut_f = keep_n | keep_c
+    let with_s = if (result & 0x80) != 0 { mut_f | Z80_FS } else { mut_f }
+    let with_z = if result == 0 { with_s | Z80_FZ } else { with_s }
+    let with_xy = with_z | (result & (Z80_FX | Z80_FY))
+    let with_pv = if z80_parity(result) { with_xy | Z80_FPV } else { with_xy }
+    cpu.f = if ((result ^ old) & 0x10) != 0 { with_pv | Z80_FH } else { with_pv }
+}
+
+priv fn z80_rlc(mut cpu: Z80, value: u8) -> u8 {
+    let c = (value >> 7) & 1
+    let result = (value << 1) | c
+    z80_rot_flags(mut cpu, result, c != 0)
+    result
+}
+
+priv fn z80_rrc(mut cpu: Z80, value: u8) -> u8 {
+    let c = value & 1
+    let result = (value >> 1) | (c << 7)
+    z80_rot_flags(mut cpu, result, c != 0)
+    result
+}
+
+priv fn z80_rl(mut cpu: Z80, value: u8) -> u8 {
+    let old_c = if z80_flag(cpu, Z80_FC) { 1u8 } else { 0u8 }
+    let c = (value >> 7) & 1
+    let result = (value << 1) | old_c
+    z80_rot_flags(mut cpu, result, c != 0)
+    result
+}
+
+priv fn z80_rr(mut cpu: Z80, value: u8) -> u8 {
+    let old_c = if z80_flag(cpu, Z80_FC) { 0x80u8 } else { 0u8 }
+    let c = value & 1
+    let result = (value >> 1) | old_c
+    z80_rot_flags(mut cpu, result, c != 0)
+    result
+}
+
+priv fn z80_sla(mut cpu: Z80, value: u8) -> u8 {
+    let c = (value >> 7) & 1
+    let result = value << 1
+    z80_rot_flags(mut cpu, result, c != 0)
+    result
+}
+
+priv fn z80_sra(mut cpu: Z80, value: u8) -> u8 {
+    let c = value & 1
+    let result = (value >> 1) | (value & 0x80)
+    z80_rot_flags(mut cpu, result, c != 0)
+    result
+}
+
+priv fn z80_sll(mut cpu: Z80, value: u8) -> u8 {
+    let c = (value >> 7) & 1
+    let result = (value << 1) | 1
+    z80_rot_flags(mut cpu, result, c != 0)
+    result
+}
+
+priv fn z80_srl(mut cpu: Z80, value: u8) -> u8 {
+    let c = value & 1
+    let result = value >> 1
+    z80_rot_flags(mut cpu, result, c != 0)
+    result
+}
+
+priv fn z80_rot_flags(mut cpu: Z80, result: u8, carry: bool) {
+    let mut_f = 0u8
+    let with_s = if (result & 0x80) != 0 { mut_f | Z80_FS } else { mut_f }
+    let with_z = if result == 0 { with_s | Z80_FZ } else { with_s }
+    let with_xy = with_z | (result & (Z80_FX | Z80_FY))
+    let with_pv = if z80_parity(result) { with_xy | Z80_FPV } else { with_xy }
+    cpu.f = if carry { with_pv | Z80_FC } else { with_pv }
+}
+
+priv fn z80_rlca(mut cpu: Z80) {
+    let c = (cpu.a >> 7) & 1
+    cpu.a = (cpu.a << 1) | c
+    let keep = cpu.f & (Z80_FS | Z80_FZ | Z80_FPV)
+    let xy = cpu.a & (Z80_FX | Z80_FY)
+    cpu.f = if c != 0 { keep | xy | Z80_FC } else { keep | xy }
+}
+
+priv fn z80_rrca(mut cpu: Z80) {
+    let c = cpu.a & 1
+    cpu.a = (cpu.a >> 1) | (c << 7)
+    let keep = cpu.f & (Z80_FS | Z80_FZ | Z80_FPV)
+    let xy = cpu.a & (Z80_FX | Z80_FY)
+    cpu.f = if c != 0 { keep | xy | Z80_FC } else { keep | xy }
+}
+
+priv fn z80_rla(mut cpu: Z80) {
+    let old_c = if z80_flag(cpu, Z80_FC) { 1u8 } else { 0u8 }
+    let c = (cpu.a >> 7) & 1
+    cpu.a = (cpu.a << 1) | old_c
+    let keep = cpu.f & (Z80_FS | Z80_FZ | Z80_FPV)
+    let xy = cpu.a & (Z80_FX | Z80_FY)
+    cpu.f = if c != 0 { keep | xy | Z80_FC } else { keep | xy }
+}
+
+priv fn z80_rra(mut cpu: Z80) {
+    let old_c = if z80_flag(cpu, Z80_FC) { 0x80u8 } else { 0u8 }
+    let c = cpu.a & 1
+    cpu.a = (cpu.a >> 1) | old_c
+    let keep = cpu.f & (Z80_FS | Z80_FZ | Z80_FPV)
+    let xy = cpu.a & (Z80_FX | Z80_FY)
+    cpu.f = if c != 0 { keep | xy | Z80_FC } else { keep | xy }
+}
+
+priv fn z80_bit(mut cpu: Z80, bit: u8, value: u8, xy_from: u8) {
+    let mask = 1u8 << bit
+    let result = value & mask
+    let keep = cpu.f & Z80_FC
+    let mut_f = keep | Z80_FH
+    let with_z = if result == 0 { mut_f | Z80_FZ | Z80_FPV } else { mut_f }
+    let with_s = if bit == 7 && result != 0 { with_z | Z80_FS } else { with_z }
+    cpu.f = with_s | (xy_from & (Z80_FX | Z80_FY))
+}
+
+priv fn z80_res(bit: u8, value: u8) -> u8 {
+    value & ~(1u8 << bit)
+}
+
+priv fn z80_setbit(bit: u8, value: u8) -> u8 {
+    value | (1u8 << bit)
+}
+
+priv fn z80_scf(mut cpu: Z80) {
+    if cpu.q != 0 && cpu.prefix != 0xDD && cpu.prefix != 0xFD {
+        z80_set_flag(mut cpu, Z80_FX, false)
+        z80_set_flag(mut cpu, Z80_FY, false)
+    }
+    z80_set_flag(mut cpu, Z80_FC, true)
+    z80_set_flag(mut cpu, Z80_FN, false)
+    z80_set_flag(mut cpu, Z80_FH, false)
+    let xy = cpu.f | cpu.a
+    z80_set_xy(mut cpu, xy)
+}
+
+priv fn z80_ccf(mut cpu: Z80) {
+    if cpu.q != 0 && cpu.prefix != 0xDD && cpu.prefix != 0xFD {
+        z80_set_flag(mut cpu, Z80_FX, false)
+        z80_set_flag(mut cpu, Z80_FY, false)
+    }
+    let old_c = z80_flag(cpu, Z80_FC)
+    z80_set_flag(mut cpu, Z80_FH, old_c)
+    z80_set_flag(mut cpu, Z80_FC, !(old_c))
+    z80_set_flag(mut cpu, Z80_FN, false)
+    let xy = cpu.f | cpu.a
+    z80_set_xy(mut cpu, xy)
+}
+
+priv fn z80_cpl(mut cpu: Z80) {
+    cpu.a = ~cpu.a
+    let keep = cpu.f & (Z80_FS | Z80_FZ | Z80_FPV | Z80_FC)
+    cpu.f = keep | Z80_FH | Z80_FN | (cpu.a & (Z80_FX | Z80_FY))
+}
+
+priv fn z80_neg(mut cpu: Z80) {
+    let value = cpu.a
+    cpu.a = 0
+    z80_sub8(mut cpu, value, 0, true)
+}

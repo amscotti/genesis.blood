@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tiered conformance runner and Phase 2 scoreboard writer."""
+"""Tiered conformance runner and Phase 3 scoreboard writer."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from pngutil import pixel_diff
 MANIFEST = ROOT / "conformance" / "manifest.toml"
 REPORTS = ROOT / "conformance" / "reports"
 GENESIS = ROOT / "build" / "genesis"
-PHASE = 2
+PHASE = 3
 
 
 def load_manifest() -> dict:
@@ -174,11 +174,28 @@ def parse_suite_score(text: str) -> dict | None:
     return None
 
 
+def parse_zex_score(text: str) -> dict | None:
+    for line in reversed(text.splitlines()):
+        parts = line.split()
+        if len(parts) == 5 and parts[0] == "zex" and parts[1] == "groups_ok" and parts[3] == "groups_fail":
+            return {
+                "groups_ok": int(parts[2]),
+                "groups_fail": int(parts[4]),
+            }
+    return None
+
+
 def genesis_scoreboard(manifest: dict) -> dict:
     results = []
     passing = 0
     verified_m68000_passed = 0
     verified_m68000_total = 0
+    verified_z80_passed = 0
+    verified_z80_total = 0
+    verified_z80_cases_passed = 0
+    verified_z80_cases_total = 0
+    zex_passed = 0
+    zex_total = 0
     exception_reports = []
     for case in rom_cases(manifest):
         proc = run_genesis(case["path"])
@@ -253,26 +270,89 @@ def genesis_scoreboard(manifest: dict) -> dict:
             )
             print(f"genesis {case['id']}: {status} {message}")
             continue
+        if case["suite"] == "z80":
+            proc = subprocess.run(
+                [str(GENESIS), "--z80-suite", str(case["path"])],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            message = ((proc.stdout or "") + (proc.stderr or "")).strip()
+            score = parse_suite_score(proc.stdout or "")
+            complete = (
+                proc.returncode == 0
+                and score is not None
+                and score["failed"] == 0
+                and score["passed"] == score["total"]
+                and score["total"] == 1000
+            )
+            verified_z80_total += 1
+            if score is not None:
+                verified_z80_cases_passed += score["passed"]
+                verified_z80_cases_total += score["total"]
+            if complete:
+                status = "pass"
+                passing += 1
+                verified_z80_passed += 1
+            else:
+                status = "fail"
+            results.append(
+                {
+                    "id": case["id"],
+                    "kind": "cpu",
+                    "suite": "z80",
+                    "tier": case["tier"],
+                    "protocol": case["protocol"],
+                    "status": status,
+                    "exception": False,
+                    "genesis_exit": proc.returncode,
+                    "message": message,
+                    "passed": None if score is None else score["passed"],
+                    "failed": None if score is None else score["failed"],
+                    "total": None if score is None else score["total"],
+                }
+            )
+            if verified_z80_total % 200 == 0 or not complete:
+                print(f"genesis {case['id']}: {status} {message.splitlines()[-1] if message else ''}")
+            continue
         proc = subprocess.run(
-            [str(GENESIS), "--headless", str(case["path"])],
+            [str(GENESIS), "--zex", str(case["path"])],
             check=False,
             capture_output=True,
             text=True,
         )
-        message = (proc.stderr or proc.stdout).strip()
+        message = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        zex_score = parse_zex_score(proc.stdout or "")
+        complete = (
+            proc.returncode == 0
+            and zex_score is not None
+            and zex_score["groups_fail"] == 0
+            and zex_score["groups_ok"] > 0
+            and "ERROR" not in (proc.stdout or "")
+        )
+        zex_total += 1
+        if complete:
+            status = "pass"
+            passing += 1
+            zex_passed += 1
+        else:
+            status = "fail"
         results.append(
             {
                 "id": case["id"],
                 "kind": "cpu",
-                "suite": case["suite"],
+                "suite": "zexall",
                 "tier": case["tier"],
                 "protocol": case["protocol"],
-                "status": "fail",
+                "status": status,
                 "exception": False,
                 "genesis_exit": proc.returncode,
-                "message": message,
+                "message": message.splitlines()[-1] if message else "",
+                "groups_ok": None if zex_score is None else zex_score["groups_ok"],
+                "groups_fail": None if zex_score is None else zex_score["groups_fail"],
             }
         )
+        print(f"genesis {case['id']}: {status} {message.splitlines()[-1] if message else ''}")
     return {
         "engine": "genesis",
         "phase": PHASE,
@@ -280,6 +360,12 @@ def genesis_scoreboard(manifest: dict) -> dict:
         "total": len(results),
         "verified_m68000_passed": verified_m68000_passed,
         "verified_m68000_total": verified_m68000_total,
+        "verified_z80_passed": verified_z80_passed,
+        "verified_z80_total": verified_z80_total,
+        "verified_z80_cases_passed": verified_z80_cases_passed,
+        "verified_z80_cases_total": verified_z80_cases_total,
+        "zex_passed": zex_passed,
+        "zex_total": zex_total,
         "exceptions": exception_reports,
         "cases": results,
     }
@@ -295,6 +381,12 @@ def write_reports(scoreboard: dict, oracle_summary: dict | None) -> None:
         "total": scoreboard["total"],
         "verified_m68000_passed": scoreboard.get("verified_m68000_passed"),
         "verified_m68000_total": scoreboard.get("verified_m68000_total"),
+        "verified_z80_passed": scoreboard.get("verified_z80_passed"),
+        "verified_z80_total": scoreboard.get("verified_z80_total"),
+        "verified_z80_cases_passed": scoreboard.get("verified_z80_cases_passed"),
+        "verified_z80_cases_total": scoreboard.get("verified_z80_cases_total"),
+        "zex_passed": scoreboard.get("zex_passed"),
+        "zex_total": scoreboard.get("zex_total"),
         "exceptions": scoreboard.get("exceptions"),
         "oracle": oracle_summary,
         "cases": scoreboard["cases"],
@@ -304,14 +396,17 @@ def write_reports(scoreboard: dict, oracle_summary: dict | None) -> None:
     lines = [
         f"# Phase {PHASE} scoreboard",
         "",
-        "Phase 2 implements the Motorola 68000. Each verified `SingleStepTests/m68000`",
-        "file must pass 2500/2500 on registers, RAM, prefetch, clocks, and bus cycles.",
-        "`TAS` and `TRAPV` are documented upstream suite exceptions: they are executed",
-        "and reported separately. Z80 suites and hardware ROM framebuffers remain",
-        "unimplemented until later phases.",
+        "Phase 3 implements the Z80 coprocessor and 68000/Z80 bus arbitration.",
+        "Each `SingleStepTests/z80` file must pass 1000/1000 on registers, RAM, and",
+        "per-cycle bus traces. `zexdoc.com` and `zexall.com` must report OK for every",
+        "instruction group. Earlier `SingleStepTests/m68000` gates still apply.",
+        "Hardware ROM framebuffers remain unimplemented until the VDP phase.",
         "",
         f"- Passing conformance cases: **{scoreboard['passing']}** / {scoreboard['total']}",
         f"- Verified m68000 files: **{scoreboard.get('verified_m68000_passed')}** / {scoreboard.get('verified_m68000_total')}",
+        f"- Verified z80 files: **{scoreboard.get('verified_z80_passed')}** / {scoreboard.get('verified_z80_total')}",
+        f"- Verified z80 cases: **{scoreboard.get('verified_z80_cases_passed')}** / {scoreboard.get('verified_z80_cases_total')}",
+        f"- ZEXDOC/ZEXALL: **{scoreboard.get('zex_passed')}** / {scoreboard.get('zex_total')}",
         f"- Genesis binary: `{GENESIS}`",
         "",
     ]
@@ -335,14 +430,19 @@ def write_reports(scoreboard: dict, oracle_summary: dict | None) -> None:
     lines.extend(["## Genesis conformance", ""])
     rom_cases_out = [c for c in scoreboard["cases"] if c["kind"] == "rom"]
     m68000_cases = [c for c in scoreboard["cases"] if c.get("suite") == "m68000"]
-    other_cpu = [c for c in scoreboard["cases"] if c["kind"] == "cpu" and c.get("suite") != "m68000"]
+    z80_cases = [c for c in scoreboard["cases"] if c.get("suite") == "z80"]
+    zex_cases = [c for c in scoreboard["cases"] if c.get("suite") == "zexall"]
     rom_passing = sum(1 for c in rom_cases_out if c["status"] == "pass")
     lines.append(f"- ROM cases: {len(rom_cases_out)} recorded, {rom_passing} passing")
     lines.append(
         f"- Verified m68000 files: {scoreboard.get('verified_m68000_passed')} / "
         f"{scoreboard.get('verified_m68000_total')} passing"
     )
-    lines.append(f"- Z80 / ZEXALL files: {len(other_cpu)} recorded, 0 passing (Phase 3)")
+    lines.append(
+        f"- Verified z80 files: {scoreboard.get('verified_z80_passed')} / "
+        f"{scoreboard.get('verified_z80_total')} passing"
+    )
+    lines.append(f"- ZEXDOC/ZEXALL: {scoreboard.get('zex_passed')} / {scoreboard.get('zex_total')} passing")
     lines.append("")
     lines.append("### Documented upstream suite exceptions")
     lines.append("")
@@ -375,12 +475,30 @@ def write_reports(scoreboard: dict, oracle_summary: dict | None) -> None:
             f"{case.get('failed')} | {case.get('total')} |"
         )
     lines.append("")
-    lines.append("### Z80 suites")
+    lines.append("### Z80 and bus-arbitration scoreboard")
     lines.append("")
     lines.append(
-        f"{len(other_cpu)} Z80 and ZEXALL files are fetched and checksum-verified. "
-        "They fail because the Z80 is not implemented yet."
+        "Bus arbitration unit tests cover BUSREQ, RESET, `0xA11100` status, "
+        "68000 Z80-window access, the 9-bit bank register, integer master-clock "
+        "scheduling, and VBlank Z80 INT."
     )
+    lines.append("")
+    lines.append("| File | Status | Passed | Failed | Total |")
+    lines.append("| --- | --- | ---: | ---: | ---: |")
+    for case in z80_cases:
+        lines.append(
+            f"| `{case['id']}` | {case['status']} | {case.get('passed')} | "
+            f"{case.get('failed')} | {case.get('total')} |"
+        )
+    lines.append("")
+    lines.append("### ZEXDOC and ZEXALL")
+    lines.append("")
+    lines.append("| File | Status | Groups OK | Groups fail |")
+    lines.append("| --- | --- | ---: | ---: |")
+    for case in zex_cases:
+        lines.append(
+            f"| `{case['id']}` | {case['status']} | {case.get('groups_ok')} | {case.get('groups_fail')} |"
+        )
     lines.append("")
     md_path.write_text("\n".join(lines) + "\n")
     print(f"wrote {md_path}")
@@ -402,7 +520,7 @@ def main() -> int:
 
     if args.engine == "oracle":
         summary = oracle_self_compare(roms)
-        out = REPORTS / "phase-2-oracle-self.json"
+        out = REPORTS / "phase-3-oracle-self.json"
         REPORTS.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(summary, indent=2) + "\n")
         if not summary["all_identical"]:
@@ -428,7 +546,7 @@ def main() -> int:
     write_reports(scoreboard, oracle_summary)
     if scoreboard.get("verified_m68000_total") != 125 or scoreboard.get("verified_m68000_passed") != 125:
         print(
-            "conform: Phase 2 requires 125/125 verified SingleStepTests/m68000 files",
+            "conform: Phase 3 requires 125/125 verified SingleStepTests/m68000 files",
             file=sys.stderr,
         )
         return 1
@@ -445,15 +563,34 @@ def main() -> int:
     ]
     if load_failures:
         print(
-            "conform: Phase 2 ROM cases must load, then fail on unimplemented VDP: "
+            "conform: Phase 3 ROM cases must load, then fail on unimplemented VDP: "
             + ", ".join(load_failures),
             file=sys.stderr,
         )
         return 1
+    if scoreboard.get("verified_z80_total") != 1604 or scoreboard.get("verified_z80_passed") != 1604:
+        print(
+            "conform: Phase 3 requires 1604/1604 SingleStepTests/z80 files",
+            file=sys.stderr,
+        )
+        return 1
+    if scoreboard.get("verified_z80_cases_passed") != 1_604_000 or scoreboard.get("verified_z80_cases_total") != 1_604_000:
+        print(
+            "conform: Phase 3 requires 1604000/1604000 SingleStepTests/z80 cases",
+            file=sys.stderr,
+        )
+        return 1
+    if scoreboard.get("zex_total") != 2 or scoreboard.get("zex_passed") != 2:
+        print("conform: Phase 3 requires zexdoc.com and zexall.com to report OK", file=sys.stderr)
+        return 1
     print(
-        f"conform: Phase 2 scoreboard passing={scoreboard['passing']} "
+        f"conform: Phase 3 scoreboard passing={scoreboard['passing']} "
         f"verified_m68000={scoreboard['verified_m68000_passed']}/"
-        f"{scoreboard['verified_m68000_total']} total={scoreboard['total']}"
+        f"{scoreboard['verified_m68000_total']} "
+        f"verified_z80={scoreboard['verified_z80_passed']}/"
+        f"{scoreboard['verified_z80_total']} "
+        f"zex={scoreboard['zex_passed']}/{scoreboard['zex_total']} "
+        f"total={scoreboard['total']}"
     )
     return 0
 

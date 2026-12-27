@@ -1,0 +1,952 @@
+namespace genesis
+
+priv fn z80_shift(mut cpu: Z80, op: u8, value: u8) -> u8 {
+    match op {
+        0 => z80_rlc(mut cpu, value),
+        1 => z80_rrc(mut cpu, value),
+        2 => z80_rl(mut cpu, value),
+        3 => z80_rr(mut cpu, value),
+        4 => z80_sla(mut cpu, value),
+        5 => z80_sra(mut cpu, value),
+        6 => z80_sll(mut cpu, value),
+        _ => z80_srl(mut cpu, value),
+    }
+}
+
+priv fn z80_xy_from_pc(mut cpu: Z80) {
+    z80_set_flag(mut cpu, Z80_FX, ((cpu.pc >> 11) & 1) != 0)
+    z80_set_flag(mut cpu, Z80_FY, ((cpu.pc >> 13) & 1) != 0)
+}
+
+priv fn z80_repeat_block(mut cpu: Z80, mut bus: Z80Bus) {
+    cpu.pc = z80_u16_sub(cpu.pc, 2)
+    cpu.wz = z80_u16_add(cpu.pc, 1)
+    z80_xy_from_pc(mut cpu)
+    z80_wait(mut cpu, mut bus, 5)
+}
+
+priv fn z80_parity_bit(value: u8) -> bool {
+    z80_parity(value)
+}
+
+priv fn z80_post_in_or(mut cpu: Z80) {
+    z80_xy_from_pc(mut cpu)
+    if z80_flag(cpu, Z80_FC) {
+        if (cpu.data & 0x80) != 0 {
+            let p = z80_parity_bit(cpu.b.wrapping_sub(1) & 7)
+            if !(p) {
+                z80_set_flag(mut cpu, Z80_FPV, !(z80_flag(cpu, Z80_FPV)))
+            }
+            z80_set_flag(mut cpu, Z80_FH, (cpu.b & 0x0F) == 0)
+        } else {
+            let p = z80_parity_bit(cpu.b.wrapping_add(1) & 7)
+            if !(p) {
+                z80_set_flag(mut cpu, Z80_FPV, !(z80_flag(cpu, Z80_FPV)))
+            }
+            z80_set_flag(mut cpu, Z80_FH, (cpu.b & 0x0F) == 0x0F)
+        }
+    } else {
+        let p = z80_parity_bit(cpu.b & 7)
+        if !(p) {
+            z80_set_flag(mut cpu, Z80_FPV, !(z80_flag(cpu, Z80_FPV)))
+        }
+    }
+}
+
+priv fn z80_ldi_ldd(mut cpu: Z80, mut bus: Z80Bus, delta: u16) {
+    let data = z80_read(mut cpu, mut bus, z80_hl(cpu))
+    z80_set_hl_raw(mut cpu, z80_u16_add(z80_hl(cpu), delta))
+    z80_write(mut cpu, mut bus, z80_de(cpu), data)
+    z80_write_rr(mut cpu, 1, z80_u16_add(z80_de(cpu), delta))
+    z80_wait(mut cpu, mut bus, 2)
+    z80_set_flag(mut cpu, Z80_FN, false)
+    z80_set_flag(mut cpu, Z80_FH, false)
+    let bc = z80_u16_sub(z80_bc(cpu), 1)
+    z80_set_flag(mut cpu, Z80_FPV, bc != 0)
+    z80_write_rr(mut cpu, 0, bc)
+    let n = cpu.a.wrapping_add(data)
+    z80_set_flag(mut cpu, Z80_FX, (n & 0x08) != 0)
+    z80_set_flag(mut cpu, Z80_FY, (n & 0x02) != 0)
+}
+
+priv fn z80_cpi_cpd(mut cpu: Z80, mut bus: Z80Bus, delta: u16) {
+    cpu.wz = z80_u16_add(cpu.wz, delta)
+    let data = z80_read(mut cpu, mut bus, z80_hl(cpu))
+    z80_set_hl_raw(mut cpu, z80_u16_add(z80_hl(cpu), delta))
+    z80_wait(mut cpu, mut bus, 5)
+    let n = cpu.a.wrapping_sub(data)
+    z80_set_flag(mut cpu, Z80_FN, true)
+    let bc = z80_u16_sub(z80_bc(cpu), 1)
+    z80_write_rr(mut cpu, 0, bc)
+    z80_set_flag(mut cpu, Z80_FPV, bc != 0)
+    let half = ((cpu.a ^ data ^ n) & 0x10) != 0
+    z80_set_flag(mut cpu, Z80_FH, half)
+    let adj = if half { n.wrapping_sub(1) } else { n }
+    z80_set_flag(mut cpu, Z80_FX, (adj & 0x08) != 0)
+    z80_set_flag(mut cpu, Z80_FY, (adj & 0x02) != 0)
+    z80_set_sz(mut cpu, n)
+}
+
+priv fn z80_ini_ind(mut cpu: Z80, mut bus: Z80Bus, incr: bool) {
+    cpu.wz = if incr {
+        z80_u16_add(z80_bc(cpu), 1)
+    } else {
+        z80_u16_sub(z80_bc(cpu), 1)
+    }
+    z80_wait(mut cpu, mut bus, 1)
+    let port = if incr { z80_u16_sub(cpu.wz, 1) } else { z80_u16_add(cpu.wz, 1) }
+    let data = z80_in(mut cpu, mut bus, port)
+    cpu.data = data
+    cpu.b = cpu.b.wrapping_sub(1)
+    z80_write(mut cpu, mut bus, z80_hl(cpu), data)
+    z80_set_hl_raw(mut cpu, z80_u16_add(z80_hl(cpu), if incr { 1 } else { 0xFFFF }))
+    let adj_c = if incr { cpu.c.wrapping_add(1) } else { cpu.c.wrapping_sub(1) }
+    let k = adj_c.to_u16() + data.to_u16()
+    z80_set_flag(mut cpu, Z80_FC, k > 0xFF)
+    z80_set_flag(mut cpu, Z80_FN, (data & 0x80) != 0)
+    let pv = ((k & 7).to_u8()) ^ cpu.b
+    z80_set_flag(mut cpu, Z80_FPV, z80_parity(pv))
+    z80_set_szxy(mut cpu, cpu.b)
+    z80_set_flag(mut cpu, Z80_FH, z80_flag(cpu, Z80_FC))
+}
+
+priv fn z80_outi_outd(mut cpu: Z80, mut bus: Z80Bus, incr: bool) {
+    z80_wait(mut cpu, mut bus, 1)
+    let data = z80_read(mut cpu, mut bus, z80_hl(cpu))
+    cpu.data = data
+    z80_set_hl_raw(mut cpu, z80_u16_add(z80_hl(cpu), if incr { 1 } else { 0xFFFF }))
+    cpu.b = cpu.b.wrapping_sub(1)
+    z80_out(mut cpu, mut bus, z80_bc(cpu), data)
+    cpu.wz = z80_u16_add(z80_bc(cpu), if incr { 1 } else { 0xFFFF })
+    let k = cpu.l.to_u16() + data.to_u16()
+    z80_set_flag(mut cpu, Z80_FC, k > 0xFF)
+    z80_set_flag(mut cpu, Z80_FN, (data & 0x80) != 0)
+    let pv = ((k & 7).to_u8()) ^ cpu.b
+    z80_set_flag(mut cpu, Z80_FPV, z80_parity(pv))
+    z80_set_szxy(mut cpu, cpu.b)
+    z80_set_flag(mut cpu, Z80_FH, z80_flag(cpu, Z80_FC))
+}
+
+priv fn z80_exec_cb(mut cpu: Z80, mut bus: Z80Bus, op: u8) {
+    let x = op >> 6
+    let y = (op >> 3) & 7
+    let z = op & 7
+    cpu.sq = x == 0 || x == 1
+    if z == 6 {
+        if x == 1 {
+            let value = z80_read(mut cpu, mut bus, z80_hl(cpu))
+            z80_bit(mut cpu, y, value, value)
+            z80_wait(mut cpu, mut bus, 1)
+            z80_set_xy(mut cpu, (cpu.wz >> 8).to_u8())
+            return
+        }
+        let value = z80_read(mut cpu, mut bus, z80_hl(cpu))
+        z80_wait(mut cpu, mut bus, 1)
+        let result = if x == 0 {
+            z80_shift(mut cpu, y, value)
+        } else if x == 2 {
+            z80_res(y, value)
+        } else {
+            z80_setbit(y, value)
+        }
+        z80_write(mut cpu, mut bus, z80_hl(cpu), result)
+        return
+    }
+    let value = z80_read_r(cpu, z)
+    if x == 1 {
+        z80_bit(mut cpu, y, value, value)
+        return
+    }
+    let result = if x == 0 {
+        z80_shift(mut cpu, y, value)
+    } else if x == 2 {
+        z80_res(y, value)
+    } else {
+        z80_setbit(y, value)
+    }
+    z80_write_r(mut cpu, z, result)
+}
+
+priv fn z80_exec_ddcb(mut cpu: Z80, mut bus: Z80Bus, op: u8) {
+    let x = op >> 6
+    let y = (op >> 3) & 7
+    let z = op & 7
+    cpu.sq = x != 1 && x != 2 && x != 3
+    if x == 0 {
+        cpu.sq = true
+    }
+    z80_wait(mut cpu, mut bus, 2)
+    let addr = cpu.wz
+    let value = z80_read(mut cpu, mut bus, addr)
+    if x == 1 {
+        cpu.sq = true
+        z80_bit(mut cpu, y, value, value)
+        z80_wait(mut cpu, mut bus, 1)
+        z80_set_xy(mut cpu, (cpu.wz >> 8).to_u8())
+        return
+    }
+    let result = if x == 0 {
+        z80_shift(mut cpu, y, value)
+    } else if x == 2 {
+        cpu.sq = false
+        z80_res(y, value)
+    } else {
+        cpu.sq = false
+        z80_setbit(y, value)
+    }
+    if z != 6 {
+        z80_write_r(mut cpu, z, result)
+    }
+    z80_wait(mut cpu, mut bus, 1)
+    z80_write(mut cpu, mut bus, addr, result)
+}
+
+priv fn z80_in_flags(mut cpu: Z80, value: u8) {
+    let keep_c = cpu.f & Z80_FC
+    cpu.f = keep_c
+    z80_set_szxy(mut cpu, value)
+    z80_set_flag(mut cpu, Z80_FPV, z80_parity(value))
+}
+
+priv fn z80_exec_ed(mut cpu: Z80, mut bus: Z80Bus, op: u8) {
+    match op {
+        0x40 | 0x48 | 0x50 | 0x58 | 0x60 | 0x68 | 0x78 => {
+            cpu.sq = true
+            cpu.wz = z80_u16_add(z80_bc(cpu), 1)
+            let value = z80_in(mut cpu, mut bus, z80_bc(cpu))
+            z80_write_r(mut cpu, (op >> 3) & 7, value)
+            z80_in_flags(mut cpu, value)
+        },
+        0x70 => {
+            cpu.sq = true
+            let value = z80_in(mut cpu, mut bus, z80_bc(cpu))
+            z80_in_flags(mut cpu, value)
+            cpu.wz = z80_u16_add(z80_bc(cpu), 1)
+        },
+        0x41 | 0x49 | 0x51 | 0x59 | 0x61 | 0x69 | 0x79 => {
+            cpu.sq = false
+            let value = z80_read_r(cpu, (op >> 3) & 7)
+            z80_out(mut cpu, mut bus, z80_bc(cpu), value)
+            cpu.wz = z80_u16_add(z80_bc(cpu), 1)
+        },
+        0x71 => {
+            cpu.sq = false
+            cpu.wz = z80_u16_add(z80_bc(cpu), 1)
+            z80_out(mut cpu, mut bus, z80_bc(cpu), 0)
+        },
+        0x42 | 0x52 | 0x62 | 0x72 => {
+            cpu.sq = true
+            z80_sbc16(mut cpu, mut bus, z80_read_rr(cpu, (op >> 4) & 3))
+        },
+        0x4A | 0x5A | 0x6A | 0x7A => {
+            cpu.sq = true
+            z80_adc16(mut cpu, mut bus, z80_read_rr(cpu, (op >> 4) & 3))
+        },
+        0x43 | 0x53 | 0x63 | 0x73 => {
+            cpu.sq = false
+            let addr = z80_operands(mut cpu, mut bus)
+            cpu.wz = addr
+            let value = z80_read_rr(cpu, (op >> 4) & 3)
+            z80_write(mut cpu, mut bus, addr, (value & 0xFF).to_u8())
+            cpu.wz = z80_u16_add(addr, 1)
+            z80_write(mut cpu, mut bus, cpu.wz, (value >> 8).to_u8())
+        },
+        0x4B | 0x5B | 0x6B | 0x7B => {
+            cpu.sq = false
+            let addr = z80_operands(mut cpu, mut bus)
+            let lo = z80_read(mut cpu, mut bus, addr)
+            let hi_addr = z80_u16_add(addr, 1)
+            let hi = z80_read(mut cpu, mut bus, hi_addr)
+            z80_write_rr(mut cpu, (op >> 4) & 3, lo.to_u16() | (hi.to_u16() << 8))
+            cpu.wz = hi_addr
+        },
+        0x44 | 0x4C | 0x54 | 0x5C | 0x64 | 0x6C | 0x74 | 0x7C => {
+            cpu.sq = true
+            z80_neg(mut cpu)
+        },
+        0x45 | 0x55 | 0x65 | 0x75 | 0x4D | 0x5D | 0x6D | 0x7D => {
+            cpu.sq = false
+            let value = z80_pop(mut cpu, mut bus)
+            cpu.pc = value
+            cpu.wz = value
+            cpu.iff1 = cpu.iff2
+        },
+        0x46 | 0x4E | 0x66 | 0x6E => {
+            cpu.sq = false
+            cpu.im = 0
+        },
+        0x56 | 0x76 => {
+            cpu.sq = false
+            cpu.im = 1
+        },
+        0x5E | 0x7E => {
+            cpu.sq = false
+            cpu.im = 2
+        },
+        0x47 => {
+            cpu.sq = false
+            z80_wait(mut cpu, mut bus, 1)
+            cpu.i = cpu.a
+        },
+        0x4F => {
+            cpu.sq = false
+            z80_wait(mut cpu, mut bus, 1)
+            cpu.r = cpu.a
+        },
+        0x57 => {
+            cpu.sq = true
+            z80_wait(mut cpu, mut bus, 1)
+            cpu.a = cpu.i
+            let keep_c = cpu.f & Z80_FC
+            cpu.f = keep_c
+            z80_set_szxy(mut cpu, cpu.a)
+            z80_set_flag(mut cpu, Z80_FPV, cpu.iff2)
+            cpu.p = true
+        },
+        0x5F => {
+            cpu.sq = true
+            z80_wait(mut cpu, mut bus, 1)
+            cpu.a = cpu.r
+            let keep_c = cpu.f & Z80_FC
+            cpu.f = keep_c
+            z80_set_szxy(mut cpu, cpu.a)
+            z80_set_flag(mut cpu, Z80_FPV, cpu.iff2)
+            cpu.p = true
+        },
+        0x67 => {
+            cpu.sq = true
+            let addr = z80_hl(cpu)
+            cpu.wz = z80_u16_add(addr, 1)
+            let data = z80_read(mut cpu, mut bus, addr)
+            z80_wait(mut cpu, mut bus, 4)
+            z80_write(mut cpu, mut bus, addr, ((data >> 4) | (cpu.a << 4)))
+            cpu.a = (cpu.a & 0xF0) | (data & 0x0F)
+            let keep_c = cpu.f & Z80_FC
+            cpu.f = keep_c
+            z80_set_szxy(mut cpu, cpu.a)
+            z80_set_flag(mut cpu, Z80_FPV, z80_parity(cpu.a))
+        },
+        0x6F => {
+            cpu.sq = true
+            let addr = z80_hl(cpu)
+            cpu.wz = z80_u16_add(addr, 1)
+            let data = z80_read(mut cpu, mut bus, addr)
+            z80_wait(mut cpu, mut bus, 4)
+            z80_write(mut cpu, mut bus, addr, ((data << 4) | (cpu.a & 0x0F)))
+            cpu.a = (cpu.a & 0xF0) | (data >> 4)
+            let keep_c = cpu.f & Z80_FC
+            cpu.f = keep_c
+            z80_set_szxy(mut cpu, cpu.a)
+            z80_set_flag(mut cpu, Z80_FPV, z80_parity(cpu.a))
+        },
+        0xA0 => {
+            cpu.sq = true
+            z80_ldi_ldd(mut cpu, mut bus, 1)
+        },
+        0xA8 => {
+            cpu.sq = true
+            z80_ldi_ldd(mut cpu, mut bus, 0xFFFF)
+        },
+        0xB0 => {
+            cpu.sq = true
+            z80_ldi_ldd(mut cpu, mut bus, 1)
+            if z80_bc(cpu) != 0 {
+                z80_repeat_block(mut cpu, mut bus)
+            }
+        },
+        0xB8 => {
+            cpu.sq = true
+            z80_ldi_ldd(mut cpu, mut bus, 0xFFFF)
+            if z80_bc(cpu) != 0 {
+                z80_repeat_block(mut cpu, mut bus)
+            }
+        },
+        0xA1 => {
+            cpu.sq = true
+            z80_cpi_cpd(mut cpu, mut bus, 1)
+        },
+        0xA9 => {
+            cpu.sq = true
+            z80_cpi_cpd(mut cpu, mut bus, 0xFFFF)
+        },
+        0xB1 => {
+            cpu.sq = true
+            z80_cpi_cpd(mut cpu, mut bus, 1)
+            if z80_bc(cpu) != 0 && !(z80_flag(cpu, Z80_FZ)) {
+                z80_repeat_block(mut cpu, mut bus)
+            }
+        },
+        0xB9 => {
+            cpu.sq = true
+            z80_cpi_cpd(mut cpu, mut bus, 0xFFFF)
+            if z80_bc(cpu) != 0 && !(z80_flag(cpu, Z80_FZ)) {
+                z80_repeat_block(mut cpu, mut bus)
+            }
+        },
+        0xA2 => {
+            cpu.sq = true
+            z80_ini_ind(mut cpu, mut bus, true)
+        },
+        0xAA => {
+            cpu.sq = true
+            z80_ini_ind(mut cpu, mut bus, false)
+        },
+        0xB2 => {
+            cpu.sq = true
+            z80_ini_ind(mut cpu, mut bus, true)
+            if cpu.b != 0 {
+                cpu.pc = z80_u16_sub(cpu.pc, 2)
+                cpu.wz = z80_u16_add(cpu.pc, 1)
+                z80_wait(mut cpu, mut bus, 5)
+                z80_post_in_or(mut cpu)
+            }
+        },
+        0xBA => {
+            cpu.sq = true
+            z80_ini_ind(mut cpu, mut bus, false)
+            if cpu.b != 0 {
+                cpu.pc = z80_u16_sub(cpu.pc, 2)
+                cpu.wz = z80_u16_add(cpu.pc, 1)
+                z80_wait(mut cpu, mut bus, 5)
+                z80_post_in_or(mut cpu)
+            }
+        },
+        0xA3 => {
+            cpu.sq = true
+            z80_outi_outd(mut cpu, mut bus, true)
+        },
+        0xAB => {
+            cpu.sq = true
+            z80_outi_outd(mut cpu, mut bus, false)
+        },
+        0xB3 => {
+            cpu.sq = true
+            z80_outi_outd(mut cpu, mut bus, true)
+            if cpu.b != 0 {
+                cpu.pc = z80_u16_sub(cpu.pc, 2)
+                cpu.wz = z80_u16_add(cpu.pc, 1)
+                z80_wait(mut cpu, mut bus, 5)
+                z80_post_in_or(mut cpu)
+            }
+        },
+        0xBB => {
+            cpu.sq = true
+            z80_outi_outd(mut cpu, mut bus, false)
+            if cpu.b != 0 {
+                cpu.pc = z80_u16_sub(cpu.pc, 2)
+                cpu.wz = z80_u16_add(cpu.pc, 1)
+                z80_wait(mut cpu, mut bus, 5)
+                z80_post_in_or(mut cpu)
+            }
+        },
+        _ => {
+            cpu.sq = false
+        },
+    }
+}
+
+priv fn z80_exec_base(mut cpu: Z80, mut bus: Z80Bus, op: u8) {
+    let x = op >> 6
+    let y = (op >> 3) & 7
+    let z = op & 7
+    let p = y >> 1
+    let q = y & 1
+    if x == 0 {
+        match z {
+            0 => {
+                match y {
+                    0 => {
+                        cpu.sq = false
+                    },
+                    1 => {
+                        cpu.sq = false
+                        let af = z80_af(cpu)
+                        cpu.a = (cpu.af_ >> 8).to_u8()
+                        cpu.f = (cpu.af_ & 0xFF).to_u8()
+                        cpu.af_ = af
+                    },
+                    2 => {
+                        cpu.sq = false
+                        z80_wait(mut cpu, mut bus, 1)
+                        let d = z80_operand(mut cpu, mut bus)
+                        cpu.b = cpu.b.wrapping_sub(1)
+                        if cpu.b != 0 {
+                            z80_wait(mut cpu, mut bus, 5)
+                            cpu.wz = z80_u16_add(cpu.pc, z80_signed(d))
+                            cpu.pc = cpu.wz
+                        }
+                    },
+                    3 => {
+                        cpu.sq = false
+                        let d = z80_operand(mut cpu, mut bus)
+                        z80_wait(mut cpu, mut bus, 5)
+                        cpu.wz = z80_u16_add(cpu.pc, z80_signed(d))
+                        cpu.pc = cpu.wz
+                    },
+                    _ => {
+                        cpu.sq = false
+                        let d = z80_operand(mut cpu, mut bus)
+                        if z80_cond(cpu, y - 4) {
+                            z80_wait(mut cpu, mut bus, 5)
+                            cpu.wz = z80_u16_add(cpu.pc, z80_signed(d))
+                            cpu.pc = cpu.wz
+                        }
+                    },
+                }
+            },
+            1 => {
+                if q == 0 {
+                    cpu.sq = false
+                    let nn = z80_operands(mut cpu, mut bus)
+                    z80_write_rr(mut cpu, p, nn)
+                } else {
+                    cpu.sq = true
+                    z80_add16(mut cpu, mut bus, z80_read_rr(cpu, p))
+                }
+            },
+            2 => {
+                cpu.sq = false
+                match q {
+                    0 => {
+                        match p {
+                            0 => {
+                                cpu.wz = z80_bc(cpu)
+                                z80_write(mut cpu, mut bus, cpu.wz, cpu.a)
+                                cpu.wz = (cpu.a.to_u16() << 8) | (z80_u16_add(z80_bc(cpu), 1) & 0xFF)
+                            },
+                            1 => {
+                                cpu.wz = z80_de(cpu)
+                                z80_write(mut cpu, mut bus, cpu.wz, cpu.a)
+                                cpu.wz = (cpu.a.to_u16() << 8) | (z80_u16_add(z80_de(cpu), 1) & 0xFF)
+                            },
+                            2 => {
+                                let addr = z80_operands(mut cpu, mut bus)
+                                cpu.wz = addr
+                                let value = z80_index(cpu)
+                                z80_write(mut cpu, mut bus, addr, (value & 0xFF).to_u8())
+                                cpu.wz = z80_u16_add(addr, 1)
+                                z80_write(mut cpu, mut bus, cpu.wz, (value >> 8).to_u8())
+                            },
+                            _ => {
+                                let addr = z80_operands(mut cpu, mut bus)
+                                cpu.wz = addr
+                                z80_write(mut cpu, mut bus, addr, cpu.a)
+                                cpu.wz = (cpu.a.to_u16() << 8) | (z80_u16_add(addr, 1) & 0xFF)
+                            },
+                        }
+                    },
+                    _ => {
+                        match p {
+                            0 => {
+                                cpu.wz = z80_bc(cpu)
+                                cpu.a = z80_read(mut cpu, mut bus, cpu.wz)
+                                cpu.wz = z80_u16_add(z80_bc(cpu), 1)
+                            },
+                            1 => {
+                                cpu.wz = z80_de(cpu)
+                                cpu.a = z80_read(mut cpu, mut bus, cpu.wz)
+                                cpu.wz = z80_u16_add(z80_de(cpu), 1)
+                            },
+                            2 => {
+                                let addr = z80_operands(mut cpu, mut bus)
+                                let lo = z80_read(mut cpu, mut bus, addr)
+                                let hi_addr = z80_u16_add(addr, 1)
+                                let hi = z80_read(mut cpu, mut bus, hi_addr)
+                                z80_set_index(mut cpu, lo.to_u16() | (hi.to_u16() << 8))
+                                cpu.wz = hi_addr
+                            },
+                            _ => {
+                                let addr = z80_operands(mut cpu, mut bus)
+                                cpu.wz = addr
+                                cpu.a = z80_read(mut cpu, mut bus, addr)
+                                cpu.wz = z80_u16_add(addr, 1)
+                            },
+                        }
+                    },
+                }
+            },
+            3 => {
+                cpu.sq = false
+                z80_wait(mut cpu, mut bus, 2)
+                if q == 0 {
+                    z80_write_rr(mut cpu, p, z80_u16_add(z80_read_rr(cpu, p), 1))
+                } else {
+                    z80_write_rr(mut cpu, p, z80_u16_sub(z80_read_rr(cpu, p), 1))
+                }
+            },
+            4 => {
+                cpu.sq = true
+                if y == 6 {
+                    let addr = z80_displace(mut cpu, mut bus, 5)
+                    let value = z80_read(mut cpu, mut bus, addr)
+                    z80_wait(mut cpu, mut bus, 1)
+                    z80_write(mut cpu, mut bus, addr, z80_inc8(mut cpu, value))
+                } else {
+                    z80_write_r(mut cpu, y, z80_inc8(mut cpu, z80_read_r(cpu, y)))
+                }
+            },
+            5 => {
+                cpu.sq = true
+                if y == 6 {
+                    let addr = z80_displace(mut cpu, mut bus, 5)
+                    let value = z80_read(mut cpu, mut bus, addr)
+                    z80_wait(mut cpu, mut bus, 1)
+                    z80_write(mut cpu, mut bus, addr, z80_dec8(mut cpu, value))
+                } else {
+                    z80_write_r(mut cpu, y, z80_dec8(mut cpu, z80_read_r(cpu, y)))
+                }
+            },
+            6 => {
+                cpu.sq = false
+                if y == 6 {
+                    if cpu.rprefix == Z80_HL {
+                        let addr = z80_displace(mut cpu, mut bus, 2)
+                        let value = z80_operand(mut cpu, mut bus)
+                        z80_write(mut cpu, mut bus, addr, value)
+                    } else {
+                        let addr = z80_displace(mut cpu, mut bus, 0)
+                        let value = z80_operand(mut cpu, mut bus)
+                        z80_wait(mut cpu, mut bus, 2)
+                        z80_write(mut cpu, mut bus, addr, value)
+                    }
+                } else {
+                    z80_write_r(mut cpu, y, z80_operand(mut cpu, mut bus))
+                }
+            },
+            _ => {
+                cpu.sq = true
+                match y {
+                    0 => z80_rlca(mut cpu),
+                    1 => z80_rrca(mut cpu),
+                    2 => z80_rla(mut cpu),
+                    3 => z80_rra(mut cpu),
+                    4 => z80_daa(mut cpu),
+                    5 => z80_cpl(mut cpu),
+                    6 => z80_scf(mut cpu),
+                    _ => z80_ccf(mut cpu),
+                }
+            },
+        }
+        return
+    }
+    if x == 1 {
+        cpu.sq = false
+        if z == 6 && y == 6 {
+            if !(cpu.suite) {
+                cpu.halt = true
+                cpu.pc = z80_u16_sub(cpu.pc, 1)
+            }
+            return
+        }
+        if z == 6 {
+            let addr = z80_displace(mut cpu, mut bus, 5)
+            let value = z80_read(mut cpu, mut bus, addr)
+            if y == 4 {
+                cpu.h = value
+            } else if y == 5 {
+                cpu.l = value
+            } else {
+                z80_write_r(mut cpu, y, value)
+            }
+            return
+        }
+        if y == 6 {
+            let src = if z == 4 {
+                cpu.h
+            } else if z == 5 {
+                cpu.l
+            } else {
+                z80_read_r(cpu, z)
+            }
+            let addr = z80_displace(mut cpu, mut bus, 5)
+            z80_write(mut cpu, mut bus, addr, src)
+            return
+        }
+        z80_write_r(mut cpu, y, z80_read_r(cpu, z))
+        return
+    }
+    if x == 2 {
+        cpu.sq = true
+        let value = if z == 6 {
+            let addr = z80_displace(mut cpu, mut bus, 5)
+            z80_read(mut cpu, mut bus, addr)
+        } else {
+            z80_read_r(cpu, z)
+        }
+        z80_alu(mut cpu, y, value)
+        return
+    }
+    match z {
+        0 => {
+            cpu.sq = false
+            z80_wait(mut cpu, mut bus, 1)
+            if z80_cond(cpu, y) {
+                let value = z80_pop(mut cpu, mut bus)
+                cpu.pc = value
+                cpu.wz = value
+            }
+        },
+        1 => {
+            cpu.sq = false
+            if q == 0 {
+                z80_write_rr(mut cpu, if p == 3 { 4 } else { p }, z80_pop(mut cpu, mut bus))
+            } else {
+                match p {
+                    0 => {
+                        let value = z80_pop(mut cpu, mut bus)
+                        cpu.pc = value
+                        cpu.wz = value
+                    },
+                    1 => {
+                        let bc = z80_bc(cpu)
+                        let de = z80_de(cpu)
+                        let hl = z80_hl(cpu)
+                        cpu.b = (cpu.bc_ >> 8).to_u8()
+                        cpu.c = (cpu.bc_ & 0xFF).to_u8()
+                        cpu.d = (cpu.de_ >> 8).to_u8()
+                        cpu.e = (cpu.de_ & 0xFF).to_u8()
+                        cpu.h = (cpu.hl_ >> 8).to_u8()
+                        cpu.l = (cpu.hl_ & 0xFF).to_u8()
+                        cpu.bc_ = bc
+                        cpu.de_ = de
+                        cpu.hl_ = hl
+                    },
+                    2 => {
+                        cpu.pc = z80_index(cpu)
+                    },
+                    _ => {
+                        z80_wait(mut cpu, mut bus, 2)
+                        cpu.sp = z80_index(cpu)
+                    },
+                }
+            }
+        },
+        2 => {
+            cpu.sq = false
+            cpu.wz = z80_operands(mut cpu, mut bus)
+            if z80_cond(cpu, y) {
+                cpu.pc = cpu.wz
+            }
+        },
+        3 => {
+            match y {
+                0 => {
+                    cpu.sq = false
+                    cpu.wz = z80_operands(mut cpu, mut bus)
+                    cpu.pc = cpu.wz
+                },
+                1 => {
+                    let op2 = z80_fetch(mut cpu, mut bus, true, true)
+                    z80_inc_r(mut cpu)
+                    cpu.prefix = 0xCB
+                    cpu.rprefix = Z80_HL
+                    z80_exec_cb(mut cpu, mut bus, op2)
+                },
+                2 => {
+                    cpu.sq = false
+                    let wzl = z80_operand(mut cpu, mut bus)
+                    cpu.wz = wzl.to_u16() | (cpu.a.to_u16() << 8)
+                    z80_out(mut cpu, mut bus, cpu.wz, cpu.a)
+                    cpu.wz = (cpu.wz & 0xFF00) | (z80_u16_add(cpu.wz, 1) & 0xFF)
+                },
+                3 => {
+                    cpu.sq = false
+                    let wzl = z80_operand(mut cpu, mut bus)
+                    cpu.wz = wzl.to_u16() | (cpu.a.to_u16() << 8)
+                    cpu.a = z80_in(mut cpu, mut bus, cpu.wz)
+                    cpu.wz = z80_u16_add(cpu.wz, 1)
+                },
+                4 => {
+                    cpu.sq = false
+                    let sp = cpu.sp
+                    let lo = z80_read(mut cpu, mut bus, sp)
+                    let hi = z80_read(mut cpu, mut bus, z80_u16_add(sp, 1))
+                    cpu.wz = lo.to_u16() | (hi.to_u16() << 8)
+                    z80_wait(mut cpu, mut bus, 1)
+                    let index = z80_index(cpu)
+                    z80_write(mut cpu, mut bus, z80_u16_add(sp, 1), (index >> 8).to_u8())
+                    z80_write(mut cpu, mut bus, sp, (index & 0xFF).to_u8())
+                    z80_wait(mut cpu, mut bus, 2)
+                    z80_set_index(mut cpu, cpu.wz)
+                },
+                5 => {
+                    cpu.sq = false
+                    let de = z80_de(cpu)
+                    let hl = z80_hl(cpu)
+                    cpu.d = (hl >> 8).to_u8()
+                    cpu.e = (hl & 0xFF).to_u8()
+                    z80_set_hl_raw(mut cpu, de)
+                },
+                6 => {
+                    cpu.sq = false
+                    cpu.iff1 = false
+                    cpu.iff2 = false
+                },
+                _ => {
+                    cpu.sq = false
+                    cpu.iff1 = true
+                    cpu.iff2 = true
+                    cpu.ei = true
+                },
+            }
+        },
+        4 => {
+            cpu.sq = false
+            cpu.wz = z80_operands(mut cpu, mut bus)
+            if z80_cond(cpu, y) {
+                z80_wait(mut cpu, mut bus, 1)
+                z80_push(mut cpu, mut bus, cpu.pc)
+                cpu.pc = cpu.wz
+            }
+        },
+        5 => {
+            if q == 0 {
+                cpu.sq = false
+                z80_wait(mut cpu, mut bus, 1)
+                let value = if p == 3 { z80_af(cpu) } else { z80_read_rr(cpu, p) }
+                z80_push(mut cpu, mut bus, value)
+            } else if p == 0 {
+                cpu.sq = false
+                cpu.wz = z80_operands(mut cpu, mut bus)
+                z80_wait(mut cpu, mut bus, 1)
+                z80_push(mut cpu, mut bus, cpu.pc)
+                cpu.pc = cpu.wz
+            } else if p == 1 {
+                let op2 = z80_fetch(mut cpu, mut bus, true, true)
+                z80_inc_r(mut cpu)
+                cpu.prefix = 0xDD
+                cpu.rprefix = Z80_IX
+                z80_dispatch_prefixed(mut cpu, mut bus, op2)
+            } else if p == 2 {
+                let op2 = z80_fetch(mut cpu, mut bus, true, true)
+                z80_inc_r(mut cpu)
+                cpu.prefix = 0xED
+                cpu.rprefix = Z80_HL
+                z80_exec_ed(mut cpu, mut bus, op2)
+            } else {
+                let op2 = z80_fetch(mut cpu, mut bus, true, true)
+                z80_inc_r(mut cpu)
+                cpu.prefix = 0xFD
+                cpu.rprefix = Z80_IY
+                z80_dispatch_prefixed(mut cpu, mut bus, op2)
+            }
+        },
+        6 => {
+            cpu.sq = true
+            z80_alu(mut cpu, y, z80_operand(mut cpu, mut bus))
+        },
+        _ => {
+            cpu.sq = false
+            z80_wait(mut cpu, mut bus, 1)
+            z80_push(mut cpu, mut bus, cpu.pc)
+            cpu.wz = y.to_u16() << 3
+            cpu.pc = cpu.wz
+        },
+    }
+}
+
+priv fn z80_dispatch_prefixed(mut cpu: Z80, mut bus: Z80Bus, op: u8) {
+    if op == 0xDD {
+        cpu.prefix = 0xDD
+        cpu.rprefix = Z80_IX
+        let op2 = z80_fetch(mut cpu, mut bus, true, true)
+        z80_inc_r(mut cpu)
+        z80_dispatch_prefixed(mut cpu, mut bus, op2)
+        return
+    }
+    if op == 0xFD {
+        cpu.prefix = 0xFD
+        cpu.rprefix = Z80_IY
+        let op2 = z80_fetch(mut cpu, mut bus, true, true)
+        z80_inc_r(mut cpu)
+        z80_dispatch_prefixed(mut cpu, mut bus, op2)
+        return
+    }
+    if op == 0xCB {
+        if cpu.rprefix != Z80_HL {
+            let d = z80_operand(mut cpu, mut bus)
+            cpu.wz = z80_u16_add(z80_index(cpu), z80_signed(d))
+            cpu.rprefix = Z80_HL
+            let op2 = z80_fetch(mut cpu, mut bus, false, false)
+            z80_exec_ddcb(mut cpu, mut bus, op2)
+            return
+        }
+        let op2 = z80_fetch(mut cpu, mut bus, true, true)
+        z80_inc_r(mut cpu)
+        cpu.prefix = 0xCB
+        cpu.rprefix = Z80_HL
+        z80_exec_cb(mut cpu, mut bus, op2)
+        return
+    }
+    if op == 0xED {
+        cpu.rprefix = Z80_HL
+        let op2 = z80_fetch(mut cpu, mut bus, true, true)
+        z80_inc_r(mut cpu)
+        cpu.prefix = 0xED
+        z80_exec_ed(mut cpu, mut bus, op2)
+        return
+    }
+    z80_exec_base(mut cpu, mut bus, op)
+}
+
+priv fn z80_irq_accept(mut cpu: Z80, mut bus: Z80Bus) {
+    cpu.halt = false
+    cpu.iff1 = false
+    cpu.iff2 = false
+    cpu.ei = false
+    cpu.p = false
+    z80_inc_r(mut cpu)
+    let pc = cpu.pc
+    z80_log(mut bus, pc, 0, false, 0)
+    z80_log(mut bus, pc, 0, false, 0x05)
+    z80_log(mut bus, (cpu.i.to_u16() << 8) | cpu.r.to_u16(), 0xFF, true, 0)
+    cpu.tstates += 3
+    z80_wait(mut cpu, mut bus, 2)
+    z80_log(mut bus, bus.last_addr, 0, false, 0)
+    cpu.tstates += 1
+    z80_push(mut cpu, mut bus, cpu.pc)
+    if cpu.im == 2 {
+        let vector = (cpu.i.to_u16() << 8) | 0xFF
+        let lo = z80_read(mut cpu, mut bus, vector)
+        let hi = z80_read(mut cpu, mut bus, z80_u16_add(vector, 1))
+        cpu.pc = lo.to_u16() | (hi.to_u16() << 8)
+    } else {
+        cpu.pc = 0x0038
+    }
+    cpu.wz = cpu.pc
+}
+
+priv fn z80_step(mut cpu: Z80, mut bus: Z80Bus) {
+    cpu.sq = false
+    cpu.rprefix = Z80_HL
+    cpu.prefix = 0
+    if cpu.halt {
+        if cpu.irq && cpu.iff1 && !(cpu.ei) {
+            z80_irq_accept(mut cpu, mut bus)
+            z80_set_q(mut cpu)
+            return
+        }
+        let pc = cpu.pc
+        z80_log(mut bus, pc, 0, false, 0)
+        z80_log(mut bus, pc, 0, false, 0x05)
+        let op = z80_mem_read_raw(mut bus, pc)
+        let ir = (cpu.i.to_u16() << 8) | cpu.r.to_u16()
+        z80_log(mut bus, ir, op, true, 0)
+        z80_log(mut bus, ir, 0, false, 0)
+        cpu.tstates += 4
+        z80_inc_r(mut cpu)
+        cpu.ei = false
+        z80_set_q(mut cpu)
+        return
+    }
+    if cpu.irq && cpu.iff1 && !(cpu.ei) {
+        z80_irq_accept(mut cpu, mut bus)
+        z80_set_q(mut cpu)
+        return
+    }
+    cpu.ei = false
+    let op = z80_fetch(mut cpu, mut bus, true, true)
+    z80_inc_r(mut cpu)
+    z80_dispatch_prefixed(mut cpu, mut bus, op)
+    z80_set_q(mut cpu)
+}
