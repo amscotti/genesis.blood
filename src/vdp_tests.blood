@@ -58,7 +58,7 @@ test "VDP FIFO empty and full status flags follow the four-word queue" {
 
 test "68k to VRAM DMA copies words and stalls through the DMA busy path" {
     let mut_cart = cartridge_blank()
-    let mut_bus = bus_genesis(mut_cart, false, false)
+    let mut_bus = bus_genesis(mut_cart, false, false, -1)
     mut_bus.wram[0] = 0x12
     mut_bus.wram[1] = 0x34
     mut_bus.wram[2] = 0x56
@@ -79,7 +79,7 @@ test "68k to VRAM DMA copies words and stalls through the DMA busy path" {
 }
 
 test "68k to CRAM DMA unpacks bus colors into 9-bit CRAM" {
-    let mut_bus = bus_genesis(cartridge_blank(), false, false)
+    let mut_bus = bus_genesis(cartridge_blank(), false, false, -1)
     mut_bus.wram[0] = 0x0E
     mut_bus.wram[1] = 0xE0
     vdp_reg_write(mut mut_bus.vdp, 1, 0x54)
@@ -97,7 +97,7 @@ test "68k to CRAM DMA unpacks bus colors into 9-bit CRAM" {
 }
 
 test "68k to VSRAM DMA writes vertical scroll words" {
-    let mut_bus = bus_genesis(cartridge_blank(), false, false)
+    let mut_bus = bus_genesis(cartridge_blank(), false, false, -1)
     mut_bus.wram[0] = 0x01
     mut_bus.wram[1] = 0x23
     vdp_reg_write(mut mut_bus.vdp, 1, 0x54)

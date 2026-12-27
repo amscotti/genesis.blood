@@ -176,8 +176,8 @@ priv fn bus_new(logging: bool, tas_writes_back: bool) -> M68kBus {
         z80: z80_new()
         z80_bus: z80_bus_suite(false)
         io_regs: Vec.filled(16, 0u8)
-        pad0: pad_new()
-        pad1: pad_new()
+        pad0: pad_new(false, false)
+        pad1: pad_new(false, false)
         open_bus: 0
         tmss: 0
         cpu_pc: 0

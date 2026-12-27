@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write 3x-upscaled side-by-side comparison PNGs for Phase 5."""
+"""Write 3x-upscaled side-by-side comparison PNGs for Phase 6."""
 
 from __future__ import annotations
 
@@ -14,18 +14,7 @@ from oracle_run import CORE, ORACLE, ROOT, run_oracle
 from pngutil import pixel_diff, render_side_by_side, write_png
 
 MANIFEST = ROOT / "conformance" / "manifest.toml"
-PHASE = 5
-PHASE4_ROMS = {
-    "vdpfifotesting",
-    "spritemaskingtestrom",
-    "dma_speed_test_v2",
-    "misc_test_v2",
-    "test_cpu_speed_v10",
-    "test_inst_speed",
-    "softchecker",
-    "testcard",
-    "overscan",
-}
+PHASE = 6
 OUT = ROOT / "conformance" / "reports" / "screenshots" / f"phase-{PHASE}"
 GENESIS = ROOT / "build" / "genesis"
 
@@ -42,6 +31,8 @@ def rom_cases(manifest: dict) -> list[dict]:
                 "checkpoint_frame": item["checkpoint_frame"],
                 "frames": item["frames"],
                 "press": item.get("press"),
+                "press2": item.get("press2"),
+                "pad": item.get("pad"),
             }
         )
     roms = write_roms(ROOT / "conformance" / "reports" / "work" / "audio-roms")
@@ -54,6 +45,8 @@ def rom_cases(manifest: dict) -> list[dict]:
                 "checkpoint_frame": item["checkpoint_frame"],
                 "frames": item["frames"],
                 "press": None,
+                "press2": None,
+                "pad": None,
             }
         )
     return cases
@@ -61,6 +54,29 @@ def rom_cases(manifest: dict) -> list[dict]:
 
 def safe_name(case_id: str) -> str:
     return case_id.replace("/", "_").replace("^", "_").replace("!", "").replace("(", "").replace(")", "")
+
+
+def genesis_cmd(case: dict, rgb_path: Path) -> list[str]:
+    cmd = [
+        str(GENESIS),
+        "--headless",
+        "--region",
+        case["region"],
+        "--frames",
+        str(case["frames"]),
+        "--checkpoint",
+        str(case["checkpoint_frame"]),
+        "--rgb",
+        str(rgb_path),
+    ]
+    if case.get("press"):
+        cmd.extend(["--press", str(case["press"])])
+    if case.get("press2"):
+        cmd.extend(["--press2", str(case["press2"])])
+    if case.get("pad"):
+        cmd.extend(["--pad", str(case["pad"])])
+    cmd.append(str(case["path"]))
+    return cmd
 
 
 def main() -> int:
@@ -73,8 +89,6 @@ def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     written = []
     for case in rom_cases(manifest):
-        if case["id"] not in PHASE4_ROMS and case["id"] not in {"fm_tone", "dac_pcm", "psg_tone"}:
-            continue
         work = ROOT / "conformance" / "reports" / "work" / "screenshots" / case["id"]
         oracle_a = run_oracle(
             case["path"],
@@ -83,6 +97,8 @@ def main() -> int:
             case["checkpoint_frame"],
             work / "oracle-a",
             case.get("press"),
+            case.get("pad"),
+            case.get("press2"),
         )
         width = oracle_a["width"]
         height = oracle_a["height"]
@@ -94,6 +110,8 @@ def main() -> int:
                 case["checkpoint_frame"],
                 work / "oracle-b",
                 case.get("press"),
+                case.get("pad"),
+                case.get("press2"),
             )
             left = oracle_a["rgb"]
             right = oracle_b["rgb"]
@@ -103,19 +121,7 @@ def main() -> int:
         else:
             rgb_path = work / "genesis.rgb"
             proc = subprocess.run(
-                [
-                    str(GENESIS),
-                    "--headless",
-                    "--region",
-                    case["region"],
-                    "--frames",
-                    str(case["frames"]),
-                    "--checkpoint",
-                    str(case["checkpoint_frame"]),
-                    "--rgb",
-                    str(rgb_path),
-                    str(case["path"]),
-                ],
+                genesis_cmd(case, rgb_path),
                 check=False,
                 capture_output=True,
                 text=True,

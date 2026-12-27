@@ -27,6 +27,8 @@ def run_oracle(
     checkpoint: int,
     out_dir: Path,
     press: str | None = None,
+    pad: str | None = None,
+    press2: str | None = None,
 ) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     rgb = out_dir / "frame.rgb"
@@ -56,6 +58,10 @@ def run_oracle(
     ]
     if press:
         cmd.extend(["--press", press])
+    if press2:
+        cmd.extend(["--press2", press2])
+    if pad:
+        cmd.extend(["--pad", str(pad)])
     proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f"oracle failed for {rom.name}: {proc.stderr.strip()}")

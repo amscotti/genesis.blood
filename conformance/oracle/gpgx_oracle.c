@@ -43,6 +43,10 @@ static unsigned g_frame_index;
 static unsigned g_press_frame;
 static uint16_t g_press_mask;
 static int g_press_enabled;
+static unsigned g_press2_frame;
+static uint16_t g_press2_mask;
+static int g_press2_enabled;
+static int g_pad_kind;
 
 static void die(const char *msg) {
     fprintf(stderr, "gpgx_oracle: %s\n", msg);
@@ -238,6 +242,9 @@ static int16_t input_state(unsigned port, unsigned device, unsigned index, unsig
     if (g_press_enabled && port == 0 && g_frame_index >= g_press_frame) {
         mask = (uint16_t)(mask | g_press_mask);
     }
+    if (g_press2_enabled && port == 1 && g_frame_index >= g_press2_frame) {
+        mask = (uint16_t)(mask | g_press2_mask);
+    }
     if (id == RETRO_DEVICE_ID_JOYPAD_MASK) {
         return (int16_t)mask;
     }
@@ -341,7 +348,7 @@ static void usage(void) {
     fprintf(stderr,
             "usage: gpgx_oracle --core PATH --rom PATH --frames N --checkpoint N "
             "--region ntsc-u|ntsc-j|pal --rgb PATH --wav PATH --save-dir DIR --system-dir DIR "
-            "[--press FRAME:MASK]\n");
+            "[--press FRAME:MASK] [--press2 FRAME:MASK] [--pad 3|6]\n");
 }
 
 int main(int argc, char **argv) {
@@ -383,6 +390,20 @@ int main(int argc, char **argv) {
             g_press_enabled = 1;
             g_press_frame = frame;
             g_press_mask = (uint16_t)mask;
+        } else if (strcmp(argv[i], "--press2") == 0 && i + 1 < argc) {
+            unsigned frame = 0;
+            unsigned mask = 0;
+            if (sscanf(argv[++i], "%u:%u", &frame, &mask) != 2) {
+                die("invalid --press2 FRAME:MASK");
+            }
+            g_press2_enabled = 1;
+            g_press2_frame = frame;
+            g_press2_mask = (uint16_t)mask;
+        } else if (strcmp(argv[i], "--pad") == 0 && i + 1 < argc) {
+            g_pad_kind = atoi(argv[++i]);
+            if (g_pad_kind != 3 && g_pad_kind != 6) {
+                die("invalid --pad 3|6");
+            }
         } else {
             usage();
             return 1;
@@ -442,8 +463,16 @@ int main(int argc, char **argv) {
     if (!load_game(&game)) {
         die("retro_load_game failed");
     }
-    set_controller(0, RETRO_DEVICE_JOYPAD);
-    set_controller(1, RETRO_DEVICE_JOYPAD);
+    if (g_pad_kind == 3) {
+        set_controller(0, RETRO_DEVICE_MDPAD_3B);
+        set_controller(1, RETRO_DEVICE_MDPAD_3B);
+    } else if (g_pad_kind == 6) {
+        set_controller(0, RETRO_DEVICE_MDPAD_6B);
+        set_controller(1, RETRO_DEVICE_MDPAD_6B);
+    } else {
+        set_controller(0, RETRO_DEVICE_JOYPAD);
+        set_controller(1, RETRO_DEVICE_JOYPAD);
+    }
 
     struct retro_system_av_info av;
     memset(&av, 0, sizeof(av));

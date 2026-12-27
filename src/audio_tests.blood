@@ -109,7 +109,7 @@ test "YM2612 Timer B overflow sets the status flag and reloads" {
 }
 
 test "YM2612 busy flag stays set for 32 FM clocks after a data-port write" {
-    let mut_bus = bus_genesis(cartridge_blank(), false, false)
+    let mut_bus = bus_genesis(cartridge_blank(), false, false, -1)
     genesis_busreq_write(mut mut_bus.machine, 0x0100, true)
     genesis_reset_write(mut mut_bus.machine, 0x0100, true)
     mut_bus.vdp.master = 1000
@@ -238,7 +238,7 @@ test "synthetic PSG ROM run produces a changing waveform" {
         0x60, 0xFE
     ])?
     let cart = cartridge_from_rom(move rom)?
-    let result = genesis_run_headless(move cart, RegionSelect.NtscU, 6, 6)
+    let result = genesis_run_headless(move cart, RegionSelect.NtscU, 6, 6)?
     assert result.pcm.len() > 100
     let mut_changed = false
     let first = result.pcm[0]
@@ -257,7 +257,7 @@ test "synthetic PSG ROM run produces a changing waveform" {
 }
 
 test "headless PSG tone writes produce a changing waveform" {
-    let mut_bus = bus_genesis(cartridge_blank(), false, false)
+    let mut_bus = bus_genesis(cartridge_blank(), false, false, -1)
     let mut_cpu = m68k_new()
     genesis_write8(mut mut_bus, 0xC00011, 0x80)
     genesis_write8(mut mut_bus, 0xC00011, 0x10)
@@ -288,7 +288,7 @@ test "headless PSG tone writes produce a changing waveform" {
 }
 
 test "0xA11100 even-byte read reports Z80 bus grant in bit 0" {
-    let mut_bus = bus_genesis(cartridge_blank(), false, false)
+    let mut_bus = bus_genesis(cartridge_blank(), false, false, -1)
     mut_bus.machine.reset_released = true
     mut_bus.machine.busreq = false
     mut_bus.open_bus = 0xA55A
@@ -300,7 +300,7 @@ test "0xA11100 even-byte read reports Z80 bus grant in bit 0" {
 }
 
 test "68000 and Z80 can both write YM2612 and PSG registers" {
-    let mut_bus = bus_genesis(cartridge_blank(), false, false)
+    let mut_bus = bus_genesis(cartridge_blank(), false, false, -1)
     genesis_write8(mut mut_bus, 0xC00011, 0x9F)
     assert mut_bus.psg.regs[1] == 0x0F || mut_bus.psg.latch == 1
     genesis_busreq_write(mut mut_bus.machine, 0x0100, true)

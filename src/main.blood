@@ -12,7 +12,43 @@ priv fn write_err(msg: str) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn usage() -> str {
-    "usage: genesis [--version] [--headless] [--mcp] [--region auto|ntsc-u|ntsc-j|pal] [--frames N] [--checkpoint N] [--rgb PATH] [--wav PATH] [--m68000-suite FILE] [--z80-suite FILE] [--zex FILE] <rom>\n"
+    "usage: genesis [--version] [--headless] [--mcp] [--region auto|ntsc-u|ntsc-j|pal] [--frames N] [--checkpoint N] [--rgb PATH] [--wav PATH] [--press FRAME:MASK] [--press2 FRAME:MASK] [--pad 3|6] [--save-state PATH] [--load-state PATH] [--save-at N] [--rewind N] [--rewind-limit N] [--m68000-suite FILE] [--z80-suite FILE] [--zex FILE] <rom>\n"
+}
+
+priv fn parse_press(text: str) -> Option<(u32, u16)> {
+    let mut_colon = 0u64
+    let mut_found = false
+    loop (i: u64 = 0) {
+        if i >= text.len() {
+            break
+        }
+        if text.is_char_boundary(i) {
+            let ch: view str = text[i..i + 1]
+            if ch == ":" {
+                mut_colon = i
+                mut_found = true
+                break
+            }
+        }
+        continue(i + 1)
+    }
+    if !(mut_found) || mut_colon == 0 || mut_colon + 1 >= text.len() {
+        return Option.None
+    }
+    if !(text.is_char_boundary(mut_colon + 1)) {
+        return Option.None
+    }
+    let frame_text: view str = text[..mut_colon]
+    let mask_text: view str = text[mut_colon + 1..]
+    if parse_u32(frame_text.to_owned()) is Option.Some(frame) {
+        if parse_u32(mask_text.to_owned()) is Option.Some(mask) {
+            if frame == 0 || mask > 65535 {
+                return Option.None
+            }
+            return Option.Some((frame, mask.to_u16()))
+        }
+    }
+    Option.None
 }
 
 priv fn parse_u32(text: str) -> Option<u32> {
@@ -81,6 +117,9 @@ pub fn main() -> u8 {
         let wav_path = ""
         let mut_frames = 1u32
         let mut_checkpoint = 1u32
+        let mut_opts = headless_opts_default()
+        let save_path = ""
+        let load_path = ""
         let i = 0u64
         loop {
             if i >= args.len() {
@@ -172,6 +211,111 @@ pub fn main() -> u8 {
                     return write_err("genesis: --wav requires an output path")
                 }
                 wav_path = args[i + 1].clone()
+                i += 2
+                continue
+            }
+            if arg == "--press" {
+                if i + 1 >= args.len() {
+                    return write_err("genesis: --press requires FRAME:MASK")
+                }
+                if parse_press(args[i + 1]) is Option.Some(pair) {
+                    mut_opts.press0_frame = pair.0
+                    mut_opts.press0_mask = pair.1
+                } else {
+                    return write_err("genesis: --press requires FRAME:MASK")
+                }
+                i += 2
+                continue
+            }
+            if arg == "--press2" {
+                if i + 1 >= args.len() {
+                    return write_err("genesis: --press2 requires FRAME:MASK")
+                }
+                if parse_press(args[i + 1]) is Option.Some(pair) {
+                    mut_opts.press1_frame = pair.0
+                    mut_opts.press1_mask = pair.1
+                } else {
+                    return write_err("genesis: --press2 requires FRAME:MASK")
+                }
+                i += 2
+                continue
+            }
+            if arg == "--pad" {
+                if i + 1 >= args.len() {
+                    return write_err("genesis: --pad requires 3 or 6")
+                }
+                if args[i + 1] == "3" {
+                    mut_opts.six_override = 0
+                } else if args[i + 1] == "6" {
+                    mut_opts.six_override = 1
+                } else {
+                    return write_err("genesis: --pad requires 3 or 6")
+                }
+                i += 2
+                continue
+            }
+            if arg == "--save-state" {
+                if i + 1 >= args.len() {
+                    return write_err("genesis: --save-state requires an output path")
+                }
+                save_path = args[i + 1].clone()
+                mut_opts.save = true
+                i += 2
+                continue
+            }
+            if arg == "--load-state" {
+                if i + 1 >= args.len() {
+                    return write_err("genesis: --load-state requires a .bgen path")
+                }
+                load_path = args[i + 1].clone()
+                i += 2
+                continue
+            }
+            if arg == "--save-at" {
+                if i + 1 >= args.len() {
+                    return write_err("genesis: --save-at requires a positive integer")
+                }
+                if parse_u32(args[i + 1]) is Option.Some(value) {
+                    if value == 0 {
+                        return write_err("genesis: --save-at requires a positive integer")
+                    }
+                    mut_opts.save_at = value
+                } else {
+                    return write_err("genesis: --save-at requires a positive integer")
+                }
+                i += 2
+                continue
+            }
+            if arg == "--rewind" {
+                if i + 1 >= args.len() {
+                    return write_err("genesis: --rewind requires a positive integer")
+                }
+                if parse_u32(args[i + 1]) is Option.Some(value) {
+                    if value == 0 {
+                        return write_err("genesis: --rewind requires a positive integer")
+                    }
+                    mut_opts.rewind_back = value
+                    if mut_opts.rewind_limit == 0 {
+                        mut_opts.rewind_limit = 120
+                    }
+                } else {
+                    return write_err("genesis: --rewind requires a positive integer")
+                }
+                i += 2
+                continue
+            }
+            if arg == "--rewind-limit" {
+                if i + 1 >= args.len() {
+                    return write_err("genesis: --rewind-limit requires a positive integer")
+                }
+                if parse_u32(args[i + 1]) is Option.Some(value) {
+                    if value == 0 {
+                        return write_err("genesis: --rewind-limit requires a positive integer")
+                    }
+                    mut_opts.rewind_limit = value
+                } else {
+                    return write_err("genesis: --rewind-limit requires a positive integer")
+                }
                 i += 2
                 continue
             }
@@ -303,18 +447,44 @@ pub fn main() -> u8 {
             if cart_battery_dirty(cart) {
                 persist_sav_atomic(cart.save_path, cart_battery_bytes(cart).view_of())?
             }
-            let result = genesis_run_headless(cart, region_select(region_name), mut_frames, mut_checkpoint)
+            if !(load_path.is_empty()) {
+                mut_opts.load_bytes = std.sys.Fs.read(load_path)?
+            }
+            let result = genesis_run_headless_opts(cart, region_select(region_name), mut_frames, mut_checkpoint, mut_opts)?
             if !(rgb_path.is_empty()) {
                 std.sys.Fs.write(rgb_path, result.rgb)?
             }
             if !(wav_path.is_empty()) {
                 std.sys.Fs.write(wav_path, result.wav)?
             }
-            std.sys.Stdio.write_out("width=${result.width}\nheight=${result.height}\naudio_frames=${result.audio_frames}\n")?
+            if !(save_path.is_empty()) {
+                std.sys.Fs.write(save_path, result.state)?
+            }
+            std.sys.Stdio.write_out("width=${result.width}\nheight=${result.height}\naudio_frames=${result.audio_frames}\nversion=${result.version}\nlines=${result.lines_per_frame}\n")?
             true
         } catch {
             PersistError.AbortedBeforeRename => {
                 std.sys.Stdio.eprintln("genesis: battery save was aborted before rename")
+                false
+            },
+            StateError.Truncated => {
+                std.sys.Stdio.eprintln("genesis: ${state_error_message(.Truncated)}")
+                false
+            },
+            StateError.BadMagic => {
+                std.sys.Stdio.eprintln("genesis: ${state_error_message(.BadMagic)}")
+                false
+            },
+            StateError.UnknownVersion => {
+                std.sys.Stdio.eprintln("genesis: ${state_error_message(.UnknownVersion)}")
+                false
+            },
+            StateError.RomMismatch => {
+                std.sys.Stdio.eprintln("genesis: ${state_error_message(.RomMismatch)}")
+                false
+            },
+            StateError.Corrupt => {
+                std.sys.Stdio.eprintln("genesis: ${state_error_message(.Corrupt)}")
                 false
             },
             LoadError.Unreadable => {

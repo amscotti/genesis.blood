@@ -1,0 +1,239 @@
+namespace genesis
+
+priv fn phase6_rom() -> Vec<u8> fails { std.NotFound } {
+    let rom = synthetic_rom_sized(0x400)?
+    let _ssp = write_u32_be(mut rom, 0, 0x00FFFE00)?
+    let _pc = write_u32_be(mut rom, 4, 0x00000200)?
+    let _bra = write_u16_be(mut rom, 0x200, 0x60FE)?
+    rom
+}
+
+priv fn pad_out(mut pad: GenesisPad, high: bool, master: u32) {
+    pad_write(mut pad, if high { 0x40u8 } else { 0u8 }, 0x40, master)
+}
+
+priv fn bytes_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pcm_eq(a: Vec<i16>, b: Vec<i16>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "3-button TH high and low reads expose CBRLDU and SA00DU" {
+    let mut_pad = pad_new(false, false)
+    mut_pad.buttons = PAD_UP | PAD_B | PAD_C | PAD_A | PAD_START
+    pad_out(mut mut_pad, true, 0)
+    let hi = pad_read(mut mut_pad, 0)
+    assert (hi & 0x40) != 0
+    assert (hi & 0x01) == 0
+    assert (hi & 0x10) == 0
+    assert (hi & 0x20) == 0
+    assert (hi & 0x02) != 0
+    pad_out(mut mut_pad, false, 10)
+    let lo = pad_read(mut mut_pad, 10)
+    assert (lo & 0x40) == 0
+    assert (lo & 0x01) == 0
+    assert (lo & 0x10) == 0
+    assert (lo & 0x20) == 0
+    assert (lo & 0x0C) == 0
+}
+
+test "6-button TH sequence reports the signature and X Y Z Mode" {
+    let mut_pad = pad_new(true, false)
+    mut_pad.buttons = PAD_X | PAD_Y | PAD_Z | PAD_MODE | PAD_A | PAD_START
+    pad_out(mut mut_pad, true, 0)
+    pad_out(mut mut_pad, false, 20)
+    let _r1 = pad_read(mut mut_pad, 20)
+    pad_out(mut mut_pad, true, 40)
+    pad_out(mut mut_pad, false, 60)
+    let _r3 = pad_read(mut mut_pad, 60)
+    pad_out(mut mut_pad, true, 80)
+    pad_out(mut mut_pad, false, 100)
+    let sig = pad_read(mut mut_pad, 100)
+    assert (sig & 0x0F) == 0
+    pad_out(mut mut_pad, true, 120)
+    let extra = pad_read(mut mut_pad, 120)
+    assert (extra & 0x40) != 0
+    assert (extra & 0x01) == 0
+    assert (extra & 0x02) == 0
+    assert (extra & 0x04) == 0
+    assert (extra & 0x08) == 0
+    pad_out(mut mut_pad, false, 140)
+    let last = pad_read(mut mut_pad, 140)
+    assert (last & 0x0F) == 0x0F
+    assert (last & 0x10) == 0
+    assert (last & 0x20) == 0
+}
+
+test "3-button pads never produce the 6-button signature" {
+    let mut_pad = pad_new(false, false)
+    mut_pad.buttons = PAD_X | PAD_Y | PAD_Z | PAD_MODE
+    pad_out(mut mut_pad, true, 0)
+    pad_out(mut mut_pad, false, 20)
+    pad_out(mut mut_pad, true, 40)
+    pad_out(mut mut_pad, false, 60)
+    pad_out(mut mut_pad, true, 80)
+    pad_out(mut mut_pad, false, 100)
+    let sig = pad_read(mut mut_pad, 100)
+    assert (sig & 0x0F) != 0
+}
+
+test "6-button counter resets after about 1.5 ms of idle TH time" {
+    let mut_pad = pad_new(true, false)
+    mut_pad.buttons = PAD_MODE
+    pad_out(mut mut_pad, true, 0)
+    pad_out(mut mut_pad, false, 10)
+    pad_out(mut mut_pad, true, 20)
+    pad_out(mut mut_pad, false, 30)
+    pad_out(mut mut_pad, true, 40)
+    pad_out(mut mut_pad, false, 50)
+    pad_out(mut mut_pad, true, 60)
+    pad_out(mut mut_pad, false, 70)
+    assert mut_pad.counter == 6
+    let later = 70 + PAD_TIMEOUT_NTSC + 1
+    let _idle = pad_read(mut mut_pad, later)
+    assert mut_pad.counter == 0
+    pad_out(mut mut_pad, true, later)
+    let hi = pad_read(mut mut_pad, later)
+    assert (hi & 0x0F) == 0x0F
+}
+
+test "two controller ports keep independent button state" {
+    let mut_bus = bus_genesis(cartridge_blank(), false, false, 0)
+    mut_bus.pad0.buttons = PAD_A
+    mut_bus.pad1.buttons = PAD_START
+    io_write(mut mut_bus, 0x04, 0x40)
+    io_write(mut mut_bus, 0x05, 0x40)
+    io_write(mut mut_bus, 0x01, 0x00)
+    io_write(mut mut_bus, 0x02, 0x00)
+    let port0 = io_read(mut mut_bus, 0x01)
+    let port1 = io_read(mut mut_bus, 0x02)
+    assert (port0 & 0x10) == 0
+    assert (port0 & 0x20) != 0
+    assert (port1 & 0x20) == 0
+    assert (port1 & 0x10) != 0
+}
+
+test "region selection sets the version register and scanline count" {
+    let ntsc_u = io_reset(false, false)
+    let ntsc_j = io_reset(false, true)
+    let pal = io_reset(true, false)
+    let pal_j = io_reset(true, true)
+    assert ntsc_u[0] == 0xA0
+    assert ntsc_j[0] == 0x20
+    assert pal[0] == 0xE0
+    assert pal_j[0] == 0x60
+    let ntsc_bus = bus_genesis(cartridge_blank(), false, false, -1)
+    let pal_bus = bus_genesis(cartridge_blank(), true, false, -1)
+    assert ntsc_bus.vdp.lines_per_frame == 262
+    assert pal_bus.vdp.lines_per_frame == 313
+    assert ntsc_bus.machine.lines_per_frame == 262
+    assert pal_bus.machine.lines_per_frame == 313
+    assert ntsc_bus.io_regs[0] == 0xA0
+    assert pal_bus.io_regs[0] == 0xE0
+}
+
+test "headless NTSC and PAL runs report version register and line counts" {
+    let rom = phase6_rom()?
+    let ntsc = genesis_run_headless(cartridge_from_rom(rom.clone())?, RegionSelect.NtscU, 2, 2)?
+    let japan = genesis_run_headless(cartridge_from_rom(rom.clone())?, RegionSelect.NtscJ, 2, 2)?
+    let pal = genesis_run_headless(cartridge_from_rom(rom)?, RegionSelect.Pal, 2, 2)?
+    assert ntsc.version == 0xA0
+    assert japan.version == 0x20
+    assert pal.version == 0xE0
+    assert ntsc.lines_per_frame == 262
+    assert japan.lines_per_frame == 262
+    assert pal.lines_per_frame == 313
+}
+
+test ".bgen save states round-trip and reject unknown versions" {
+    let rom = phase6_rom()?
+    let mut_opts = headless_opts_default()
+    mut_opts.save = true
+    mut_opts.save_at = 4
+    mut_opts.press0_frame = 1
+    mut_opts.press0_mask = 2
+    let saved = genesis_run_headless_opts(cartridge_from_rom(rom.clone())?, RegionSelect.NtscU, 4, 4, mut_opts)?
+    assert saved.state.len() > 16
+    assert saved.state[0] == 0x42
+    assert saved.state[1] == 0x47
+    assert saved.state[2] == 0x45
+    assert saved.state[3] == 0x4E
+    let continued = genesis_run_headless_opts(cartridge_from_rom(rom.clone())?, RegionSelect.NtscU, 8, 8, {
+        let next = headless_opts_default()
+        next.press0_frame = 1
+        next.press0_mask = 2
+        next
+    })?
+    let mut_load = headless_opts_default()
+    mut_load.load_bytes = saved.state.clone()
+    mut_load.press0_frame = 1
+    mut_load.press0_mask = 2
+    let resumed = genesis_run_headless_opts(cartridge_from_rom(rom.clone())?, RegionSelect.NtscU, 8, 8, mut_load)?
+    assert bytes_eq(continued.rgb, resumed.rgb)
+    let mut_bad = saved.state.clone()
+    let _v = std.Vec.replace(mut mut_bad, 4, 99)?
+    let mut_bus = bus_genesis(cartridge_from_rom(rom)?, false, false, -1)
+    let failed = try {
+        let _loaded = state_load(move mut_bad, move mut_bus)?
+        false
+    } catch {
+        StateError.UnknownVersion => true,
+        StateError.Truncated => false,
+        StateError.BadMagic => false,
+        StateError.RomMismatch => false,
+        StateError.Corrupt => false,
+    }
+    assert failed
+}
+
+test "save-state continuation matches an uninterrupted run of frames and audio" {
+    let rom = phase6_rom()?
+    let mut_full = headless_opts_default()
+    mut_full.press0_frame = 2
+    mut_full.press0_mask = 8
+    let uninterrupted = genesis_run_headless_opts(cartridge_from_rom(rom.clone())?, RegionSelect.NtscU, 10, 10, mut_full)?
+    let mut_save = headless_opts_default()
+    mut_save.save = true
+    mut_save.save_at = 5
+    mut_save.press0_frame = 2
+    mut_save.press0_mask = 8
+    let saved = genesis_run_headless_opts(cartridge_from_rom(rom.clone())?, RegionSelect.NtscU, 5, 5, mut_save)?
+    let mut_load = headless_opts_default()
+    mut_load.load_bytes = saved.state
+    mut_load.press0_frame = 2
+    mut_load.press0_mask = 8
+    let resumed = genesis_run_headless_opts(cartridge_from_rom(rom)?, RegionSelect.NtscU, 10, 10, mut_load)?
+    assert bytes_eq(uninterrupted.rgb, resumed.rgb)
+    assert pcm_eq(uninterrupted.pcm, resumed.pcm)
+}
+
+test "rewind restores an earlier frame and stays inside the configured bound" {
+    let rom = phase6_rom()?
+    let at_four = genesis_run_headless(cartridge_from_rom(rom.clone())?, RegionSelect.NtscU, 4, 4)?
+    let mut_opts = headless_opts_default()
+    mut_opts.rewind_limit = 3
+    mut_opts.rewind_bytes = 8_388_608
+    mut_opts.rewind_back = 2
+    let rewound = genesis_run_headless_opts(cartridge_from_rom(rom)?, RegionSelect.NtscU, 6, 6, mut_opts)?
+    assert bytes_eq(at_four.rgb, rewound.rgb)
+    assert rewound.rewind_frames <= 3
+    assert rewound.rewind_bytes <= 8_388_608
+}
