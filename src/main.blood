@@ -12,7 +12,7 @@ priv fn write_err(msg: str) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn usage() -> str {
-    "usage: genesis [--version] [--headless] [--mcp] [--region auto|ntsc-u|ntsc-j|pal] [--m68000-suite FILE] <rom>\n"
+    "usage: genesis [--version] [--headless] [--mcp] [--region auto|ntsc-u|ntsc-j|pal] [--m68000-suite FILE] [--z80-suite FILE] [--zex FILE] <rom>\n"
 }
 
 priv fn is_flag(arg: str) -> bool {
@@ -56,6 +56,8 @@ pub fn main() -> u8 {
         }
         let rom = ""
         let suite = ""
+        let z80_suite = ""
+        let zex = ""
         let region_name = "auto"
         let i = 0u64
         loop {
@@ -71,6 +73,22 @@ pub fn main() -> u8 {
                     return write_err("genesis: --m68000-suite requires a json.bin path")
                 }
                 suite = args[i + 1].clone()
+                i += 2
+                continue
+            }
+            if arg == "--z80-suite" {
+                if i + 1 >= args.len() {
+                    return write_err("genesis: --z80-suite requires a json path")
+                }
+                z80_suite = args[i + 1].clone()
+                i += 2
+                continue
+            }
+            if arg == "--zex" {
+                if i + 1 >= args.len() {
+                    return write_err("genesis: --zex requires a .com path")
+                }
+                zex = args[i + 1].clone()
                 i += 2
                 continue
             }
@@ -100,6 +118,64 @@ pub fn main() -> u8 {
             }
             rom = arg.clone()
             i += 1
+        }
+        if !(z80_suite.is_empty()) {
+            let score = try {
+                run_z80_suite_path(z80_suite)?
+            } catch {
+                Z80SuiteError.Truncated => {
+                    std.sys.Stdio.eprintln("genesis: truncated z80 suite $z80_suite")
+                    return 1
+                },
+                Z80SuiteError.BadJson => {
+                    std.sys.Stdio.eprintln("genesis: malformed z80 suite $z80_suite")
+                    return 1
+                },
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("genesis: z80 suite cannot be read: $z80_suite")
+                    return 1
+                },
+            }
+            try {
+                std.sys.Stdio.write_out("passed ${score.passed} failed ${score.failed} total ${score.total}\n")?
+            } catch {
+                std.sys.IoError { .. } => {
+                    return 1
+                },
+            }
+            if score.failed != 0 {
+                if !(score.first_fail.is_empty()) {
+                    std.sys.Stdio.eprintln("genesis: first failing ${score.first_fail}")
+                }
+                return 1
+            }
+            return 0
+        }
+        if !(zex.is_empty()) {
+            let result = try {
+                run_zex_path(zex)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("genesis: ZEX program cannot be read: $zex")
+                    return 1
+                },
+            }
+            try {
+                std.sys.Stdio.write_out(result.output)?
+                if !(result.output.ends_with("\n")) {
+                    std.sys.Stdio.write_out("\n")?
+                }
+                std.sys.Stdio.write_out("zex groups_ok ${result.groups_ok} groups_fail ${result.groups_fail}\n")?
+            } catch {
+                std.sys.IoError { .. } => {
+                    return 1
+                },
+            }
+            if !(result.ok) {
+                std.sys.Stdio.eprintln("genesis: ZEX program did not report OK for every group")
+                return 1
+            }
+            return 0
         }
         if !(suite.is_empty()) {
             let score = try {

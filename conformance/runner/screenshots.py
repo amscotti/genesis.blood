@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write 3x-upscaled side-by-side comparison PNGs for Phase 2."""
+"""Write 3x-upscaled side-by-side comparison PNGs for Phase 3."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from oracle_run import CORE, ORACLE, ROOT, run_oracle
 from pngutil import blank_frame, pixel_diff, render_side_by_side, write_png
 
 MANIFEST = ROOT / "conformance" / "manifest.toml"
-PHASE = 2
+PHASE = 3
 OUT = ROOT / "conformance" / "reports" / "screenshots" / f"phase-{PHASE}"
 GENESIS = ROOT / "build" / "genesis"
 
@@ -82,7 +82,7 @@ def main() -> int:
                 text=True,
             )
             if proc.returncode == 0:
-                raise SystemExit("screenshots: Phase 2 genesis unexpectedly produced a framebuffer")
+                raise SystemExit("screenshots: Phase 3 genesis unexpectedly produced a framebuffer")
             left = blank_frame(width, height)
             right = oracle_a["rgb"]
             left_label = "genesis.blood"

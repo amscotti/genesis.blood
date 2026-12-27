@@ -1,0 +1,129 @@
+namespace genesis
+
+priv struct ZexResult {
+    ok: bool
+    output: str
+    groups_ok: u32
+    groups_fail: u32
+}
+
+priv fn z80_bus_cpm() -> Z80Bus {
+    Z80Bus {
+        kind: Z80BusKind.Cpm
+        ram: Vec.filled(65_536, 0u8)
+        log: []
+        ports: []
+        port_in: []
+        port_in_at: 0
+        logging: false
+        last_addr: 0
+        cpm_out: []
+        genesis_zram: []
+        genesis_bank: 0
+        genesis_rom: []
+        genesis_wram: []
+    }
+}
+
+priv fn zex_bdos(mut cpu: Z80, mut bus: Z80Bus) -> bool {
+    match cpu.c {
+        0 => {
+            return true
+        },
+        2 => {
+            bus.cpm_out.push(cpu.e)
+        },
+        9 => {
+            let addr = z80_de(cpu)
+            let pos = addr
+            loop {
+                if pos == 0 && addr != 0 {
+                    break
+                }
+                let ch = bus.ram[pos.to_u64()]
+                if ch == '$' {
+                    break
+                }
+                bus.cpm_out.push(ch)
+                if pos == 0xFFFF {
+                    break
+                }
+                pos = z80_u16_add(pos, 1)
+            }
+        },
+        _ => {},
+    }
+    let lo = bus.ram[cpu.sp.to_u64()]
+    cpu.sp = z80_u16_add(cpu.sp, 1)
+    let hi = bus.ram[cpu.sp.to_u64()]
+    cpu.sp = z80_u16_add(cpu.sp, 1)
+    cpu.pc = lo.to_u16() | (hi.to_u16() << 8)
+    false
+}
+
+priv fn zex_count_groups(output: str) -> (u32, u32) {
+    let ok = 0u32
+    let fail = 0u32
+    let line = ""
+    for i in 0..output.len() {
+        let ch = output.byte(i)
+        if ch == '\n' || ch == '\r' {
+            if std.text.contains(line, "OK") {
+                ok += 1
+            }
+            if std.text.contains(line, "ERROR") || std.text.contains(line, "FAIL") {
+                fail += 1
+            }
+            line = ""
+        } else {
+            let one: [u8] = [ch]
+            line = "${line}${std.text.from_utf8_lossy(one)}"
+        }
+    }
+    if std.text.contains(line, "OK") {
+        ok += 1
+    }
+    if std.text.contains(line, "ERROR") || std.text.contains(line, "FAIL") {
+        fail += 1
+    }
+    (ok, fail)
+}
+
+priv fn run_zex_bytes(bytes: [u8]) -> ZexResult {
+    let cpu = z80_new()
+    let bus = z80_bus_cpm()
+    cpu.pc = 0x0100
+    cpu.sp = 0xF000
+    cpu.suite = false
+    bus.ram[5] = 0xC9
+    for i in 0..bytes.len() {
+        let addr = 0x0100 + i
+        if addr < 65_536 {
+            bus.ram[addr] = bytes[i]
+        }
+    }
+    let steps = 0u64
+    let done = false
+    while !(done) && steps < 50_000_000_000 {
+        if cpu.pc == 0 {
+            done = true
+            break
+        }
+        if cpu.pc == 5 {
+            done = zex_bdos(mut cpu, mut bus)
+            steps += 1
+            continue
+        }
+        z80_step(mut cpu, mut bus)
+        steps += 1
+    }
+    let output = std.text.from_utf8_lossy(bus.cpm_out.view_of())
+    let counts = zex_count_groups(output)
+    let finished = done && counts.1 == 0 && counts.0 > 0 && !(std.text.contains(output, "ERROR"))
+    ZexResult { ok: finished, output, groups_ok: counts.0, groups_fail: counts.1 }
+}
+
+priv fn run_zex_path(path: str) -> ZexResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    run_zex_bytes(bytes.view_of())
+}

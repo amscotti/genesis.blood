@@ -1,0 +1,182 @@
+namespace genesis
+
+/// Genesis Z80 address map, bank register, and 68k window helpers.
+priv fn z80_genesis_read(mut bus: Z80Bus, addr: u16) -> u8 {
+    if addr < 0x4000 {
+        return bus.genesis_zram[(addr & 0x1FFF).to_u64()]
+    }
+    if addr < 0x6000 {
+        return bus.genesis_zram[(addr & 0x1FFF).to_u64()]
+    }
+    if addr < 0x6100 {
+        return 0xFF
+    }
+    if addr < 0x7F00 {
+        return 0xFF
+    }
+    if addr < 0x8000 {
+        return 0xFF
+    }
+    let mapped = bus.genesis_bank | (addr.to_u32() & 0x7FFF)
+    if mapped < bus.genesis_rom.len().to_u32() {
+        return bus.genesis_rom[mapped.to_u64()]
+    }
+    if mapped >= 0xE00000 && mapped < 0x1000000 {
+        return bus.genesis_wram[(mapped & 0xFFFF).to_u64()]
+    }
+    0xFF
+}
+
+priv fn z80_genesis_write(mut bus: Z80Bus, addr: u16, value: u8) {
+    if addr < 0x4000 {
+        bus.genesis_zram[(addr & 0x1FFF).to_u64()] = value
+        return
+    }
+    if addr < 0x6000 {
+        bus.genesis_zram[(addr & 0x1FFF).to_u64()] = value
+        return
+    }
+    if addr >= 0x6000 && addr < 0x6100 {
+        bus.genesis_bank = ((bus.genesis_bank >> 1) | ((value.to_u32() & 1) << 23)) & 0xFF8000
+        return
+    }
+    if addr >= 0x8000 {
+        let mapped = bus.genesis_bank | (addr.to_u32() & 0x7FFF)
+        if mapped >= 0xE00000 && mapped < 0x1000000 {
+            bus.genesis_wram[(mapped & 0xFFFF).to_u64()] = value
+        }
+    }
+}
+
+priv fn z80_genesis_in(_bus: Z80Bus, _addr: u16) -> u8 {
+    0xFF
+}
+
+priv fn z80_genesis_out(bus: Z80Bus, _addr: u16, _value: u8) {
+    let _keep = bus.kind
+}
+
+@derive(Copy, Eq, Show)
+priv struct GenesisMachine {
+    busreq: bool
+    reset_released: bool
+    z80_irq: bool
+    bank: u32
+    line: u16
+    lines_per_frame: u16
+    viewport_h: u16
+    master: u64
+    m68k_debt: u64
+    z80_debt: u64
+}
+
+priv fn genesis_new() -> GenesisMachine {
+    GenesisMachine {
+        busreq: true
+        reset_released: false
+        z80_irq: false
+        bank: 0
+        line: 0
+        lines_per_frame: 262
+        viewport_h: 224
+        master: 0
+        m68k_debt: 0
+        z80_debt: 0
+    }
+}
+
+priv fn genesis_zstate(machine: GenesisMachine) -> u8 {
+    let mut_state = 0u8
+    if machine.reset_released {
+        mut_state = mut_state | 1
+    }
+    if machine.busreq {
+        mut_state = mut_state | 2
+    }
+    mut_state
+}
+
+priv fn genesis_z80_granted(machine: GenesisMachine) -> bool {
+    genesis_zstate(machine) == 3
+}
+
+priv fn genesis_busreq_write(mut machine: GenesisMachine, value: u16, word: bool) {
+    let bit = if word {
+        (value & 0x0100) != 0
+    } else {
+        (value & 0x0001) != 0
+    }
+    machine.busreq = bit
+}
+
+priv fn genesis_reset_write(mut machine: GenesisMachine, value: u16, word: bool) {
+    let bit = if word {
+        (value & 0x0100) != 0
+    } else {
+        (value & 0x0001) != 0
+    }
+    machine.reset_released = bit
+}
+
+priv fn genesis_busack_read(machine: GenesisMachine, prefetch: u16, word: bool) -> u16 {
+    if word {
+        let granted_bit = if genesis_z80_granted(machine) { 0u16 } else { 0x0100 }
+        (prefetch & 0xFEFF) | granted_bit
+    } else {
+        let granted_bit = if genesis_z80_granted(machine) { 0u16 } else { 0x0001 }
+        (prefetch & 0xFFFE) | granted_bit
+    }
+}
+
+priv fn genesis_68k_z80_read(machine: GenesisMachine, zram: Vec<u8>, addr: u32, word: bool, open_bus: u16) -> u16 {
+    if !(genesis_z80_granted(machine)) {
+        return open_bus
+    }
+    let offset = (addr & 0x1FFF).to_u64()
+    let byte = zram[offset]
+    if word {
+        (byte.to_u16() << 8) | byte.to_u16()
+    } else if (addr & 1) == 0 {
+        byte.to_u16() << 8
+    } else {
+        byte.to_u16()
+    }
+}
+
+priv fn genesis_68k_z80_write(machine: GenesisMachine, mut zram: Vec<u8>, addr: u32, value: u16, word: bool) {
+    if !(genesis_z80_granted(machine)) {
+        return
+    }
+    let offset = (addr & 0x1FFF).to_u64()
+    let byte = if word {
+        (value >> 8).to_u8()
+    } else if (addr & 1) == 0 {
+        (value >> 8).to_u8()
+    } else {
+        (value & 0xFF).to_u8()
+    }
+    zram[offset] = byte
+}
+
+priv fn genesis_vblank_line(machine: GenesisMachine) -> bool {
+    machine.line == machine.viewport_h
+}
+
+priv fn genesis_advance_line(mut machine: GenesisMachine) {
+    machine.z80_irq = genesis_vblank_line(machine)
+    machine.line = machine.line.wrapping_add(1)
+    if machine.line >= machine.lines_per_frame {
+        machine.line = 0
+    }
+}
+
+priv fn genesis_run_master(mut machine: GenesisMachine, cycles: u64) -> (u64, u64) {
+    machine.master += cycles
+    machine.m68k_debt += cycles
+    machine.z80_debt += cycles
+    let m68k_cycles = machine.m68k_debt / 7
+    let z80_cycles = machine.z80_debt / 15
+    machine.m68k_debt = machine.m68k_debt % 7
+    machine.z80_debt = machine.z80_debt % 15
+    (m68k_cycles, z80_cycles)
+}

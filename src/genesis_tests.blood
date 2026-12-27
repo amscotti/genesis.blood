@@ -1,0 +1,123 @@
+namespace genesis
+
+test "BUSREQ assertion grants the Z80 bus and release restores Z80 ownership" {
+    let machine = genesis_new()
+    machine.busreq = false
+    machine.reset_released = true
+    assert !(genesis_z80_granted(machine))
+    genesis_busreq_write(mut machine, 0x0001, false)
+    assert machine.busreq
+    assert genesis_z80_granted(machine)
+    genesis_busreq_write(mut machine, 0x0000, false)
+    assert !(machine.busreq)
+    assert !(genesis_z80_granted(machine))
+    genesis_busreq_write(mut machine, 0x0100, true)
+    assert genesis_z80_granted(machine)
+}
+
+test "RESET hold keeps the Z80 bus unavailable and release restarts it" {
+    let machine = genesis_new()
+    genesis_busreq_write(mut machine, 0x0100, true)
+    assert !(machine.reset_released)
+    assert !(genesis_z80_granted(machine))
+    genesis_reset_write(mut machine, 0x0001, false)
+    assert machine.reset_released
+    assert genesis_z80_granted(machine)
+    genesis_reset_write(mut machine, 0x0000, false)
+    assert !(machine.reset_released)
+    assert !(genesis_z80_granted(machine))
+}
+
+test "0xA11100 status bit reads bus grant from even byte and word" {
+    let machine = genesis_new()
+    machine.reset_released = true
+    machine.busreq = false
+    let open = genesis_busack_read(machine, 0xA55A, false)
+    assert (open & 0x0001) != 0
+    genesis_busreq_write(mut machine, 0x0001, false)
+    let granted = genesis_busack_read(machine, 0xA55A, false)
+    assert (granted & 0x0001) == 0
+    let granted_word = genesis_busack_read(machine, 0xA55A, true)
+    assert (granted_word & 0x0100) == 0
+    genesis_reset_write(mut machine, 0x0000, false)
+    let held = genesis_busack_read(machine, 0xA55A, true)
+    assert (held & 0x0100) != 0
+}
+
+test "68000 Z80 RAM access works when granted and returns open bus otherwise" {
+    let machine = genesis_new()
+    let zram = Vec.filled(8_192, 0u8)
+    zram[0x0010] = 0x5A
+    machine.reset_released = true
+    machine.busreq = false
+    let denied = genesis_68k_z80_read(machine, zram, 0xA00010, false, 0x1234)
+    assert denied == 0x1234
+    genesis_68k_z80_write(machine, mut zram, 0xA00010, 0x9900, false)
+    assert zram[0x0010] == 0x5A
+    genesis_busreq_write(mut machine, 0x0100, true)
+    let byte = genesis_68k_z80_read(machine, zram, 0xA00010, false, 0x1234)
+    assert byte == 0x5A00
+    let word = genesis_68k_z80_read(machine, zram, 0xA00010, true, 0x1234)
+    assert word == 0x5A5A
+    genesis_68k_z80_write(machine, mut zram, 0xA00011, 0x00C3, false)
+    assert zram[0x0011] == 0xC3
+    genesis_68k_z80_write(machine, mut zram, 0xA00012, 0xBEEF, true)
+    assert zram[0x0012] == 0xBE
+}
+
+test "Z80 9-bit serial bank register shifts into 68000 ROM space" {
+    let bus = z80_bus_suite(false)
+    bus.kind = Z80BusKind.Genesis
+    bus.genesis_zram = Vec.filled(8_192, 0u8)
+    bus.genesis_rom = Vec.filled(4_194_304, 0u8)
+    bus.genesis_wram = Vec.filled(65_536, 0u8)
+    bus.genesis_bank = 0
+    bus.genesis_rom[0x000123] = 0x11
+    bus.genesis_rom[0x200123] = 0x22
+    let bits = [0u8, 0, 0, 0, 0, 0, 1, 0, 0]
+    for i in 0..9 {
+        z80_genesis_write(mut bus, 0x6000, bits[i])
+    }
+    assert bus.genesis_bank == 0x200000
+    assert z80_genesis_read(mut bus, 0x8123) == 0x22
+    z80_genesis_write(mut bus, 0x00AA, 0x77)
+    assert bus.genesis_zram[0x00AA] == 0x77
+    assert z80_genesis_read(mut bus, 0x20AA) == 0x77
+}
+
+test "master-clock scheduler advances 68000 and Z80 with integer ratios" {
+    let machine = genesis_new()
+    let first = genesis_run_master(mut machine, 7)
+    assert first.0 == 1
+    assert first.1 == 0
+    let second = genesis_run_master(mut machine, 8)
+    assert second.0 == 1
+    assert second.1 == 1
+    let bulk = genesis_run_master(mut machine, 90)
+    assert bulk.0 == 13
+    assert bulk.1 == 6
+    assert machine.m68k_debt == 0
+    assert machine.z80_debt == 0
+    let m68k_total = 0u64
+    let z80_total = 0u64
+    for _i in 0..1000 {
+        let step = genesis_run_master(mut machine, 1)
+        m68k_total += step.0
+        z80_total += step.1
+    }
+    assert machine.master == 7 + 8 + 90 + 1000
+    assert (1 + 1 + 13 + m68k_total) * 7 + machine.m68k_debt == machine.master
+    assert (0 + 1 + 6 + z80_total) * 15 + machine.z80_debt == machine.master
+}
+
+test "VBlank asserts Z80 INT for one scanline" {
+    let machine = genesis_new()
+    machine.line = 223
+    genesis_advance_line(mut machine)
+    assert !(machine.z80_irq)
+    machine.line = 224
+    genesis_advance_line(mut machine)
+    assert machine.z80_irq
+    genesis_advance_line(mut machine)
+    assert !(machine.z80_irq)
+}
