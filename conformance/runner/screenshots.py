@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write 3x-upscaled side-by-side comparison PNGs for Phase 4."""
+"""Write 3x-upscaled side-by-side comparison PNGs for Phase 5."""
 
 from __future__ import annotations
 
@@ -9,11 +9,12 @@ import sys
 import tomllib
 from pathlib import Path
 
+from audio_roms import write_roms
 from oracle_run import CORE, ORACLE, ROOT, run_oracle
 from pngutil import pixel_diff, render_side_by_side, write_png
 
 MANIFEST = ROOT / "conformance" / "manifest.toml"
-PHASE = 4
+PHASE = 5
 PHASE4_ROMS = {
     "vdpfifotesting",
     "spritemaskingtestrom",
@@ -43,6 +44,18 @@ def rom_cases(manifest: dict) -> list[dict]:
                 "press": item.get("press"),
             }
         )
+    roms = write_roms(ROOT / "conformance" / "reports" / "work" / "audio-roms")
+    for item in manifest["audio_rom"]:
+        cases.append(
+            {
+                "id": item["id"],
+                "path": roms[item["kind"]],
+                "region": item["region"],
+                "checkpoint_frame": item["checkpoint_frame"],
+                "frames": item["frames"],
+                "press": None,
+            }
+        )
     return cases
 
 
@@ -60,7 +73,7 @@ def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     written = []
     for case in rom_cases(manifest):
-        if case["id"] not in PHASE4_ROMS:
+        if case["id"] not in PHASE4_ROMS and case["id"] not in {"fm_tone", "dac_pcm", "psg_tone"}:
             continue
         work = ROOT / "conformance" / "reports" / "work" / "screenshots" / case["id"]
         oracle_a = run_oracle(

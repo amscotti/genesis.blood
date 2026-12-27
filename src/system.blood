@@ -238,22 +238,35 @@ priv fn genesis_dma_update(mut bus: M68kBus, cycles: u32) {
     }
 }
 
-priv fn genesis_fm_read(bus: M68kBus, addr: u32) -> u8 {
+priv fn genesis_audio_sync(mut bus: M68kBus, cycles: u32) {
+    audio_run_until(mut bus.audio, cycles, mut bus.ym, mut bus.psg)
+}
+
+priv fn genesis_fm_read(mut bus: M68kBus, addr: u32) -> u8 {
     if (addr & 3) != 0 {
         return 0
     }
+    genesis_audio_sync(mut bus, bus.vdp.master)
+    let status = ym2612_read(bus.ym)
     if bus.vdp.master < bus.fm_busy_until {
-        0x80
+        status | 0x80
     } else {
-        0
+        status
     }
 }
 
-priv fn genesis_fm_write(mut bus: M68kBus, addr: u32, _value: u8) {
+priv fn genesis_fm_write(mut bus: M68kBus, addr: u32, value: u8) {
     if (addr & 1) != 0 {
         let cycles = bus.vdp.master
+        genesis_audio_sync(mut bus, cycles)
         bus.fm_busy_until = (((cycles + 41) / 42) + 32) * 42
     }
+    ym2612_write(mut bus.ym, addr, value)
+}
+
+priv fn genesis_psg_write(mut bus: M68kBus, value: u8) {
+    genesis_audio_sync(mut bus, bus.vdp.master)
+    psg_write(mut bus.psg, bus.vdp.master, value)
 }
 
 priv fn genesis_read16(mut bus: M68kBus, addr: u32) -> u16 {
@@ -262,8 +275,13 @@ priv fn genesis_read16(mut bus: M68kBus, addr: u32) -> u16 {
     if even < 0x400000 {
         mut_value = cart_read16(bus.cart, even)
     } else if even >= 0xA04000 && even <= 0xA05FFF {
-        let value = genesis_fm_read(bus, even)
-        mut_value = (value.to_u16() << 8) | value.to_u16()
+        if genesis_z80_granted(bus.machine) {
+            bus.vdp.master = bus.vdp.master.wrapping_add(7)
+            bus.live_clock = bus.live_clock + 1
+            bus.stall_cycles = bus.stall_cycles + 1
+            let value = genesis_fm_read(mut bus, even)
+            mut_value = (value.to_u16() << 8) | value.to_u16()
+        }
     } else if even >= 0xA00000 && even <= 0xA0FFFF {
         bus.vdp.master = bus.vdp.master.wrapping_add(7)
         bus.live_clock = bus.live_clock + 1
@@ -307,8 +325,16 @@ priv fn genesis_write16(mut bus: M68kBus, addr: u32, value: u16) {
         cart_write8(mut bus.cart, even, (value >> 8).to_u8())
         cart_write8(mut bus.cart, even + 1, (value & 0xFF).to_u8())
     } else if even >= 0xA04000 && even <= 0xA05FFF {
-        genesis_fm_write(mut bus, even, (value >> 8).to_u8())
-        genesis_fm_write(mut bus, even + 1, (value & 0xFF).to_u8())
+        if genesis_z80_granted(bus.machine) {
+            bus.vdp.master = bus.vdp.master.wrapping_add(7)
+            bus.live_clock = bus.live_clock + 1
+            bus.stall_cycles = bus.stall_cycles + 1
+            genesis_fm_write(mut bus, even, (value >> 8).to_u8())
+            bus.vdp.master = bus.vdp.master.wrapping_add(7)
+            bus.live_clock = bus.live_clock + 1
+            bus.stall_cycles = bus.stall_cycles + 1
+            genesis_fm_write(mut bus, even + 1, (value & 0xFF).to_u8())
+        }
     } else if even >= 0xA00000 && even <= 0xA0FFFF {
         bus.vdp.master = bus.vdp.master.wrapping_add(7)
         bus.live_clock = bus.live_clock + 1
@@ -337,6 +363,9 @@ priv fn genesis_write16(mut bus: M68kBus, addr: u32, value: u16) {
                 bus.z80.tstates = ((bus.vdp.master.to_u64() + 14) / 15)
             }
             genesis_z80_reset(mut bus.z80)
+            genesis_audio_sync(mut bus, bus.vdp.master)
+            ym2612_reset(mut bus.ym)
+            bus.fm_busy_until = 0
         }
     } else if even >= 0xA13000 && even <= 0xA130FF {
         cart_write8(mut bus.cart, even, (value >> 8).to_u8())
@@ -367,6 +396,9 @@ priv fn genesis_write16(mut bus: M68kBus, addr: u32, value: u16) {
                 }
                 genesis_vdp_leave(mut bus, saved)
                 genesis_apply_vdp_stall(mut bus)
+            },
+            0x10 | 0x14 => {
+                genesis_psg_write(mut bus, (value & 0xFF).to_u8())
             },
             _ => {},
         }
@@ -406,7 +438,13 @@ priv fn genesis_read8(mut bus: M68kBus, addr: u32) -> u8 {
         }
     }
     if even >= 0xA04000 && even <= 0xA05FFF {
-        return genesis_fm_read(bus, addr)
+        if genesis_z80_granted(bus.machine) {
+            bus.vdp.master = bus.vdp.master.wrapping_add(7)
+            bus.live_clock = bus.live_clock + 1
+            bus.stall_cycles = bus.stall_cycles + 1
+            return genesis_fm_read(mut bus, addr)
+        }
+        return (genesis_open_bus_word(bus, bus.cpu_pc) >> 8).to_u8()
     }
     if even >= 0xA00000 && even <= 0xA0FFFF {
         bus.vdp.master = bus.vdp.master.wrapping_add(7)
@@ -423,7 +461,7 @@ priv fn genesis_read8(mut bus: M68kBus, addr: u32) -> u8 {
         return io_read(bus, (((addr >> 1) & 0x0F)).to_u8())
     }
     if even >= 0xA11100 && even <= 0xA11101 {
-        let word = genesis_busack_read(bus.machine, bus.open_bus, false)
+        let word = genesis_busack_read(bus.machine, bus.open_bus, true)
         if (addr & 1) != 0 {
             return (word & 0xFF).to_u8()
         }
@@ -467,13 +505,24 @@ priv fn genesis_write8(mut bus: M68kBus, addr: u32, value: u8) {
                 genesis_apply_vdp_stall(mut bus)
                 return
             },
+            0x10 | 0x14 => {
+                if (addr & 1) != 0 {
+                    genesis_psg_write(mut bus, value)
+                }
+                return
+            },
             _ => {
                 return
             },
         }
     }
     if even >= 0xA04000 && even <= 0xA05FFF {
-        genesis_fm_write(mut bus, addr, value)
+        if genesis_z80_granted(bus.machine) {
+            bus.vdp.master = bus.vdp.master.wrapping_add(7)
+            bus.live_clock = bus.live_clock + 1
+            bus.stall_cycles = bus.stall_cycles + 1
+            genesis_fm_write(mut bus, addr, value)
+        }
         return
     }
     if even >= 0xA00000 && even <= 0xA0FFFF {
@@ -538,6 +587,9 @@ priv fn genesis_sync_z80_bus(mut bus: M68kBus) {
     bus.z80_bus.genesis_dma_end = bus.vdp.dma_end
     bus.z80_bus.genesis_dma_bus = bus.vdp.dma_kind is DmaKind.BusCramVsram || bus.vdp.dma_kind is DmaKind.BusVram
     bus.z80_bus.genesis_fm_busy_until = bus.fm_busy_until
+    bus.z80_bus.genesis_ym = bus.ym
+    bus.z80_bus.genesis_psg = bus.psg
+    bus.z80_bus.genesis_audio = bus.audio.clone()
 }
 
 priv fn genesis_unsync_z80_bus(mut bus: M68kBus) {
@@ -546,6 +598,9 @@ priv fn genesis_unsync_z80_bus(mut bus: M68kBus) {
     bus.machine.bank = bus.z80_bus.genesis_bank
     bus.z80.tstates = bus.z80_bus.genesis_tstates
     bus.fm_busy_until = bus.z80_bus.genesis_fm_busy_until
+    bus.ym = bus.z80_bus.genesis_ym
+    bus.psg = bus.z80_bus.genesis_psg
+    bus.audio = bus.z80_bus.genesis_audio.clone()
 }
 
 priv fn genesis_z80_reset(mut cpu: Z80) {
@@ -831,6 +886,12 @@ priv fn genesis_frame(mut bus: M68kBus, mut cpu: M68k) {
         bus.vdp.mcycles_vdp = active_end
         mut_active += 1
     }
+    audio_end_frame(mut bus.audio, bus.vdp.mcycles_vdp, mut bus.ym, mut bus.psg)
+    if bus.fm_busy_until > bus.vdp.mcycles_vdp {
+        bus.fm_busy_until = bus.fm_busy_until - bus.vdp.mcycles_vdp
+    } else {
+        bus.fm_busy_until = 0
+    }
     genesis_adjust_frame_cycles(mut bus, mut cpu)
 }
 
@@ -853,6 +914,14 @@ priv fn bus_genesis(move cart: Cartridge, pal: bool, japan: bool) -> M68kBus {
     mut_bus.tmss = 0
     mut_bus.cpu_pc = 0
     mut_bus.fm_busy_until = 0
+    mut_bus.ym = ym2612_new()
+    mut_bus.psg = psg_new()
+    mut_bus.audio = audio_new()
+    mut_bus.audio.pal = pal
+    ym2612_reset(mut mut_bus.ym)
+    psg_reset(mut mut_bus.psg)
+    audio_reset(mut mut_bus.audio)
+    mut_bus.audio.pal = pal
     mut_bus.live_on = false
     mut_bus.slice_master = 0
     mut_bus.slice_clock = 0
@@ -880,6 +949,9 @@ priv fn z80_bus_genesis() -> Z80Bus {
         genesis_dma_end: 0
         genesis_dma_bus: false
         genesis_fm_busy_until: 0
+        genesis_ym: ym2612_new()
+        genesis_psg: psg_new()
+        genesis_audio: audio_new()
     }
 }
 
@@ -892,6 +964,9 @@ priv struct HeadlessResult {
     zpc: u16
     zstate: u8
     bank: u32
+    wav: Vec<u8>
+    audio_frames: u32
+    pcm: Vec<i16>
 }
 
 priv fn genesis_power_on_master(pal: bool) -> u32 {
@@ -940,5 +1015,7 @@ priv fn genesis_run_headless(move cart: Cartridge, region_sel: RegionSelect, fra
         }
         mut_frame += 1
     }
-    HeadlessResult { width: mut_width, height: mut_height, rgb: mut_rgb, zram: mut_bus.zram.clone(), wram: mut_bus.wram.clone(), zpc: mut_bus.z80.pc, zstate: genesis_zstate(mut_bus.machine), bank: mut_bus.machine.bank }
+    let wav = audio_wav_bytes(mut_bus.audio.pcm)
+    let audio_frames = (mut_bus.audio.pcm.len() / 2).to_u32()
+    HeadlessResult { width: mut_width, height: mut_height, rgb: mut_rgb, zram: mut_bus.zram.clone(), wram: mut_bus.wram.clone(), zpc: mut_bus.z80.pc, zstate: genesis_zstate(mut_bus.machine), bank: mut_bus.machine.bank, wav, audio_frames, pcm: mut_bus.audio.pcm }
 }

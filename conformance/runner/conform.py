@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
-"""Tiered conformance runner and Phase 4 scoreboard writer."""
+"""Tiered conformance runner and Phase 5 scoreboard writer."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
+import struct
 import subprocess
 import sys
 import tomllib
+import wave
 from pathlib import Path
 
+from audio_roms import write_roms
 from oracle_run import CORE, ORACLE, ROOT, run_oracle, sha256_file
 from pngutil import pixel_diff
 
 MANIFEST = ROOT / "conformance" / "manifest.toml"
 REPORTS = ROOT / "conformance" / "reports"
 GENESIS = ROOT / "build" / "genesis"
-PHASE = 4
+PHASE = 5
 PHASE4_ROMS = {
     "vdpfifotesting",
     "spritemaskingtestrom",
@@ -32,6 +36,98 @@ PHASE4_ROMS = {
 
 def load_manifest() -> dict:
     return tomllib.loads(MANIFEST.read_text())
+
+
+def audio_cases(manifest: dict) -> list[dict]:
+    audio = manifest["audio"]
+    roms = write_roms(REPORTS / "work" / "audio-roms")
+    cases = []
+    for item in manifest["audio_rom"]:
+        cases.append(
+            {
+                "id": item["id"],
+                "kind": "audio",
+                "path": roms[item["kind"]],
+                "region": item["region"],
+                "tier": item["tier"],
+                "protocol": item["protocol"],
+                "checkpoint_frame": item["checkpoint_frame"],
+                "frames": item["frames"],
+                "correlation_min": audio["correlation_min"],
+                "rms_max": audio["rms_max"],
+                "lag_max": audio["lag_max"],
+                "silence_peak_max": audio["silence_peak_max"],
+                "oracle_active_peak_min": audio["oracle_active_peak_min"],
+            }
+        )
+    return cases
+
+
+def read_wav_channels(path: Path) -> tuple[list[int], list[int]]:
+    with wave.open(str(path), "rb") as wav:
+        frames = wav.getnframes()
+        raw = wav.readframes(frames)
+        samples = struct.unpack("<" + "h" * (frames * 2), raw)
+    return list(samples[0::2]), list(samples[1::2])
+
+
+def channel_metrics(ours: list[int], oracle: list[int]) -> tuple[float, float]:
+    n = min(len(ours), len(oracle))
+    if n == 0:
+        return 0.0, 0.0
+    a = ours[:n]
+    b = oracle[:n]
+    mean_a = sum(a) / n
+    mean_b = sum(b) / n
+    num = sum((x - mean_a) * (y - mean_b) for x, y in zip(a, b))
+    den_a = math.sqrt(sum((x - mean_a) ** 2 for x in a))
+    den_b = math.sqrt(sum((y - mean_b) ** 2 for y in b))
+    corr = 0.0 if den_a == 0.0 or den_b == 0.0 else num / (den_a * den_b)
+    rms = math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)) / n)
+    return corr, rms
+
+
+def best_lag_metrics(ours: list[int], oracle: list[int], lag_max: int) -> tuple[float, float, int]:
+    best = (-2.0, 0.0, 0)
+    for lag in range(-lag_max, lag_max + 1):
+        if lag >= 0:
+            left = ours[lag:]
+            right = oracle[: max(0, len(ours) - lag)]
+        else:
+            left = ours[: len(ours) + lag]
+            right = oracle[-lag:]
+        corr, rms = channel_metrics(left, right)
+        if corr > best[0]:
+            best = (corr, rms, lag)
+    return best
+
+
+def compare_audio(ours_wav: Path, oracle_wav: Path, case: dict) -> dict:
+    ours_l, ours_r = read_wav_channels(ours_wav)
+    oracle_l, oracle_r = read_wav_channels(oracle_wav)
+    left = best_lag_metrics(ours_l, oracle_l, case["lag_max"])
+    right = best_lag_metrics(ours_r, oracle_r, case["lag_max"])
+    corr = min(left[0], right[0])
+    rms = max(left[1], right[1])
+    lag = left[2] if left[0] <= right[0] else right[2]
+    ours_peak = max((abs(v) for v in ours_l + ours_r), default=0)
+    oracle_peak = max((abs(v) for v in oracle_l + oracle_r), default=0)
+    silent = ours_peak <= case["silence_peak_max"] and oracle_peak >= case["oracle_active_peak_min"]
+    ok = (not silent) and corr >= case["correlation_min"] and rms <= case["rms_max"]
+    return {
+        "ok": ok,
+        "correlation": corr,
+        "rms": rms,
+        "lag": lag,
+        "ours_peak": ours_peak,
+        "oracle_peak": oracle_peak,
+        "silent": silent,
+        "message": (
+            f"corr {corr:.5f} rms {rms:.1f} lag {lag} "
+            f"peak {ours_peak}/{oracle_peak}"
+            + (" silent-while-oracle-active" if silent else "")
+        ),
+    }
 
 
 def rom_cases(manifest: dict) -> list[dict]:
@@ -108,22 +204,25 @@ def cpu_cases(manifest: dict) -> list[dict]:
     return cases
 
 
-def run_genesis(case: dict, rgb_path: Path) -> subprocess.CompletedProcess:
+def run_genesis(case: dict, rgb_path: Path, wav_path: Path | None = None) -> subprocess.CompletedProcess:
     rgb_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        str(GENESIS),
+        "--headless",
+        "--region",
+        case["region"],
+        "--frames",
+        str(case["frames"]),
+        "--checkpoint",
+        str(case["checkpoint_frame"]),
+        "--rgb",
+        str(rgb_path),
+    ]
+    if wav_path is not None:
+        cmd.extend(["--wav", str(wav_path)])
+    cmd.append(str(case["path"]))
     return subprocess.run(
-        [
-            str(GENESIS),
-            "--headless",
-            "--region",
-            case["region"],
-            "--frames",
-            str(case["frames"]),
-            "--checkpoint",
-            str(case["checkpoint_frame"]),
-            "--rgb",
-            str(rgb_path),
-            str(case["path"]),
-        ],
+        cmd,
         check=False,
         capture_output=True,
         text=True,
@@ -220,6 +319,8 @@ def genesis_scoreboard(manifest: dict) -> dict:
     verified_z80_cases_total = 0
     zex_passed = 0
     zex_total = 0
+    audio_passed = 0
+    audio_total = 0
     exception_reports = []
     for case in rom_cases(manifest):
         work = REPORTS / "work" / "genesis" / case["id"]
@@ -266,6 +367,56 @@ def genesis_scoreboard(manifest: dict) -> dict:
                 "message": message,
                 "pixel_diff": pixel_diff_count,
                 "total_pixels": total_pixels,
+                "checkpoint_frame": case["checkpoint_frame"],
+            }
+        )
+        print(f"genesis {case['id']}: {status} {message}")
+    for case in audio_cases(manifest):
+        work = REPORTS / "work" / "genesis" / case["id"]
+        rgb_path = work / "frame.rgb"
+        wav_path = work / "audio.wav"
+        proc = run_genesis(case, rgb_path, wav_path)
+        message = (proc.stderr or proc.stdout).strip()
+        corr = None
+        rms = None
+        lag = None
+        if proc.returncode != 0 or not wav_path.exists():
+            status = "fail"
+        else:
+            oracle = run_oracle(
+                case["path"],
+                case["region"],
+                case["frames"],
+                case["checkpoint_frame"],
+                REPORTS / "work" / "oracle-genesis" / case["id"],
+            )
+            compared = compare_audio(wav_path, oracle["wav_path"], case)
+            corr = compared["correlation"]
+            rms = compared["rms"]
+            lag = compared["lag"]
+            status = "pass" if compared["ok"] else "fail"
+            message = compared["message"]
+            repeat = work / "audio-repeat.wav"
+            proc_repeat = run_genesis(case, work / "frame-repeat.rgb", repeat)
+            if proc_repeat.returncode != 0 or not repeat.exists() or repeat.read_bytes() != wav_path.read_bytes():
+                status = "fail"
+                message = message + " nondeterministic-wav"
+        audio_total += 1
+        if status == "pass":
+            passing += 1
+            audio_passed += 1
+        results.append(
+            {
+                "id": case["id"],
+                "kind": "audio",
+                "tier": case["tier"],
+                "protocol": case["protocol"],
+                "status": status,
+                "genesis_exit": proc.returncode,
+                "message": message,
+                "correlation": corr,
+                "rms": rms,
+                "lag": lag,
                 "checkpoint_frame": case["checkpoint_frame"],
             }
         )
@@ -420,6 +571,8 @@ def genesis_scoreboard(manifest: dict) -> dict:
         "verified_z80_cases_total": verified_z80_cases_total,
         "zex_passed": zex_passed,
         "zex_total": zex_total,
+        "audio_passed": audio_passed,
+        "audio_total": audio_total,
         "exceptions": exception_reports,
         "cases": results,
     }
@@ -441,6 +594,8 @@ def write_reports(scoreboard: dict, oracle_summary: dict | None) -> None:
         "verified_z80_cases_total": scoreboard.get("verified_z80_cases_total"),
         "zex_passed": scoreboard.get("zex_passed"),
         "zex_total": scoreboard.get("zex_total"),
+        "audio_passed": scoreboard.get("audio_passed"),
+        "audio_total": scoreboard.get("audio_total"),
         "exceptions": scoreboard.get("exceptions"),
         "oracle": oracle_summary,
         "cases": scoreboard["cases"],
@@ -450,10 +605,10 @@ def write_reports(scoreboard: dict, oracle_summary: dict | None) -> None:
     lines = [
         f"# Phase {PHASE} scoreboard",
         "",
-        "Phase 4 implements YM7101 VDP rendering and DMA.",
-        "VDP, DMA, sprite, and timing hardware test ROMs must match the Genesis Plus GX",
-        "oracle framebuffer at the manifest checkpoint with 0 differing pixels.",
-        "Earlier `SingleStepTests/m68000`, `SingleStepTests/z80`, ZEXDOC, and ZEXALL gates still apply.",
+        "Phase 5 implements YM2612 FM/DAC and SN76489 PSG audio.",
+        "Synthetic FM/DAC/PSG captures must match the Genesis Plus GX oracle within the",
+        "manifest correlation/RMS tolerance after a documented lag search.",
+        "Earlier CPU, ZEX, and Phase 4 VDP framebuffer gates still apply.",
         "`inputtest.bin` button checkpoints remain Phase 6.",
         "",
         f"- Passing conformance cases: **{scoreboard['passing']}** / {scoreboard['total']}",
@@ -461,6 +616,7 @@ def write_reports(scoreboard: dict, oracle_summary: dict | None) -> None:
         f"- Verified z80 files: **{scoreboard.get('verified_z80_passed')}** / {scoreboard.get('verified_z80_total')}",
         f"- Verified z80 cases: **{scoreboard.get('verified_z80_cases_passed')}** / {scoreboard.get('verified_z80_cases_total')}",
         f"- ZEXDOC/ZEXALL: **{scoreboard.get('zex_passed')}** / {scoreboard.get('zex_total')}",
+        f"- Audio cases: **{scoreboard.get('audio_passed')}** / {scoreboard.get('audio_total')}",
         f"- Genesis binary: `{GENESIS}`",
         "",
     ]
@@ -483,6 +639,7 @@ def write_reports(scoreboard: dict, oracle_summary: dict | None) -> None:
         lines.append("")
     lines.extend(["## Genesis conformance", ""])
     rom_cases_out = [c for c in scoreboard["cases"] if c["kind"] == "rom"]
+    audio_cases_out = [c for c in scoreboard["cases"] if c["kind"] == "audio"]
     m68000_cases = [c for c in scoreboard["cases"] if c.get("suite") == "m68000"]
     z80_cases = [c for c in scoreboard["cases"] if c.get("suite") == "z80"]
     zex_cases = [c for c in scoreboard["cases"] if c.get("suite") == "zexall"]
@@ -500,6 +657,20 @@ def write_reports(scoreboard: dict, oracle_summary: dict | None) -> None:
         f"{scoreboard.get('verified_z80_total')} passing"
     )
     lines.append(f"- ZEXDOC/ZEXALL: {scoreboard.get('zex_passed')} / {scoreboard.get('zex_total')} passing")
+    lines.append(
+        f"- Audio cases: {scoreboard.get('audio_passed')} / {scoreboard.get('audio_total')} passing"
+    )
+    lines.append("")
+    lines.append("### Audio cases")
+    lines.append("")
+    lines.append(
+        "Tolerance: correlation >= 0.95 and RMS <= 1200 after searching lags in [-16, 16]. "
+        "The gate fails if genesis.blood is silent while the oracle is active. "
+        "Repeated headless captures must be byte-identical."
+    )
+    lines.append("")
+    for case in audio_cases_out:
+        lines.append(f"- `{case['id']}`: {case['status']} — {case['message']}")
     lines.append("")
     lines.append("### Documented upstream suite exceptions")
     lines.append("")
@@ -603,7 +774,7 @@ def main() -> int:
     write_reports(scoreboard, oracle_summary)
     if scoreboard.get("verified_m68000_total") != 125 or scoreboard.get("verified_m68000_passed") != 125:
         print(
-            "conform: Phase 4 requires 125/125 verified SingleStepTests/m68000 files",
+            "conform: Phase 5 requires 125/125 verified SingleStepTests/m68000 files",
             file=sys.stderr,
         )
         return 1
@@ -620,33 +791,37 @@ def main() -> int:
     ]
     if load_failures:
         print(
-            "conform: Phase 4 ROM framebuffers must match the oracle: "
+            "conform: Phase 5 still requires Phase 4 ROM framebuffers to match the oracle: "
             + ", ".join(load_failures),
             file=sys.stderr,
         )
         return 1
     if scoreboard.get("verified_z80_total") != 1604 or scoreboard.get("verified_z80_passed") != 1604:
         print(
-            "conform: Phase 4 requires 1604/1604 SingleStepTests/z80 files",
+            "conform: Phase 5 requires 1604/1604 SingleStepTests/z80 files",
             file=sys.stderr,
         )
         return 1
     if scoreboard.get("verified_z80_cases_passed") != 1_604_000 or scoreboard.get("verified_z80_cases_total") != 1_604_000:
         print(
-            "conform: Phase 4 requires 1604000/1604000 SingleStepTests/z80 cases",
+            "conform: Phase 5 requires 1604000/1604000 SingleStepTests/z80 cases",
             file=sys.stderr,
         )
         return 1
     if scoreboard.get("zex_total") != 2 or scoreboard.get("zex_passed") != 2:
-        print("conform: Phase 4 requires zexdoc.com and zexall.com to report OK", file=sys.stderr)
+        print("conform: Phase 5 requires zexdoc.com and zexall.com to report OK", file=sys.stderr)
+        return 1
+    if scoreboard.get("audio_total") != 3 or scoreboard.get("audio_passed") != 3:
+        print("conform: Phase 5 requires 3/3 synthetic FM/DAC/PSG audio cases", file=sys.stderr)
         return 1
     print(
-        f"conform: Phase 4 scoreboard passing={scoreboard['passing']} "
+        f"conform: Phase 5 scoreboard passing={scoreboard['passing']} "
         f"verified_m68000={scoreboard['verified_m68000_passed']}/"
         f"{scoreboard['verified_m68000_total']} "
         f"verified_z80={scoreboard['verified_z80_passed']}/"
         f"{scoreboard['verified_z80_total']} "
         f"zex={scoreboard['zex_passed']}/{scoreboard['zex_total']} "
+        f"audio={scoreboard['audio_passed']}/{scoreboard['audio_total']} "
         f"total={scoreboard['total']}"
     )
     return 0

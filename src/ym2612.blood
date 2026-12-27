@@ -1,0 +1,1099 @@
+namespace genesis
+
+priv const YM_ENV_QUIET: u32 = 832
+priv const YM_MAX_ATT: i32 = 1023
+priv const YM_SIN_BITS: u32 = 10
+priv const YM_SIN_MASK: u32 = 1023
+priv const YM_DT_MASK: u32 = 131071
+priv const YM_TL_TAB_LEN: u32 = 6656
+priv const YM_EG_ATT: u8 = 4
+priv const YM_EG_DEC: u8 = 3
+priv const YM_EG_SUS: u8 = 2
+priv const YM_EG_REL: u8 = 1
+priv const YM_EG_OFF: u8 = 0
+priv const YM_SLOT1: u64 = 0
+priv const YM_SLOT2: u64 = 2
+priv const YM_SLOT3: u64 = 1
+priv const YM_SLOT4: u64 = 3
+
+@derive(Copy, Eq, Show)
+priv struct YmSlot {
+    dt: u8
+    ksr_sel: u8
+    ar: u32
+    d1r: u32
+    d2r: u32
+    rr: u32
+    ksr: u32
+    mul: u32
+    phase: u32
+    incr: i32
+    state: u8
+    tl: u32
+    volume: i32
+    sl: u32
+    vol_out: u32
+    eg_sh_ar: u8
+    eg_sel_ar: u8
+    eg_sh_d1r: u8
+    eg_sel_d1r: u8
+    eg_sh_d2r: u8
+    eg_sel_d2r: u8
+    eg_sh_rr: u8
+    eg_sel_rr: u8
+    ssg: u8
+    ssgn: u8
+    key: u8
+    am_mask: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct YmChan {
+    slots: [YmSlot; 4]
+    algo: u8
+    fb: u8
+    op1_out0: i32
+    op1_out1: i32
+    mem_value: i32
+    pms: u32
+    ams: u8
+    fc: u32
+    kcode: u8
+    block_fnum: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct Ym2612 {
+    ch: [YmChan; 6]
+    pan: [u32; 12]
+    dacen: u8
+    dacout: i32
+    eg_cnt: u32
+    eg_timer: u32
+    lfo_cnt: u8
+    lfo_timer: u32
+    lfo_timer_overflow: u32
+    lfo_am: u32
+    lfo_pm: u32
+    address: u16
+    status: u8
+    mode: u32
+    fn_h: u8
+    ta: i32
+    tal: i32
+    tac: i32
+    tb: i32
+    tbl: i32
+    tbc: i32
+    dt_tab: [i32; 256]
+    sl3_fc: [u32; 3]
+    sl3_fn_h: u8
+    sl3_kcode: [u8; 3]
+    sl3_block_fnum: [u32; 3]
+    sl3_key_csm: u8
+    op_mask: [u32; 32]
+}
+
+priv fn ym_slot_new() -> YmSlot {
+    YmSlot {
+        dt: 0
+        ksr_sel: 3
+        ar: 0
+        d1r: 0
+        d2r: 0
+        rr: 0
+        ksr: 0
+        mul: 1
+        phase: 0
+        incr: -1
+        state: YM_EG_OFF
+        tl: 0
+        volume: YM_MAX_ATT
+        sl: 0
+        vol_out: 1023
+        eg_sh_ar: 0
+        eg_sel_ar: 0
+        eg_sh_d1r: 0
+        eg_sel_d1r: 0
+        eg_sh_d2r: 0
+        eg_sel_d2r: 0
+        eg_sh_rr: 0
+        eg_sel_rr: 0
+        ssg: 0
+        ssgn: 0
+        key: 0
+        am_mask: 0
+    }
+}
+
+priv fn ym_chan_new() -> YmChan {
+    YmChan {
+        slots: [ym_slot_new(), ym_slot_new(), ym_slot_new(), ym_slot_new()]
+        algo: 0
+        fb: 10
+        op1_out0: 0
+        op1_out1: 0
+        mem_value: 0
+        pms: 0
+        ams: 8
+        fc: 0
+        kcode: 0
+        block_fnum: 0
+    }
+}
+
+priv fn ym2612_new() -> Ym2612 {
+    let mut_ym = Ym2612 {
+        ch: [ym_chan_new(), ym_chan_new(), ym_chan_new(), ym_chan_new(), ym_chan_new(), ym_chan_new()]
+        pan: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        dacen: 0
+        dacout: 0
+        eg_cnt: 0
+        eg_timer: 0
+        lfo_cnt: 0
+        lfo_timer: 0
+        lfo_timer_overflow: 0
+        lfo_am: 126
+        lfo_pm: 0
+        address: 0
+        status: 0
+        mode: 0
+        fn_h: 0
+        ta: 0
+        tal: 1024
+        tac: 0
+        tb: 0
+        tbl: 4096
+        tbc: 0
+        dt_tab: [0; 256]
+        sl3_fc: [0, 0, 0]
+        sl3_fn_h: 0
+        sl3_kcode: [0, 0, 0]
+        sl3_block_fnum: [0, 0, 0]
+        sl3_key_csm: 0
+        op_mask: [0xFFFFFFFF; 32]
+    }
+    let mut_d = 0u64
+    loop {
+        if mut_d >= 4 {
+            break
+        }
+        let mut_i = 0u64
+        loop {
+            if mut_i >= 32 {
+                break
+            }
+            let value = YM_DT_TAB[(mut_d * 32) + mut_i].to_i32()
+            mut_ym.dt_tab[(mut_d * 32) + mut_i] = value
+            mut_ym.dt_tab[((mut_d + 4) * 32) + mut_i] = 0 - value
+            mut_i += 1
+        }
+        mut_d += 1
+    }
+    ym2612_config_discrete(mut mut_ym)
+    ym2612_reset(mut mut_ym)
+    mut_ym
+}
+
+priv fn ym2612_config_discrete(mut ym: Ym2612) {
+    let mut_i = 0u64
+    loop {
+        if mut_i >= 32 {
+            break
+        }
+        ym.op_mask[mut_i] = 0xFFFFFFFF
+        mut_i += 1
+    }
+    ym.op_mask[3] = 0xFFFFFFE0
+    ym.op_mask[7] = 0xFFFFFFE0
+    ym.op_mask[11] = 0xFFFFFFE0
+    ym.op_mask[15] = 0xFFFFFFE0
+    ym.op_mask[17] = 0xFFFFFFE0
+    ym.op_mask[19] = 0xFFFFFFE0
+    ym.op_mask[21] = 0xFFFFFFE0
+    ym.op_mask[22] = 0xFFFFFFE0
+    ym.op_mask[23] = 0xFFFFFFE0
+    ym.op_mask[25] = 0xFFFFFFE0
+    ym.op_mask[26] = 0xFFFFFFE0
+    ym.op_mask[27] = 0xFFFFFFE0
+    ym.op_mask[28] = 0xFFFFFFE0
+    ym.op_mask[29] = 0xFFFFFFE0
+    ym.op_mask[30] = 0xFFFFFFE0
+    ym.op_mask[31] = 0xFFFFFFE0
+}
+
+priv fn ym_eg_out(slot: YmSlot) -> u32 {
+    if (slot.ssg & 0x08) != 0 && (slot.ssgn ^ (slot.ssg & 0x04)) != 0 && slot.state > YM_EG_REL {
+        (((0x200 - slot.volume).to_u32()) & 1023) + slot.tl
+    } else {
+        slot.volume.to_u32() + slot.tl
+    }
+}
+
+priv fn ym_refresh_eg_ar(mut slot: YmSlot) {
+    if (slot.ar + slot.ksr) < 94 {
+        slot.eg_sh_ar = YM_EG_RATE_SHIFT[(slot.ar + slot.ksr).to_u64()]
+        slot.eg_sel_ar = YM_EG_RATE_SELECT[(slot.ar + slot.ksr).to_u64()]
+    } else {
+        slot.eg_sh_ar = 0
+        slot.eg_sel_ar = 144
+    }
+}
+
+priv fn ym_key_on(mut ym: Ym2612, ch: u64, s: u64) {
+    if ym.ch[ch].slots[s].key == 0 && ym.sl3_key_csm == 0 {
+        ym.ch[ch].slots[s].phase = 0
+        ym.ch[ch].slots[s].ssgn = 0
+        if (ym.ch[ch].slots[s].ar + ym.ch[ch].slots[s].ksr) < 94 {
+            if ym.ch[ch].slots[s].volume <= 0 {
+                ym.ch[ch].slots[s].state = if ym.ch[ch].slots[s].sl == 0 { YM_EG_SUS } else { YM_EG_DEC }
+            } else {
+                ym.ch[ch].slots[s].state = YM_EG_ATT
+            }
+        } else {
+            ym.ch[ch].slots[s].volume = 0
+            ym.ch[ch].slots[s].state = if ym.ch[ch].slots[s].sl == 0 { YM_EG_SUS } else { YM_EG_DEC }
+        }
+        ym.ch[ch].slots[s].vol_out = ym_eg_out(ym.ch[ch].slots[s])
+    }
+    ym.ch[ch].slots[s].key = 1
+}
+
+priv fn ym_key_off(mut ym: Ym2612, ch: u64, s: u64) {
+    if ym.ch[ch].slots[s].key != 0 && ym.sl3_key_csm == 0 {
+        if ym.ch[ch].slots[s].state > YM_EG_REL {
+            ym.ch[ch].slots[s].state = YM_EG_REL
+            if (ym.ch[ch].slots[s].ssg & 0x08) != 0 {
+                if (ym.ch[ch].slots[s].ssgn ^ (ym.ch[ch].slots[s].ssg & 0x04)) != 0 {
+                    ym.ch[ch].slots[s].volume = (0x200 - ym.ch[ch].slots[s].volume) & YM_MAX_ATT
+                }
+                if ym.ch[ch].slots[s].volume >= 0x200 {
+                    ym.ch[ch].slots[s].volume = YM_MAX_ATT
+                    ym.ch[ch].slots[s].state = YM_EG_OFF
+                }
+                ym.ch[ch].slots[s].vol_out = ym.ch[ch].slots[s].volume.to_u32() + ym.ch[ch].slots[s].tl
+            }
+        }
+    }
+    ym.ch[ch].slots[s].key = 0
+}
+
+priv fn ym_key_on_csm(mut ym: Ym2612, s: u64) {
+    if ym.ch[2].slots[s].key == 0 && ym.sl3_key_csm == 0 {
+        ym.ch[2].slots[s].phase = 0
+        ym.ch[2].slots[s].ssgn = 0
+        if (ym.ch[2].slots[s].ar + ym.ch[2].slots[s].ksr) < 94 {
+            if ym.ch[2].slots[s].volume <= 0 {
+                ym.ch[2].slots[s].state = if ym.ch[2].slots[s].sl == 0 { YM_EG_SUS } else { YM_EG_DEC }
+            } else {
+                ym.ch[2].slots[s].state = YM_EG_ATT
+            }
+        } else {
+            ym.ch[2].slots[s].volume = 0
+            ym.ch[2].slots[s].state = if ym.ch[2].slots[s].sl == 0 { YM_EG_SUS } else { YM_EG_DEC }
+        }
+        ym.ch[2].slots[s].vol_out = ym_eg_out(ym.ch[2].slots[s])
+    }
+}
+
+priv fn ym_key_off_csm(mut ym: Ym2612, s: u64) {
+    if ym.ch[2].slots[s].key == 0 {
+        if ym.ch[2].slots[s].state > YM_EG_REL {
+            ym.ch[2].slots[s].state = YM_EG_REL
+            if (ym.ch[2].slots[s].ssg & 0x08) != 0 {
+                if (ym.ch[2].slots[s].ssgn ^ (ym.ch[2].slots[s].ssg & 0x04)) != 0 {
+                    ym.ch[2].slots[s].volume = (0x200 - ym.ch[2].slots[s].volume) & YM_MAX_ATT
+                }
+                if ym.ch[2].slots[s].volume >= 0x200 {
+                    ym.ch[2].slots[s].volume = YM_MAX_ATT
+                    ym.ch[2].slots[s].state = YM_EG_OFF
+                }
+                ym.ch[2].slots[s].vol_out = ym.ch[2].slots[s].volume.to_u32() + ym.ch[2].slots[s].tl
+            }
+        }
+    }
+}
+
+priv fn ym_csm_key_control(mut ym: Ym2612) {
+    ym_key_on_csm(mut ym, YM_SLOT1)
+    ym_key_on_csm(mut ym, YM_SLOT2)
+    ym_key_on_csm(mut ym, YM_SLOT3)
+    ym_key_on_csm(mut ym, YM_SLOT4)
+    ym.sl3_key_csm = 1
+}
+
+priv fn ym_timer_a(mut ym: Ym2612) {
+    if (ym.mode & 0x01) != 0 {
+        ym.tac = ym.tac - 1
+        if ym.tac <= 0 {
+            if (ym.mode & 0x04) != 0 {
+                ym.status = ym.status | 0x01
+            }
+            ym.tac = ym.tal
+            if (ym.mode & 0xC0) == 0x80 {
+                ym_csm_key_control(mut ym)
+            }
+        }
+    }
+}
+
+priv fn ym_timer_b(mut ym: Ym2612, step: i32) {
+    if (ym.mode & 0x02) != 0 {
+        ym.tbc = ym.tbc - step
+        if ym.tbc <= 0 {
+            if (ym.mode & 0x08) != 0 {
+                ym.status = ym.status | 0x02
+            }
+            loop {
+                ym.tbc = ym.tbc + ym.tbl
+                if ym.tbc > 0 {
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn ym_set_timers(mut ym: Ym2612, v: u8) {
+    if ((ym.mode.to_u8() ^ v) & 0xC0) != 0 {
+        ym.ch[2].slots[YM_SLOT1].incr = -1
+        if ((v & 0xC0) != 0x80) && ym.sl3_key_csm != 0 {
+            ym_key_off_csm(mut ym, YM_SLOT1)
+            ym_key_off_csm(mut ym, YM_SLOT2)
+            ym_key_off_csm(mut ym, YM_SLOT3)
+            ym_key_off_csm(mut ym, YM_SLOT4)
+            ym.sl3_key_csm = 0
+        }
+    }
+    if (v & 1) != 0 && (ym.mode & 1) == 0 {
+        ym.tac = ym.tal
+    }
+    if (v & 2) != 0 && (ym.mode & 2) == 0 {
+        ym.tbc = ym.tbl
+    }
+    ym.status = ym.status & ((~v) >> 4)
+    ym.mode = v.to_u32()
+}
+
+priv fn ym_set_det_mul(mut ym: Ym2612, ch: u64, s: u64, v: u8) {
+    ym.ch[ch].slots[s].mul = if (v & 0x0F) != 0 { (v & 0x0F).to_u32() * 2 } else { 1 }
+    ym.ch[ch].slots[s].dt = (v >> 4) & 7
+    ym.ch[ch].slots[YM_SLOT1].incr = -1
+}
+
+priv fn ym_set_tl(mut ym: Ym2612, ch: u64, s: u64, v: u8) {
+    ym.ch[ch].slots[s].tl = (v & 0x7F).to_u32() << 3
+    ym.ch[ch].slots[s].vol_out = ym_eg_out(ym.ch[ch].slots[s])
+}
+
+priv fn ym_set_ar_ksr(mut ym: Ym2612, ch: u64, s: u64, v: u8) {
+    let old = ym.ch[ch].slots[s].ksr_sel
+    ym.ch[ch].slots[s].ar = if (v & 0x1F) != 0 { 32 + ((v & 0x1F).to_u32() << 1) } else { 0 }
+    ym.ch[ch].slots[s].ksr_sel = 3 - (v >> 6)
+    if ym.ch[ch].slots[s].ksr_sel != old {
+        ym.ch[ch].slots[YM_SLOT1].incr = -1
+    }
+    ym_refresh_eg_ar_slot(mut ym, ch, s)
+}
+
+priv fn ym_refresh_eg_ar_slot(mut ym: Ym2612, ch: u64, s: u64) {
+    if (ym.ch[ch].slots[s].ar + ym.ch[ch].slots[s].ksr) < 94 {
+        ym.ch[ch].slots[s].eg_sh_ar = YM_EG_RATE_SHIFT[(ym.ch[ch].slots[s].ar + ym.ch[ch].slots[s].ksr).to_u64()]
+        ym.ch[ch].slots[s].eg_sel_ar = YM_EG_RATE_SELECT[(ym.ch[ch].slots[s].ar + ym.ch[ch].slots[s].ksr).to_u64()]
+    } else {
+        ym.ch[ch].slots[s].eg_sh_ar = 0
+        ym.ch[ch].slots[s].eg_sel_ar = 144
+    }
+}
+
+priv fn ym_set_dr(mut ym: Ym2612, ch: u64, s: u64, v: u8) {
+    ym.ch[ch].slots[s].d1r = if (v & 0x1F) != 0 { 32 + ((v & 0x1F).to_u32() << 1) } else { 0 }
+    ym.ch[ch].slots[s].eg_sh_d1r = YM_EG_RATE_SHIFT[(ym.ch[ch].slots[s].d1r + ym.ch[ch].slots[s].ksr).to_u64()]
+    ym.ch[ch].slots[s].eg_sel_d1r = YM_EG_RATE_SELECT[(ym.ch[ch].slots[s].d1r + ym.ch[ch].slots[s].ksr).to_u64()]
+}
+
+priv fn ym_set_sr(mut ym: Ym2612, ch: u64, s: u64, v: u8) {
+    ym.ch[ch].slots[s].d2r = if (v & 0x1F) != 0 { 32 + ((v & 0x1F).to_u32() << 1) } else { 0 }
+    ym.ch[ch].slots[s].eg_sh_d2r = YM_EG_RATE_SHIFT[(ym.ch[ch].slots[s].d2r + ym.ch[ch].slots[s].ksr).to_u64()]
+    ym.ch[ch].slots[s].eg_sel_d2r = YM_EG_RATE_SELECT[(ym.ch[ch].slots[s].d2r + ym.ch[ch].slots[s].ksr).to_u64()]
+}
+
+priv fn ym_set_sl_rr(mut ym: Ym2612, ch: u64, s: u64, v: u8) {
+    ym.ch[ch].slots[s].sl = YM_SL_TABLE[(v >> 4).to_u64()]
+    if ym.ch[ch].slots[s].state == YM_EG_DEC && ym.ch[ch].slots[s].volume >= ym.ch[ch].slots[s].sl.to_i32() {
+        ym.ch[ch].slots[s].state = YM_EG_SUS
+    }
+    ym.ch[ch].slots[s].rr = 34 + ((v & 0x0F).to_u32() << 2)
+    ym.ch[ch].slots[s].eg_sh_rr = YM_EG_RATE_SHIFT[(ym.ch[ch].slots[s].rr + ym.ch[ch].slots[s].ksr).to_u64()]
+    ym.ch[ch].slots[s].eg_sel_rr = YM_EG_RATE_SELECT[(ym.ch[ch].slots[s].rr + ym.ch[ch].slots[s].ksr).to_u64()]
+}
+
+priv fn ym_advance_lfo(mut ym: Ym2612) {
+    if ym.lfo_timer_overflow != 0 {
+        ym.lfo_timer = ym.lfo_timer + 1
+        if ym.lfo_timer >= ym.lfo_timer_overflow {
+            ym.lfo_timer = 0
+            ym.lfo_cnt = (ym.lfo_cnt + 1) & 127
+            if ym.lfo_cnt < 64 {
+                ym.lfo_am = ((ym.lfo_cnt ^ 63).to_u32()) << 1
+            } else {
+                ym.lfo_am = ((ym.lfo_cnt & 63).to_u32()) << 1
+            }
+            ym.lfo_pm = (ym.lfo_cnt >> 2).to_u32()
+        }
+    }
+}
+
+priv fn ym_eg_tick_mask(shift: u8) -> u32 {
+    if shift >= 32 {
+        0xFFFFFFFF
+    } else {
+        (1u32 << shift.to_u32()) - 1
+    }
+}
+
+priv fn ym_advance_eg_slot(mut ym: Ym2612, ch: u64, s: u64, eg_cnt: u32) {
+    match ym.ch[ch].slots[s].state {
+        4 => {
+            if (eg_cnt & ym_eg_tick_mask(ym.ch[ch].slots[s].eg_sh_ar)) == 0 {
+                let inc = YM_EG_INC[(ym.ch[ch].slots[s].eg_sel_ar.to_u32() + ((eg_cnt >> ym.ch[ch].slots[s].eg_sh_ar.to_u32()) & 7)).to_u64()].to_i32()
+                ym.ch[ch].slots[s].volume = ym.ch[ch].slots[s].volume + (((~ym.ch[ch].slots[s].volume) * inc) >> 4)
+                if ym.ch[ch].slots[s].volume <= 0 {
+                    ym.ch[ch].slots[s].volume = 0
+                    ym.ch[ch].slots[s].state = if ym.ch[ch].slots[s].sl == 0 { YM_EG_SUS } else { YM_EG_DEC }
+                }
+                ym.ch[ch].slots[s].vol_out = ym_eg_out(ym.ch[ch].slots[s])
+            }
+        },
+        3 => {
+            if (eg_cnt & ym_eg_tick_mask(ym.ch[ch].slots[s].eg_sh_d1r)) == 0 {
+                let inc = YM_EG_INC[(ym.ch[ch].slots[s].eg_sel_d1r.to_u32() + ((eg_cnt >> ym.ch[ch].slots[s].eg_sh_d1r.to_u32()) & 7)).to_u64()].to_i32()
+                if (ym.ch[ch].slots[s].ssg & 0x08) != 0 {
+                    if ym.ch[ch].slots[s].volume < 0x200 {
+                        ym.ch[ch].slots[s].volume = ym.ch[ch].slots[s].volume + (4 * inc)
+                        ym.ch[ch].slots[s].vol_out = ym_eg_out(ym.ch[ch].slots[s])
+                    }
+                } else {
+                    ym.ch[ch].slots[s].volume = ym.ch[ch].slots[s].volume + inc
+                    ym.ch[ch].slots[s].vol_out = ym.ch[ch].slots[s].volume.to_u32() + ym.ch[ch].slots[s].tl
+                }
+                if ym.ch[ch].slots[s].volume >= ym.ch[ch].slots[s].sl.to_i32() {
+                    ym.ch[ch].slots[s].state = YM_EG_SUS
+                }
+            }
+        },
+        2 => {
+            if (eg_cnt & ym_eg_tick_mask(ym.ch[ch].slots[s].eg_sh_d2r)) == 0 {
+                let inc = YM_EG_INC[(ym.ch[ch].slots[s].eg_sel_d2r.to_u32() + ((eg_cnt >> ym.ch[ch].slots[s].eg_sh_d2r.to_u32()) & 7)).to_u64()].to_i32()
+                if (ym.ch[ch].slots[s].ssg & 0x08) != 0 {
+                    if ym.ch[ch].slots[s].volume < 0x200 {
+                        ym.ch[ch].slots[s].volume = ym.ch[ch].slots[s].volume + (4 * inc)
+                        ym.ch[ch].slots[s].vol_out = ym_eg_out(ym.ch[ch].slots[s])
+                    }
+                } else {
+                    ym.ch[ch].slots[s].volume = ym.ch[ch].slots[s].volume + inc
+                    if ym.ch[ch].slots[s].volume >= YM_MAX_ATT {
+                        ym.ch[ch].slots[s].volume = YM_MAX_ATT
+                    }
+                    ym.ch[ch].slots[s].vol_out = ym.ch[ch].slots[s].volume.to_u32() + ym.ch[ch].slots[s].tl
+                }
+            }
+        },
+        1 => {
+            if (eg_cnt & ym_eg_tick_mask(ym.ch[ch].slots[s].eg_sh_rr)) == 0 {
+                let inc = YM_EG_INC[(ym.ch[ch].slots[s].eg_sel_rr.to_u32() + ((eg_cnt >> ym.ch[ch].slots[s].eg_sh_rr.to_u32()) & 7)).to_u64()].to_i32()
+                if (ym.ch[ch].slots[s].ssg & 0x08) != 0 {
+                    if ym.ch[ch].slots[s].volume < 0x200 {
+                        ym.ch[ch].slots[s].volume = ym.ch[ch].slots[s].volume + (4 * inc)
+                    }
+                    if ym.ch[ch].slots[s].volume >= 0x200 {
+                        ym.ch[ch].slots[s].volume = YM_MAX_ATT
+                        ym.ch[ch].slots[s].state = YM_EG_OFF
+                    }
+                } else {
+                    ym.ch[ch].slots[s].volume = ym.ch[ch].slots[s].volume + inc
+                    if ym.ch[ch].slots[s].volume >= YM_MAX_ATT {
+                        ym.ch[ch].slots[s].volume = YM_MAX_ATT
+                        ym.ch[ch].slots[s].state = YM_EG_OFF
+                    }
+                }
+                ym.ch[ch].slots[s].vol_out = ym.ch[ch].slots[s].volume.to_u32() + ym.ch[ch].slots[s].tl
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn ym_advance_eg(mut ym: Ym2612, eg_cnt: u32) {
+    let mut_ch = 0u64
+    loop {
+        if mut_ch >= 6 {
+            break
+        }
+        let mut_s = 0u64
+        loop {
+            if mut_s >= 4 {
+                break
+            }
+            ym_advance_eg_slot(mut ym, mut_ch, mut_s, eg_cnt)
+            mut_s += 1
+        }
+        mut_ch += 1
+    }
+}
+
+priv fn ym_update_ssg_slot(mut ym: Ym2612, ch: u64, s: u64) {
+    if (ym.ch[ch].slots[s].ssg & 0x08) != 0 && ym.ch[ch].slots[s].volume >= 0x200 && ym.ch[ch].slots[s].state > YM_EG_REL {
+        if (ym.ch[ch].slots[s].ssg & 0x01) != 0 {
+            if (ym.ch[ch].slots[s].ssg & 0x02) != 0 {
+                ym.ch[ch].slots[s].ssgn = 4
+            }
+            if ym.ch[ch].slots[s].state != YM_EG_ATT && (ym.ch[ch].slots[s].ssgn ^ (ym.ch[ch].slots[s].ssg & 0x04)) == 0 {
+                ym.ch[ch].slots[s].volume = YM_MAX_ATT
+            }
+        } else {
+            if (ym.ch[ch].slots[s].ssg & 0x02) != 0 {
+                ym.ch[ch].slots[s].ssgn = ym.ch[ch].slots[s].ssgn ^ 4
+            } else {
+                ym.ch[ch].slots[s].phase = 0
+            }
+            if ym.ch[ch].slots[s].state != YM_EG_ATT {
+                if (ym.ch[ch].slots[s].ar + ym.ch[ch].slots[s].ksr) < 94 {
+                    if ym.ch[ch].slots[s].volume <= 0 {
+                        ym.ch[ch].slots[s].state = if ym.ch[ch].slots[s].sl == 0 { YM_EG_SUS } else { YM_EG_DEC }
+                    } else {
+                        ym.ch[ch].slots[s].state = YM_EG_ATT
+                    }
+                } else {
+                    ym.ch[ch].slots[s].volume = 0
+                    ym.ch[ch].slots[s].state = if ym.ch[ch].slots[s].sl == 0 { YM_EG_SUS } else { YM_EG_DEC }
+                }
+            }
+        }
+        if (ym.ch[ch].slots[s].ssgn ^ (ym.ch[ch].slots[s].ssg & 0x04)) != 0 {
+            ym.ch[ch].slots[s].vol_out = (((0x200 - ym.ch[ch].slots[s].volume).to_u32()) & 1023) + ym.ch[ch].slots[s].tl
+        } else {
+            ym.ch[ch].slots[s].vol_out = ym.ch[ch].slots[s].volume.to_u32() + ym.ch[ch].slots[s].tl
+        }
+    }
+}
+
+priv fn ym_update_ssg(mut ym: Ym2612) {
+    let mut_ch = 0u64
+    loop {
+        if mut_ch >= 6 {
+            break
+        }
+        let mut_s = 0u64
+        loop {
+            if mut_s >= 4 {
+                break
+            }
+            ym_update_ssg_slot(mut ym, mut_ch, mut_s)
+            mut_s += 1
+        }
+        mut_ch += 1
+    }
+}
+
+priv fn ym_dt_of(ym: Ym2612, dt: u8, kc: u8) -> i32 {
+    ym.dt_tab[(dt.to_u64() * 32) + kc.to_u64()]
+}
+
+priv fn ym_update_phase_lfo_slot(mut ym: Ym2612, s: u64, pm: u32, kc: u8, fc_in: u32) {
+    let offset = YM_LFO_PM_TABLE[(((fc_in & 0x7F0) << 4) + pm).to_u64()]
+    if offset != 0 {
+        let blk = fc_in >> 11
+        let mut_fc = ((fc_in << 1).to_i32() + offset).to_u32() & 0xFFF
+        mut_fc = (((mut_fc << blk) >> 2).to_i32() + ym_dt_of(ym, ym.ch[2].slots[s].dt, kc)).to_u32() & YM_DT_MASK
+        ym.ch[2].slots[s].phase = ym.ch[2].slots[s].phase.wrapping_add((mut_fc * ym.ch[2].slots[s].mul) >> 1)
+    } else {
+        ym.ch[2].slots[s].phase = ym.ch[2].slots[s].phase.wrapping_add(ym.ch[2].slots[s].incr.to_u32())
+    }
+}
+
+priv fn ym_update_phase_lfo_channel(mut ym: Ym2612, ch: u64) {
+    let mut_fc = ym.ch[ch].block_fnum
+    let offset = YM_LFO_PM_TABLE[(((mut_fc & 0x7F0) << 4) + ym.ch[ch].pms + ym.lfo_pm).to_u64()]
+    if offset != 0 {
+        let blk = mut_fc >> 11
+        let kc = ym.ch[ch].kcode
+        mut_fc = ((mut_fc << 1).to_i32() + offset).to_u32() & 0xFFF
+        mut_fc = (mut_fc << blk) >> 2
+        let finc1 = (mut_fc.to_i32() + ym_dt_of(ym, ym.ch[ch].slots[YM_SLOT1].dt, kc)).to_u32() & YM_DT_MASK
+        ym.ch[ch].slots[YM_SLOT1].phase = ym.ch[ch].slots[YM_SLOT1].phase.wrapping_add((finc1 * ym.ch[ch].slots[YM_SLOT1].mul) >> 1)
+        let finc2 = (mut_fc.to_i32() + ym_dt_of(ym, ym.ch[ch].slots[YM_SLOT2].dt, kc)).to_u32() & YM_DT_MASK
+        ym.ch[ch].slots[YM_SLOT2].phase = ym.ch[ch].slots[YM_SLOT2].phase.wrapping_add((finc2 * ym.ch[ch].slots[YM_SLOT2].mul) >> 1)
+        let finc3 = (mut_fc.to_i32() + ym_dt_of(ym, ym.ch[ch].slots[YM_SLOT3].dt, kc)).to_u32() & YM_DT_MASK
+        ym.ch[ch].slots[YM_SLOT3].phase = ym.ch[ch].slots[YM_SLOT3].phase.wrapping_add((finc3 * ym.ch[ch].slots[YM_SLOT3].mul) >> 1)
+        let finc4 = (mut_fc.to_i32() + ym_dt_of(ym, ym.ch[ch].slots[YM_SLOT4].dt, kc)).to_u32() & YM_DT_MASK
+        ym.ch[ch].slots[YM_SLOT4].phase = ym.ch[ch].slots[YM_SLOT4].phase.wrapping_add((finc4 * ym.ch[ch].slots[YM_SLOT4].mul) >> 1)
+    } else {
+        ym.ch[ch].slots[YM_SLOT1].phase = ym.ch[ch].slots[YM_SLOT1].phase.wrapping_add(ym.ch[ch].slots[YM_SLOT1].incr.to_u32())
+        ym.ch[ch].slots[YM_SLOT2].phase = ym.ch[ch].slots[YM_SLOT2].phase.wrapping_add(ym.ch[ch].slots[YM_SLOT2].incr.to_u32())
+        ym.ch[ch].slots[YM_SLOT3].phase = ym.ch[ch].slots[YM_SLOT3].phase.wrapping_add(ym.ch[ch].slots[YM_SLOT3].incr.to_u32())
+        ym.ch[ch].slots[YM_SLOT4].phase = ym.ch[ch].slots[YM_SLOT4].phase.wrapping_add(ym.ch[ch].slots[YM_SLOT4].incr.to_u32())
+    }
+}
+
+priv fn ym_refresh_fc_eg_slot(mut ym: Ym2612, ch: u64, s: u64, fc_in: u32, kc_in: u8) {
+    let fc = (fc_in.to_i32() + ym_dt_of(ym, ym.ch[ch].slots[s].dt, kc_in)).to_u32() & YM_DT_MASK
+    ym.ch[ch].slots[s].incr = ((fc * ym.ch[ch].slots[s].mul) >> 1).to_i32()
+    let kc = kc_in.to_u32() >> ym.ch[ch].slots[s].ksr_sel.to_u32()
+    if ym.ch[ch].slots[s].ksr != kc {
+        ym.ch[ch].slots[s].ksr = kc
+        ym_refresh_eg_ar_slot(mut ym, ch, s)
+        ym.ch[ch].slots[s].eg_sh_d1r = YM_EG_RATE_SHIFT[(ym.ch[ch].slots[s].d1r + kc).to_u64()]
+        ym.ch[ch].slots[s].eg_sel_d1r = YM_EG_RATE_SELECT[(ym.ch[ch].slots[s].d1r + kc).to_u64()]
+        ym.ch[ch].slots[s].eg_sh_d2r = YM_EG_RATE_SHIFT[(ym.ch[ch].slots[s].d2r + kc).to_u64()]
+        ym.ch[ch].slots[s].eg_sel_d2r = YM_EG_RATE_SELECT[(ym.ch[ch].slots[s].d2r + kc).to_u64()]
+        ym.ch[ch].slots[s].eg_sh_rr = YM_EG_RATE_SHIFT[(ym.ch[ch].slots[s].rr + kc).to_u64()]
+        ym.ch[ch].slots[s].eg_sel_rr = YM_EG_RATE_SELECT[(ym.ch[ch].slots[s].rr + kc).to_u64()]
+    }
+}
+
+priv fn ym_refresh_fc_eg_chan(mut ym: Ym2612, ch: u64) {
+    if ym.ch[ch].slots[YM_SLOT1].incr == -1 {
+        let fc = ym.ch[ch].fc
+        let kc = ym.ch[ch].kcode
+        ym_refresh_fc_eg_slot(mut ym, ch, YM_SLOT1, fc, kc)
+        ym_refresh_fc_eg_slot(mut ym, ch, YM_SLOT2, fc, kc)
+        ym_refresh_fc_eg_slot(mut ym, ch, YM_SLOT3, fc, kc)
+        ym_refresh_fc_eg_slot(mut ym, ch, YM_SLOT4, fc, kc)
+    }
+}
+
+priv fn ym_op_calc(phase: u32, env: u32, pm: u32, opmask: u32) -> i32 {
+    let p = (env << 3) + YM_SIN_TAB[(((phase >> YM_SIN_BITS) + (pm >> 1)) & YM_SIN_MASK).to_u64()]
+    if p >= YM_TL_TAB_LEN {
+        0
+    } else {
+        YM_TL_TAB[p.to_u64()] & opmask.to_i32()
+    }
+}
+
+priv fn ym_op_calc1(phase: u32, env: u32, pm: u32, opmask: u32) -> i32 {
+    let p = (env << 3) + YM_SIN_TAB[(((phase >> YM_SIN_BITS) + pm) & YM_SIN_MASK).to_u64()]
+    if p >= YM_TL_TAB_LEN {
+        0
+    } else {
+        YM_TL_TAB[p.to_u64()] & opmask.to_i32()
+    }
+}
+
+priv fn ym_clip14(v: i32) -> i32 {
+    if v > 8191 {
+        8191
+    } else if v < -8192 {
+        -8192
+    } else {
+        v
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct YmSample {
+    left: i32
+    right: i32
+}
+
+priv fn ym2612_sample(mut ym: Ym2612) -> YmSample {
+    ym_refresh_fc_eg_chan(mut ym, 0)
+    ym_refresh_fc_eg_chan(mut ym, 1)
+    if (ym.mode & 0xC0) == 0 {
+        ym_refresh_fc_eg_chan(mut ym, 2)
+    } else if ym.ch[2].slots[YM_SLOT1].incr == -1 {
+        ym_refresh_fc_eg_slot(mut ym, 2, YM_SLOT1, ym.sl3_fc[1], ym.sl3_kcode[1])
+        ym_refresh_fc_eg_slot(mut ym, 2, YM_SLOT2, ym.sl3_fc[2], ym.sl3_kcode[2])
+        ym_refresh_fc_eg_slot(mut ym, 2, YM_SLOT3, ym.sl3_fc[0], ym.sl3_kcode[0])
+        ym_refresh_fc_eg_slot(mut ym, 2, YM_SLOT4, ym.ch[2].fc, ym.ch[2].kcode)
+    }
+    ym_refresh_fc_eg_chan(mut ym, 3)
+    ym_refresh_fc_eg_chan(mut ym, 4)
+    ym_refresh_fc_eg_chan(mut ym, 5)
+    ym_update_ssg(mut ym)
+    let mut_out_fm = [0i32, 0, 0, 0, 0, 0]
+    let last = if ym.dacen != 0 { 5u64 } else { 6u64 }
+    if ym.dacen != 0 {
+        mut_out_fm[5] = ym.dacout
+    }
+    let mut_ch = 0u64
+    loop {
+        if mut_ch >= last {
+            break
+        }
+        let am = ym.lfo_am >> ym.ch[mut_ch].ams.to_u32()
+        let mut_m2 = 0i32
+        let mut_c1 = 0i32
+        let mut_c2 = 0i32
+        let mut_mem = 0i32
+        match ym.ch[mut_ch].algo {
+            0 | 1 | 2 | 5 => {
+                mut_m2 = ym.ch[mut_ch].mem_value
+            },
+            3 => {
+                mut_c2 = ym.ch[mut_ch].mem_value
+            },
+            _ => {},
+        }
+        let mut_out = 0i32
+        let eg1 = ym.ch[mut_ch].slots[YM_SLOT1].vol_out + (am & ym.ch[mut_ch].slots[YM_SLOT1].am_mask)
+        if eg1 < YM_ENV_QUIET {
+            if ym.ch[mut_ch].fb < 10 {
+                mut_out = (ym.ch[mut_ch].op1_out0 + ym.ch[mut_ch].op1_out1) >> ym.ch[mut_ch].fb.to_i32()
+            }
+            mut_out = ym_op_calc1(ym.ch[mut_ch].slots[YM_SLOT1].phase, eg1, mut_out.to_u32(), ym.op_mask[(ym.ch[mut_ch].algo.to_u64() * 4)])
+        }
+        ym.ch[mut_ch].op1_out0 = ym.ch[mut_ch].op1_out1
+        ym.ch[mut_ch].op1_out1 = mut_out
+        match ym.ch[mut_ch].algo {
+            0 | 3 | 4 | 6 => {
+                mut_c1 = mut_out
+            },
+            1 => {
+                mut_mem = mut_out
+            },
+            2 => {
+                mut_c2 = mut_out
+            },
+            5 => {
+                mut_mem = mut_out
+                mut_c1 = mut_out
+                mut_c2 = mut_out
+            },
+            _ => {
+                mut_out_fm[mut_ch] = mut_out_fm[mut_ch] + mut_out
+            },
+        }
+        let eg3 = ym.ch[mut_ch].slots[YM_SLOT3].vol_out + (am & ym.ch[mut_ch].slots[YM_SLOT3].am_mask)
+        if eg3 < YM_ENV_QUIET {
+            let v = ym_op_calc(ym.ch[mut_ch].slots[YM_SLOT3].phase, eg3, mut_m2.to_u32(), ym.op_mask[(ym.ch[mut_ch].algo.to_u64() * 4) + 2])
+            match ym.ch[mut_ch].algo {
+                0 | 1 | 2 | 3 | 4 => {
+                    mut_c2 = mut_c2 + v
+                },
+                _ => {
+                    mut_out_fm[mut_ch] = mut_out_fm[mut_ch] + v
+                },
+            }
+        }
+        let eg2 = ym.ch[mut_ch].slots[YM_SLOT2].vol_out + (am & ym.ch[mut_ch].slots[YM_SLOT2].am_mask)
+        if eg2 < YM_ENV_QUIET {
+            let v = ym_op_calc(ym.ch[mut_ch].slots[YM_SLOT2].phase, eg2, mut_c1.to_u32(), ym.op_mask[(ym.ch[mut_ch].algo.to_u64() * 4) + 1])
+            match ym.ch[mut_ch].algo {
+                0 | 2 | 3 => {
+                    mut_mem = mut_mem + v
+                },
+                1 => {
+                    mut_mem = mut_mem + v
+                },
+                _ => {
+                    mut_out_fm[mut_ch] = mut_out_fm[mut_ch] + v
+                },
+            }
+        }
+        let eg4 = ym.ch[mut_ch].slots[YM_SLOT4].vol_out + (am & ym.ch[mut_ch].slots[YM_SLOT4].am_mask)
+        if eg4 < YM_ENV_QUIET {
+            mut_out_fm[mut_ch] = mut_out_fm[mut_ch] + ym_op_calc(ym.ch[mut_ch].slots[YM_SLOT4].phase, eg4, mut_c2.to_u32(), ym.op_mask[(ym.ch[mut_ch].algo.to_u64() * 4) + 3])
+        }
+        ym.ch[mut_ch].mem_value = mut_mem
+        if ym.ch[mut_ch].pms != 0 {
+            if (ym.mode & 0xC0) != 0 && mut_ch == 2 {
+                let kc = ym.ch[2].kcode
+                let pm = ym.ch[2].pms + ym.lfo_pm
+                ym_update_phase_lfo_slot(mut ym, YM_SLOT1, pm, kc, ym.sl3_block_fnum[1])
+                ym_update_phase_lfo_slot(mut ym, YM_SLOT2, pm, kc, ym.sl3_block_fnum[2])
+                ym_update_phase_lfo_slot(mut ym, YM_SLOT3, pm, kc, ym.sl3_block_fnum[0])
+                ym_update_phase_lfo_slot(mut ym, YM_SLOT4, pm, kc, ym.ch[2].block_fnum)
+            } else {
+                ym_update_phase_lfo_channel(mut ym, mut_ch)
+            }
+        } else {
+            ym.ch[mut_ch].slots[YM_SLOT1].phase = ym.ch[mut_ch].slots[YM_SLOT1].phase.wrapping_add(ym.ch[mut_ch].slots[YM_SLOT1].incr.to_u32())
+            ym.ch[mut_ch].slots[YM_SLOT2].phase = ym.ch[mut_ch].slots[YM_SLOT2].phase.wrapping_add(ym.ch[mut_ch].slots[YM_SLOT2].incr.to_u32())
+            ym.ch[mut_ch].slots[YM_SLOT3].phase = ym.ch[mut_ch].slots[YM_SLOT3].phase.wrapping_add(ym.ch[mut_ch].slots[YM_SLOT3].incr.to_u32())
+            ym.ch[mut_ch].slots[YM_SLOT4].phase = ym.ch[mut_ch].slots[YM_SLOT4].phase.wrapping_add(ym.ch[mut_ch].slots[YM_SLOT4].incr.to_u32())
+        }
+        mut_ch += 1
+    }
+    ym_advance_lfo(mut ym)
+    ym.eg_timer = ym.eg_timer + 1
+    if ym.eg_timer >= 3 {
+        ym.eg_timer = 0
+        ym.eg_cnt = ym.eg_cnt + 1
+        if ym.eg_cnt == 4096 {
+            ym.eg_cnt = 1
+        }
+        ym_advance_eg(mut ym, ym.eg_cnt)
+    }
+    mut_out_fm[0] = ym_clip14(mut_out_fm[0])
+    mut_out_fm[1] = ym_clip14(mut_out_fm[1])
+    mut_out_fm[2] = ym_clip14(mut_out_fm[2])
+    mut_out_fm[3] = ym_clip14(mut_out_fm[3])
+    mut_out_fm[4] = ym_clip14(mut_out_fm[4])
+    mut_out_fm[5] = ym_clip14(mut_out_fm[5])
+    let mut_lt = (mut_out_fm[0] & ym.pan[0].to_i32())
+    let mut_rt = (mut_out_fm[0] & ym.pan[1].to_i32())
+    mut_lt = mut_lt + (mut_out_fm[1] & ym.pan[2].to_i32())
+    mut_rt = mut_rt + (mut_out_fm[1] & ym.pan[3].to_i32())
+    mut_lt = mut_lt + (mut_out_fm[2] & ym.pan[4].to_i32())
+    mut_rt = mut_rt + (mut_out_fm[2] & ym.pan[5].to_i32())
+    mut_lt = mut_lt + (mut_out_fm[3] & ym.pan[6].to_i32())
+    mut_rt = mut_rt + (mut_out_fm[3] & ym.pan[7].to_i32())
+    mut_lt = mut_lt + (mut_out_fm[4] & ym.pan[8].to_i32())
+    mut_rt = mut_rt + (mut_out_fm[4] & ym.pan[9].to_i32())
+    mut_lt = mut_lt + (mut_out_fm[5] & ym.pan[10].to_i32())
+    mut_rt = mut_rt + (mut_out_fm[5] & ym.pan[11].to_i32())
+    let mut_i = 0u64
+    loop {
+        if mut_i >= 6 {
+            break
+        }
+        if mut_out_fm[mut_i] < 0 {
+            mut_lt = mut_lt - ((4 - (ym.pan[(2 * mut_i)].to_i32() & 1)) << 5)
+            mut_rt = mut_rt - ((4 - (ym.pan[(2 * mut_i) + 1].to_i32() & 1)) << 5)
+        } else {
+            mut_lt = mut_lt + (4 << 5)
+            mut_rt = mut_rt + (4 << 5)
+        }
+        mut_i += 1
+    }
+    ym.sl3_key_csm = ym.sl3_key_csm << 1
+    ym_timer_a(mut ym)
+    if (ym.sl3_key_csm & 2) != 0 {
+        ym_key_off_csm(mut ym, YM_SLOT1)
+        ym_key_off_csm(mut ym, YM_SLOT2)
+        ym_key_off_csm(mut ym, YM_SLOT3)
+        ym_key_off_csm(mut ym, YM_SLOT4)
+        ym.sl3_key_csm = 0
+    }
+    YmSample { left: mut_lt, right: mut_rt }
+}
+
+priv fn ym_write_mode(mut ym: Ym2612, r: u16, v: u8) {
+    match r {
+        0x22 => {
+            if (v & 8) != 0 {
+                ym.lfo_timer_overflow = YM_LFO_SAMPLES_PER_STEP[(v & 7).to_u64()]
+            } else {
+                ym.lfo_timer_overflow = 0
+                ym.lfo_timer = 0
+                ym.lfo_cnt = 0
+                ym.lfo_pm = 0
+                ym.lfo_am = 126
+            }
+        },
+        0x24 => {
+            ym.ta = (ym.ta & 0x03) | (v.to_i32() << 2)
+            ym.tal = 1024 - ym.ta
+        },
+        0x25 => {
+            ym.ta = (ym.ta & 0x3FC) | (v & 3).to_i32()
+            ym.tal = 1024 - ym.ta
+        },
+        0x26 => {
+            ym.tb = v.to_i32()
+            ym.tbl = (256 - v.to_i32()) << 4
+        },
+        0x27 => {
+            ym_set_timers(mut ym, v)
+        },
+        0x28 => {
+            let mut_c = (v & 0x03).to_u64()
+            if mut_c != 3 {
+                if (v & 0x04) != 0 {
+                    mut_c += 3
+                }
+                if (v & 0x10) != 0 { ym_key_on(mut ym, mut_c, YM_SLOT1) } else { ym_key_off(mut ym, mut_c, YM_SLOT1) }
+                if (v & 0x20) != 0 { ym_key_on(mut ym, mut_c, YM_SLOT2) } else { ym_key_off(mut ym, mut_c, YM_SLOT2) }
+                if (v & 0x40) != 0 { ym_key_on(mut ym, mut_c, YM_SLOT3) } else { ym_key_off(mut ym, mut_c, YM_SLOT3) }
+                if (v & 0x80) != 0 { ym_key_on(mut ym, mut_c, YM_SLOT4) } else { ym_key_off(mut ym, mut_c, YM_SLOT4) }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn ym_opn_slot(r: u16) -> u64 {
+    ((r >> 2) & 3).to_u64()
+}
+
+priv fn ym_write_reg(mut ym: Ym2612, r: u16, v: u8) {
+    let mut_c = (r & 3).to_u64()
+    if mut_c == 3 {
+        return
+    }
+    if r >= 0x100 {
+        mut_c += 3
+    }
+    let s = ym_opn_slot(r)
+    match r & 0xF0 {
+        0x30 => {
+            ym_set_det_mul(mut ym, mut_c, s, v)
+        },
+        0x40 => {
+            ym_set_tl(mut ym, mut_c, s, v)
+        },
+        0x50 => {
+            ym_set_ar_ksr(mut ym, mut_c, s, v)
+        },
+        0x60 => {
+            ym_set_dr(mut ym, mut_c, s, v)
+            ym.ch[mut_c].slots[s].am_mask = if (v & 0x80) != 0 { 0xFFFFFFFF } else { 0 }
+        },
+        0x70 => {
+            ym_set_sr(mut ym, mut_c, s, v)
+        },
+        0x80 => {
+            ym_set_sl_rr(mut ym, mut_c, s, v)
+        },
+        0x90 => {
+            ym.ch[mut_c].slots[s].ssg = v & 0x0F
+            if ym.ch[mut_c].slots[s].state > YM_EG_REL {
+                ym.ch[mut_c].slots[s].vol_out = ym_eg_out(ym.ch[mut_c].slots[s])
+            }
+        },
+        0xA0 => {
+            match (r >> 2) & 3 {
+                0 => {
+                    let fnv = ((ym.fn_h & 7).to_u32() << 8) + v.to_u32()
+                    let blk = ym.fn_h >> 3
+                    ym.ch[mut_c].kcode = (blk << 2) | YM_OPN_FKTABLE[(fnv >> 7).to_u64()]
+                    ym.ch[mut_c].fc = (fnv << blk.to_u32()) >> 1
+                    ym.ch[mut_c].block_fnum = (blk.to_u32() << 11) | fnv
+                    ym.ch[mut_c].slots[YM_SLOT1].incr = -1
+                },
+                1 => {
+                    ym.fn_h = v & 0x3F
+                },
+                2 => {
+                    if r < 0x100 {
+                        let fnv = ((ym.sl3_fn_h & 7).to_u32() << 8) + v.to_u32()
+                        let blk = ym.sl3_fn_h >> 3
+                        ym.sl3_kcode[mut_c] = (blk << 2) | YM_OPN_FKTABLE[(fnv >> 7).to_u64()]
+                        ym.sl3_fc[mut_c] = (fnv << blk.to_u32()) >> 1
+                        ym.sl3_block_fnum[mut_c] = (blk.to_u32() << 11) | fnv
+                        ym.ch[2].slots[YM_SLOT1].incr = -1
+                    }
+                },
+                _ => {
+                    if r < 0x100 {
+                        ym.sl3_fn_h = v & 0x3F
+                    }
+                },
+            }
+        },
+        0xB0 => {
+            match (r >> 2) & 3 {
+                0 => {
+                    ym.ch[mut_c].algo = v & 7
+                    ym.ch[mut_c].fb = 10 - ((v >> 3) & 7)
+                },
+                1 => {
+                    ym.ch[mut_c].pms = (v & 7).to_u32() * 32
+                    ym.ch[mut_c].ams = YM_LFO_AMS_DEPTH_SHIFT[((v >> 4) & 3).to_u64()]
+                    ym.pan[mut_c * 2] = if (v & 0x80) != 0 { 0xFFFFFFFF } else { 0 }
+                    ym.pan[(mut_c * 2) + 1] = if (v & 0x40) != 0 { 0xFFFFFFFF } else { 0 }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn ym2612_write(mut ym: Ym2612, a: u32, v_in: u8) {
+    let v = v_in
+    match a & 3 {
+        0 => {
+            ym.address = v.to_u16()
+        },
+        2 => {
+            ym.address = v.to_u16() | 0x100
+        },
+        _ => {
+            let addr = ym.address
+            if (addr & 0x1F0) == 0x20 {
+                match addr {
+                    0x2A => {
+                        ym.dacout = (v.to_i32() - 0x80) << 6
+                    },
+                    0x2B => {
+                        ym.dacen = v & 0x80
+                    },
+                    _ => {
+                        ym_write_mode(mut ym, addr, v)
+                    },
+                }
+            } else {
+                ym_write_reg(mut ym, addr, v)
+            }
+        },
+    }
+}
+
+priv fn ym2612_read(ym: Ym2612) -> u8 {
+    ym.status
+}
+
+priv fn ym2612_reset(mut ym: Ym2612) {
+    ym.eg_timer = 0
+    ym.eg_cnt = 0
+    ym.lfo_timer_overflow = 0
+    ym.lfo_timer = 0
+    ym.lfo_cnt = 0
+    ym.lfo_am = 126
+    ym.lfo_pm = 0
+    ym.tac = 0
+    ym.tbc = 0
+    ym.sl3_key_csm = 0
+    ym.dacen = 0
+    ym.dacout = 0
+    ym_set_timers(mut ym, 0x30)
+    ym.tb = 0
+    ym.tbl = 256 << 4
+    ym.ta = 0
+    ym.tal = 1024
+    let mut_c = 0u64
+    loop {
+        if mut_c >= 6 {
+            break
+        }
+        ym.ch[mut_c].mem_value = 0
+        ym.ch[mut_c].op1_out0 = 0
+        ym.ch[mut_c].op1_out1 = 0
+        let mut_s = 0u64
+        loop {
+            if mut_s >= 4 {
+                break
+            }
+            ym.ch[mut_c].slots[mut_s].incr = -1
+            ym.ch[mut_c].slots[mut_s].key = 0
+            ym.ch[mut_c].slots[mut_s].phase = 0
+            ym.ch[mut_c].slots[mut_s].ssgn = 0
+            ym.ch[mut_c].slots[mut_s].state = YM_EG_OFF
+            ym.ch[mut_c].slots[mut_s].volume = YM_MAX_ATT
+            ym.ch[mut_c].slots[mut_s].vol_out = 1023
+            mut_s += 1
+        }
+        mut_c += 1
+    }
+    let mut_i = 0xB6u16
+    loop {
+        ym_write_reg(mut ym, mut_i, 0xC0)
+        ym_write_reg(mut ym, mut_i | 0x100, 0xC0)
+        if mut_i == 0xB4 {
+            break
+        }
+        mut_i = mut_i - 1
+    }
+    mut_i = 0xB2
+    loop {
+        ym_write_reg(mut ym, mut_i, 0)
+        ym_write_reg(mut ym, mut_i | 0x100, 0)
+        if mut_i == 0x30 {
+            break
+        }
+        mut_i = mut_i - 1
+    }
+}

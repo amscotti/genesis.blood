@@ -92,6 +92,9 @@ priv struct Z80Bus {
     genesis_dma_end: u32
     genesis_dma_bus: bool
     genesis_fm_busy_until: u32
+    genesis_ym: Ym2612
+    genesis_psg: Psg
+    genesis_audio: AudioChip
 }
 
 priv fn z80_new() -> Z80 {
@@ -151,6 +154,9 @@ priv fn z80_bus_suite(logging: bool) -> Z80Bus {
         genesis_dma_end: 0
         genesis_dma_bus: false
         genesis_fm_busy_until: 0
+        genesis_ym: ym2612_new()
+        genesis_psg: psg_new()
+        genesis_audio: audio_new()
     }
 }
 

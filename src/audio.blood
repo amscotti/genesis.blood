@@ -1,0 +1,188 @@
+namespace genesis
+
+priv const AUDIO_RATE: u32 = 44_100
+priv const FM_CYCLES_RATIO: u32 = 1_008
+priv const NTSC_MASTER: u32 = 53_693_175
+priv const PAL_MASTER: u32 = 53_203_424
+
+priv struct AudioChip {
+    pal: bool
+    fm_cycles_count: u32
+    fm_last_l: i32
+    fm_last_r: i32
+    sample_phase: u64
+    hp_prev_l: i32
+    hp_prev_r: i32
+    hp_sum_l: i32
+    hp_sum_r: i32
+    pcm: Vec<i16>
+}
+
+priv fn audio_new() -> AudioChip {
+    AudioChip {
+        pal: false
+        fm_cycles_count: 0
+        fm_last_l: 0
+        fm_last_r: 0
+        sample_phase: 0
+        hp_prev_l: 0
+        hp_prev_r: 0
+        hp_sum_l: 0
+        hp_sum_r: 0
+        pcm: []
+    }
+}
+
+priv fn audio_reset(mut audio: AudioChip) {
+    audio.fm_cycles_count = 0
+    audio.fm_last_l = 0
+    audio.fm_last_r = 0
+    audio.sample_phase = 0
+    audio.hp_prev_l = 0
+    audio.hp_prev_r = 0
+    audio.hp_sum_l = 0
+    audio.hp_sum_r = 0
+    audio.pcm = []
+}
+
+priv fn audio_highpass(sum: i32, sample: i32, prev: i32) -> (i32, i32) {
+    let mut_sum = sum
+    let out = mut_sum >> 15
+    mut_sum = mut_sum + ((sample - prev) << 15)
+    mut_sum = mut_sum - (out << 6)
+    (out, mut_sum)
+}
+
+priv fn audio_clip16(v: i32) -> i16 {
+    if v > 32767 {
+        32767
+    } else if v < -32768 {
+        -32768
+    } else {
+        v.to_i16()
+    }
+}
+
+priv fn audio_master_clock(pal: bool) -> u32 {
+    if pal { PAL_MASTER } else { NTSC_MASTER }
+}
+
+priv fn audio_emit_until(mut audio: AudioChip, pal: bool, until: u32, prev_l: i32, prev_r: i32, cur_l: i32, cur_r: i32, sample_start: u32) {
+    let master = audio_master_clock(pal).to_u64()
+    let rate = AUDIO_RATE.to_u64()
+    loop {
+        let sample_t = audio.sample_phase / rate
+        if sample_t >= until.to_u64() {
+            break
+        }
+        if sample_t < sample_start.to_u64() {
+            audio.sample_phase = audio.sample_phase + master
+            continue
+        }
+        let frac = (sample_t - sample_start.to_u64()).to_i32()
+        let span = FM_CYCLES_RATIO.to_i32()
+        let left = prev_l + (((cur_l - prev_l) * frac) / span)
+        let right = prev_r + (((cur_r - prev_r) * frac) / span)
+        let hp_l = audio_highpass(audio.hp_sum_l, left, audio.hp_prev_l)
+        let hp_r = audio_highpass(audio.hp_sum_r, right, audio.hp_prev_r)
+        audio.hp_prev_l = left
+        audio.hp_prev_r = right
+        audio.hp_sum_l = hp_l.1
+        audio.hp_sum_r = hp_r.1
+        audio.pcm.push(audio_clip16(hp_l.0))
+        audio.pcm.push(audio_clip16(hp_r.0))
+        audio.sample_phase = audio.sample_phase + master
+    }
+}
+
+priv fn audio_run_until(mut audio: AudioChip, cycles: u32, mut ym: Ym2612, mut psg: Psg) {
+    if cycles <= audio.fm_cycles_count {
+        psg_run_until(mut psg, cycles)
+        return
+    }
+    loop {
+        if audio.fm_cycles_count >= cycles {
+            break
+        }
+        let sample = ym2612_sample(mut ym)
+        let t = audio.fm_cycles_count
+        psg_run_until(mut psg, t)
+        let psg_lr = psg_level(psg)
+        let cur_l = sample.left + psg_lr.0
+        let cur_r = sample.right + psg_lr.1
+        let until = t + FM_CYCLES_RATIO
+        audio_emit_until(mut audio, audio.pal, until, audio.fm_last_l, audio.fm_last_r, cur_l, cur_r, t)
+        audio.fm_last_l = cur_l
+        audio.fm_last_r = cur_r
+        audio.fm_cycles_count = audio.fm_cycles_count + FM_CYCLES_RATIO
+        ym_timer_b(mut ym, 1)
+    }
+    psg_run_until(mut psg, cycles)
+}
+
+priv fn audio_end_frame(mut audio: AudioChip, cycles: u32, mut ym: Ym2612, mut psg: Psg) {
+    audio_run_until(mut audio, cycles, mut ym, mut psg)
+    psg_end_frame(mut psg, cycles)
+    if audio.fm_cycles_count > cycles {
+        audio.fm_cycles_count = audio.fm_cycles_count - cycles
+    } else {
+        audio.fm_cycles_count = 0
+    }
+    let frame_phase = cycles.to_u64() * AUDIO_RATE.to_u64()
+    if audio.sample_phase > frame_phase {
+        audio.sample_phase = audio.sample_phase - frame_phase
+    } else {
+        audio.sample_phase = 0
+    }
+}
+
+priv fn wav_u16(mut out: Vec<u8>, value: u16) {
+    out.push((value & 0xFF).to_u8())
+    out.push((value >> 8).to_u8())
+}
+
+priv fn wav_u32(mut out: Vec<u8>, value: u32) {
+    out.push((value & 0xFF).to_u8())
+    out.push(((value >> 8) & 0xFF).to_u8())
+    out.push(((value >> 16) & 0xFF).to_u8())
+    out.push(((value >> 24) & 0xFF).to_u8())
+}
+
+priv fn audio_wav_bytes(pcm: Vec<i16>) -> Vec<u8> {
+    let data_bytes = (pcm.len() * 2).to_u32()
+    let mut_out = Vec.with_capacity<u8>(44 + data_bytes.to_u64())
+    mut_out.push(0x52)
+    mut_out.push(0x49)
+    mut_out.push(0x46)
+    mut_out.push(0x46)
+    wav_u32(mut mut_out, 36 + data_bytes)
+    mut_out.push(0x57)
+    mut_out.push(0x41)
+    mut_out.push(0x56)
+    mut_out.push(0x45)
+    mut_out.push(0x66)
+    mut_out.push(0x6D)
+    mut_out.push(0x74)
+    mut_out.push(0x20)
+    wav_u32(mut mut_out, 16)
+    wav_u16(mut mut_out, 1)
+    wav_u16(mut mut_out, 2)
+    wav_u32(mut mut_out, AUDIO_RATE)
+    wav_u32(mut mut_out, AUDIO_RATE * 4)
+    wav_u16(mut mut_out, 4)
+    wav_u16(mut mut_out, 16)
+    mut_out.push(0x64)
+    mut_out.push(0x61)
+    mut_out.push(0x74)
+    mut_out.push(0x61)
+    wav_u32(mut mut_out, data_bytes)
+    let mut_i = 0u64
+    loop {
+        if mut_i >= pcm.len() {
+            break
+        }
+        wav_u16(mut mut_out, pcm[mut_i].to_u16())
+        mut_i += 1
+    }
+    mut_out
+}

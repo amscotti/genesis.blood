@@ -26,6 +26,9 @@ priv fn z80_bus_cpm() -> Z80Bus {
         genesis_dma_end: 0
         genesis_dma_bus: false
         genesis_fm_busy_until: 0
+        genesis_ym: ym2612_new()
+        genesis_psg: psg_new()
+        genesis_audio: audio_new()
     }
 }
 
