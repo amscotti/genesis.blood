@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tiered conformance runner and Phase 5 scoreboard writer."""
+"""Tiered conformance runner and Phase 6 scoreboard writer."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from pngutil import pixel_diff
 MANIFEST = ROOT / "conformance" / "manifest.toml"
 REPORTS = ROOT / "conformance" / "reports"
 GENESIS = ROOT / "build" / "genesis"
-PHASE = 5
+PHASE = 6
 PHASE4_ROMS = {
     "vdpfifotesting",
     "spritemaskingtestrom",
@@ -144,6 +144,8 @@ def rom_cases(manifest: dict) -> list[dict]:
                 "checkpoint_frame": item["checkpoint_frame"],
                 "frames": item["frames"],
                 "press": item.get("press"),
+                "press2": item.get("press2"),
+                "pad": item.get("pad"),
             }
         )
     for item in manifest["av_test_roms"]:
@@ -158,6 +160,8 @@ def rom_cases(manifest: dict) -> list[dict]:
                 "checkpoint_frame": item["checkpoint_frame"],
                 "frames": item["frames"],
                 "press": item.get("press"),
+                "press2": item.get("press2"),
+                "pad": item.get("pad"),
             }
         )
     return cases
@@ -220,6 +224,12 @@ def run_genesis(case: dict, rgb_path: Path, wav_path: Path | None = None) -> sub
     ]
     if wav_path is not None:
         cmd.extend(["--wav", str(wav_path)])
+    if case.get("press"):
+        cmd.extend(["--press", str(case["press"])])
+    if case.get("press2"):
+        cmd.extend(["--press2", str(case["press2"])])
+    if case.get("pad"):
+        cmd.extend(["--pad", str(case["pad"])])
     cmd.append(str(case["path"]))
     return subprocess.run(
         cmd,
@@ -242,6 +252,8 @@ def oracle_self_compare(cases: list[dict]) -> dict:
             case["checkpoint_frame"],
             work_a,
             case.get("press"),
+            case.get("pad"),
+            case.get("press2"),
         )
         b = run_oracle(
             case["path"],
@@ -250,6 +262,8 @@ def oracle_self_compare(cases: list[dict]) -> dict:
             case["checkpoint_frame"],
             work_b,
             case.get("press"),
+            case.get("pad"),
+            case.get("press2"),
         )
         if a["width"] != b["width"] or a["height"] != b["height"]:
             diff = a["width"] * a["height"]
@@ -329,10 +343,7 @@ def genesis_scoreboard(manifest: dict) -> dict:
         message = (proc.stderr or proc.stdout).strip()
         pixel_diff_count = None
         total_pixels = None
-        if case["id"] not in PHASE4_ROMS:
-            status = "phase-6"
-            message = "inputtest button checkpoints are Phase 6"
-        elif proc.returncode != 0 or not rgb_path.exists():
+        if proc.returncode != 0 or not rgb_path.exists():
             status = "fail"
         else:
             oracle = run_oracle(
@@ -342,6 +353,8 @@ def genesis_scoreboard(manifest: dict) -> dict:
                 case["checkpoint_frame"],
                 REPORTS / "work" / "oracle-genesis" / case["id"],
                 case.get("press"),
+                case.get("pad"),
+                case.get("press2"),
             )
             ours = rgb_path.read_bytes()
             if oracle["width"] * oracle["height"] * 3 != len(ours):
@@ -605,11 +618,11 @@ def write_reports(scoreboard: dict, oracle_summary: dict | None) -> None:
     lines = [
         f"# Phase {PHASE} scoreboard",
         "",
-        "Phase 5 implements YM2612 FM/DAC and SN76489 PSG audio.",
-        "Synthetic FM/DAC/PSG captures must match the Genesis Plus GX oracle within the",
-        "manifest correlation/RMS tolerance after a documented lag search.",
-        "Earlier CPU, ZEX, and Phase 4 VDP framebuffer gates still apply.",
-        "`inputtest.bin` button checkpoints remain Phase 6.",
+        "Phase 6 implements 3-button and 6-button joypads, NTSC/PAL timing,",
+        "versioned `.bgen` save states, and bounded rewind.",
+        "Scripted `inputtest.bin` checkpoints must match the Genesis Plus GX oracle",
+        "with 0 differing pixels for 3-button and 6-button combinations.",
+        "Earlier CPU, ZEX, VDP framebuffer, and audio gates still apply.",
         "",
         f"- Passing conformance cases: **{scoreboard['passing']}** / {scoreboard['total']}",
         f"- Verified m68000 files: **{scoreboard.get('verified_m68000_passed')}** / {scoreboard.get('verified_m68000_total')}",
@@ -646,7 +659,10 @@ def write_reports(scoreboard: dict, oracle_summary: dict | None) -> None:
     rom_passing = sum(1 for c in rom_cases_out if c["status"] == "pass")
     phase4_roms = [c for c in rom_cases_out if c["id"] in PHASE4_ROMS]
     phase4_passing = sum(1 for c in phase4_roms if c["status"] == "pass")
+    input_roms = [c for c in rom_cases_out if str(c["id"]).startswith("inputtest")]
+    input_passing = sum(1 for c in input_roms if c["status"] == "pass")
     lines.append(f"- Phase 4 ROM cases: {phase4_passing} / {len(phase4_roms)} passing")
+    lines.append(f"- Input ROM cases: {input_passing} / {len(input_roms)} passing")
     lines.append(f"- ROM cases: {len(rom_cases_out)} recorded, {rom_passing} passing")
     lines.append(
         f"- Verified m68000 files: {scoreboard.get('verified_m68000_passed')} / "
@@ -774,7 +790,7 @@ def main() -> int:
     write_reports(scoreboard, oracle_summary)
     if scoreboard.get("verified_m68000_total") != 125 or scoreboard.get("verified_m68000_passed") != 125:
         print(
-            "conform: Phase 5 requires 125/125 verified SingleStepTests/m68000 files",
+            "conform: Phase 6 requires 125/125 verified SingleStepTests/m68000 files",
             file=sys.stderr,
         )
         return 1
@@ -787,35 +803,35 @@ def main() -> int:
     load_failures = [
         case["id"]
         for case in scoreboard["cases"]
-        if case["kind"] == "rom" and case["id"] in PHASE4_ROMS and case["status"] != "pass"
+        if case["kind"] == "rom" and case["status"] != "pass"
     ]
     if load_failures:
         print(
-            "conform: Phase 5 still requires Phase 4 ROM framebuffers to match the oracle: "
+            "conform: Phase 6 requires every ROM framebuffer, including inputtest, to match the oracle: "
             + ", ".join(load_failures),
             file=sys.stderr,
         )
         return 1
     if scoreboard.get("verified_z80_total") != 1604 or scoreboard.get("verified_z80_passed") != 1604:
         print(
-            "conform: Phase 5 requires 1604/1604 SingleStepTests/z80 files",
+            "conform: Phase 6 requires 1604/1604 SingleStepTests/z80 files",
             file=sys.stderr,
         )
         return 1
     if scoreboard.get("verified_z80_cases_passed") != 1_604_000 or scoreboard.get("verified_z80_cases_total") != 1_604_000:
         print(
-            "conform: Phase 5 requires 1604000/1604000 SingleStepTests/z80 cases",
+            "conform: Phase 6 requires 1604000/1604000 SingleStepTests/z80 cases",
             file=sys.stderr,
         )
         return 1
     if scoreboard.get("zex_total") != 2 or scoreboard.get("zex_passed") != 2:
-        print("conform: Phase 5 requires zexdoc.com and zexall.com to report OK", file=sys.stderr)
+        print("conform: Phase 6 requires zexdoc.com and zexall.com to report OK", file=sys.stderr)
         return 1
     if scoreboard.get("audio_total") != 3 or scoreboard.get("audio_passed") != 3:
-        print("conform: Phase 5 requires 3/3 synthetic FM/DAC/PSG audio cases", file=sys.stderr)
+        print("conform: Phase 6 requires 3/3 synthetic FM/DAC/PSG audio cases", file=sys.stderr)
         return 1
     print(
-        f"conform: Phase 5 scoreboard passing={scoreboard['passing']} "
+        f"conform: Phase 6 scoreboard passing={scoreboard['passing']} "
         f"verified_m68000={scoreboard['verified_m68000_passed']}/"
         f"{scoreboard['verified_m68000_total']} "
         f"verified_z80={scoreboard['verified_z80_passed']}/"

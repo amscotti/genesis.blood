@@ -15881,6 +15881,46 @@ checkpoint_frame = 60
 frames = 60
 sha256 = "5493aa609429b139db8ebb9aaac5850db631e3e6094b0e4dd620e698070f9821"
 press = "1:2"
+pad = "3"
+
+[[av_test_roms]]
+id = "inputtest_3b_combo"
+file = "inputtest.bin"
+source = "av-test-roms"
+region = "ntsc-u"
+tier = "av-rom"
+protocol = "framebuffer-oracle"
+checkpoint_frame = 60
+frames = 60
+sha256 = "5493aa609429b139db8ebb9aaac5850db631e3e6094b0e4dd620e698070f9821"
+press = "1:267"
+pad = "3"
+
+[[av_test_roms]]
+id = "inputtest_6b_xyz"
+file = "inputtest.bin"
+source = "av-test-roms"
+region = "ntsc-u"
+tier = "av-rom"
+protocol = "framebuffer-oracle"
+checkpoint_frame = 60
+frames = 60
+sha256 = "5493aa609429b139db8ebb9aaac5850db631e3e6094b0e4dd620e698070f9821"
+press = "1:3588"
+pad = "6"
+
+[[av_test_roms]]
+id = "inputtest_6b_all"
+file = "inputtest.bin"
+source = "av-test-roms"
+region = "ntsc-u"
+tier = "av-rom"
+protocol = "framebuffer-oracle"
+checkpoint_frame = 60
+frames = 60
+sha256 = "5493aa609429b139db8ebb9aaac5850db631e3e6094b0e4dd620e698070f9821"
+press = "1:4095"
+pad = "6"
 
 [[av_test_roms]]
 id = "overscan"

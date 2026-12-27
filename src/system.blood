@@ -7,31 +7,157 @@ priv enum RegionSelect {
     Pal
 }
 
+/// Standard Mega Drive pad button bits. Pressed buttons are stored as 1.
+priv const PAD_UP: u16 = 0x0001
+priv const PAD_DOWN: u16 = 0x0002
+priv const PAD_LEFT: u16 = 0x0004
+priv const PAD_RIGHT: u16 = 0x0008
+priv const PAD_B: u16 = 0x0010
+priv const PAD_C: u16 = 0x0020
+priv const PAD_A: u16 = 0x0040
+priv const PAD_START: u16 = 0x0080
+priv const PAD_Z: u16 = 0x0100
+priv const PAD_Y: u16 = 0x0200
+priv const PAD_X: u16 = 0x0400
+priv const PAD_MODE: u16 = 0x0800
+
+/// 6-button TH counter resets after about 1.5 ms of idle select-line time.
+priv const PAD_TIMEOUT_NTSC: u32 = 80_540
+priv const PAD_TIMEOUT_PAL: u32 = 79_805
+
+@derive(Copy, Eq, Show)
+priv enum PadKind {
+    Three
+    Six
+}
+
 @derive(Copy, Eq, Show)
 priv struct GenesisPad {
     th: bool
     ctrl: u8
     data: u8
+    buttons: u16
+    six: bool
+    counter: u8
+    last_th_master: u32
+    timeout: u32
 }
 
-priv fn pad_new() -> GenesisPad {
-    GenesisPad { th: true, ctrl: 0, data: 0x40 }
-}
-
-priv fn pad_read(pad: GenesisPad) -> u8 {
-    let buttons = 0x3Fu8
-    if pad.th {
-        0x40 | buttons
-    } else {
-        buttons & 0x3F
+priv fn pad_new(six: bool, pal: bool) -> GenesisPad {
+    GenesisPad {
+        th: true
+        ctrl: 0
+        data: 0x40
+        buttons: 0
+        six
+        counter: 0
+        last_th_master: 0
+        timeout: if pal { PAD_TIMEOUT_PAL } else { PAD_TIMEOUT_NTSC }
     }
 }
 
-priv fn pad_write(mut pad: GenesisPad, data: u8, ctrl: u8) {
+priv fn pad_kind_from_header(io_support: str, six_override: i32) -> PadKind {
+    if six_override == 1 {
+        PadKind.Six
+    } else if six_override == 0 {
+        PadKind.Three
+    } else if io_support.contains("6") {
+        PadKind.Six
+    } else {
+        PadKind.Three
+    }
+}
+
+priv fn pad_from_header(io_support: str, six_override: i32, pal: bool) -> GenesisPad {
+    pad_new(pad_kind_from_header(io_support, six_override) is PadKind.Six, pal)
+}
+
+/// Convert a libretro joypad mask into Mega Drive button bits.
+priv fn pad_from_libretro(mask: u16) -> u16 {
+    let mut_buttons = 0u16
+    if (mask & (1 << 4)) != 0 {
+        mut_buttons = mut_buttons | PAD_UP
+    }
+    if (mask & (1 << 5)) != 0 {
+        mut_buttons = mut_buttons | PAD_DOWN
+    }
+    if (mask & (1 << 6)) != 0 {
+        mut_buttons = mut_buttons | PAD_LEFT
+    }
+    if (mask & (1 << 7)) != 0 {
+        mut_buttons = mut_buttons | PAD_RIGHT
+    }
+    if (mask & (1 << 0)) != 0 {
+        mut_buttons = mut_buttons | PAD_B
+    }
+    if (mask & (1 << 8)) != 0 {
+        mut_buttons = mut_buttons | PAD_C
+    }
+    if (mask & (1 << 1)) != 0 {
+        mut_buttons = mut_buttons | PAD_A
+    }
+    if (mask & (1 << 3)) != 0 {
+        mut_buttons = mut_buttons | PAD_START
+    }
+    if (mask & (1 << 10)) != 0 {
+        mut_buttons = mut_buttons | PAD_X
+    }
+    if (mask & (1 << 9)) != 0 {
+        mut_buttons = mut_buttons | PAD_Y
+    }
+    if (mask & (1 << 11)) != 0 {
+        mut_buttons = mut_buttons | PAD_Z
+    }
+    if (mask & (1 << 2)) != 0 {
+        mut_buttons = mut_buttons | PAD_MODE
+    }
+    mut_buttons
+}
+
+priv fn pad_apply_libretro(mut pad: GenesisPad, mask: u16) {
+    let mut_bits = pad_from_libretro(mask)
+    if !(pad.six) {
+        mut_bits = mut_bits & 0x00FF
+    }
+    pad.buttons = mut_bits
+}
+
+priv fn pad_timeout_reset(mut pad: GenesisPad, master: u32) {
+    if pad.six && pad.counter != 0 && master.wrapping_sub(pad.last_th_master) > pad.timeout {
+        pad.counter = 0
+    }
+}
+
+priv fn pad_read(mut pad: GenesisPad, master: u32) -> u8 {
+    pad_timeout_reset(mut pad, master)
+    let pad_bits = pad.buttons
+    let mut_data = (if pad.th { 0x40u8 } else { 0u8 }) | 0x3F
+    let step = pad.counter | (if pad.th { 1u8 } else { 0u8 })
+    if pad.six && step == 4 {
+        mut_data = mut_data & ~((((pad_bits >> 2) & 0x30).to_u8()) | 0x0F)
+    } else if pad.six && step == 7 {
+        mut_data = mut_data & ~(((pad_bits & 0x30).to_u8()) | (((pad_bits >> 8) & 0x0F).to_u8()))
+    } else if pad.six && step == 6 {
+        mut_data = mut_data & ~(((pad_bits >> 2) & 0x30).to_u8())
+    } else if pad.th {
+        mut_data = mut_data & ~((pad_bits & 0x3F).to_u8())
+    } else {
+        mut_data = mut_data & ~(((pad_bits & 0x03) | ((pad_bits >> 2) & 0x30) | 0x0C).to_u8())
+    }
+    mut_data
+}
+
+priv fn pad_write(mut pad: GenesisPad, data: u8, ctrl: u8, master: u32) {
     pad.data = data
     pad.ctrl = ctrl
+    pad_timeout_reset(mut pad, master)
     if (ctrl & 0x40) != 0 {
-        pad.th = (data & 0x40) != 0
+        let next_th = (data & 0x40) != 0
+        if pad.six && pad.counter < 8 && next_th && !(pad.th) {
+            pad.counter = pad.counter + 2
+            pad.last_th_master = master
+        }
+        pad.th = next_th
     } else {
         pad.th = true
     }
@@ -53,14 +179,14 @@ priv fn io_reset(pal: bool, japan: bool) -> Vec<u8> {
     mut_regs
 }
 
-priv fn io_read(bus: M68kBus, offset: u8) -> u8 {
+priv fn io_read(mut bus: M68kBus, offset: u8) -> u8 {
     match offset {
         0x01 | 0x02 | 0x03 => {
             let mask = 0x80 | bus.io_regs[(offset + 3).to_u64()]
             let data = if offset == 1 {
-                pad_read(bus.pad0)
+                pad_read(mut bus.pad0, bus.vdp.master)
             } else if offset == 2 {
-                pad_read(bus.pad1)
+                pad_read(mut bus.pad1, bus.vdp.master)
             } else {
                 0x7F
             }
@@ -74,11 +200,11 @@ priv fn io_write(mut bus: M68kBus, offset: u8, data: u8) {
     match offset {
         0x01 => {
             bus.io_regs[1] = data
-            pad_write(mut bus.pad0, data, bus.io_regs[4])
+            pad_write(mut bus.pad0, data, bus.io_regs[4], bus.vdp.master)
         },
         0x02 => {
             bus.io_regs[2] = data
-            pad_write(mut bus.pad1, data, bus.io_regs[5])
+            pad_write(mut bus.pad1, data, bus.io_regs[5], bus.vdp.master)
         },
         0x03 => {
             bus.io_regs[3] = data
@@ -86,13 +212,13 @@ priv fn io_write(mut bus: M68kBus, offset: u8, data: u8) {
         0x04 => {
             if data != bus.io_regs[4] {
                 bus.io_regs[4] = data
-                pad_write(mut bus.pad0, bus.io_regs[1], data)
+                pad_write(mut bus.pad0, bus.io_regs[1], data, bus.vdp.master)
             }
         },
         0x05 => {
             if data != bus.io_regs[5] {
                 bus.io_regs[5] = data
-                pad_write(mut bus.pad1, bus.io_regs[2], data)
+                pad_write(mut bus.pad1, bus.io_regs[2], data, bus.vdp.master)
             }
         },
         0x06 => {
@@ -137,7 +263,7 @@ priv fn genesis_dma_read16(mut bus: M68kBus, source: u32) -> u16 {
             0xFFFF
         }
     } else if addr <= 0xA1001F {
-        let v = io_read(bus, ((addr >> 1) & 0x0F).to_u8())
+        let v = io_read(mut bus, ((addr >> 1) & 0x0F).to_u8())
         (v.to_u16() << 8) | v.to_u16()
     } else if addr >= 0xE00000 {
         let a = (addr & 0xFFFF).to_u64()
@@ -288,7 +414,7 @@ priv fn genesis_read16(mut bus: M68kBus, addr: u32) -> u16 {
         bus.stall_cycles = bus.stall_cycles + 1
         mut_value = genesis_68k_z80_read(bus.machine, bus.zram, even, true, bus.open_bus)
     } else if even >= 0xA10000 && even <= 0xA1001F {
-        let hi = io_read(bus, ((even >> 1) & 0x0F).to_u8())
+        let hi = io_read(mut bus, ((even >> 1) & 0x0F).to_u8())
         mut_value = (hi.to_u16() << 8) | hi.to_u16()
     } else if even >= 0xA11100 && even <= 0xA11101 {
         mut_value = genesis_busack_read(bus.machine, bus.open_bus, true)
@@ -458,7 +584,7 @@ priv fn genesis_read8(mut bus: M68kBus, addr: u32) -> u8 {
         return mut_byte
     }
     if even >= 0xA10000 && even <= 0xA1001F {
-        return io_read(bus, (((addr >> 1) & 0x0F)).to_u8())
+        return io_read(mut bus, (((addr >> 1) & 0x0F)).to_u8())
     }
     if even >= 0xA11100 && even <= 0xA11101 {
         let word = genesis_busack_read(bus.machine, bus.open_bus, true)
@@ -895,7 +1021,7 @@ priv fn genesis_frame(mut bus: M68kBus, mut cpu: M68k) {
     genesis_adjust_frame_cycles(mut bus, mut cpu)
 }
 
-priv fn bus_genesis(move cart: Cartridge, pal: bool, japan: bool) -> M68kBus {
+priv fn bus_genesis(move cart: Cartridge, pal: bool, japan: bool, six_override: i32) -> M68kBus {
     let mut_bus = bus_new(false, false)
     mut_bus.kind = M68kBusKind.Genesis
     mut_bus.cart = cart
@@ -908,8 +1034,8 @@ priv fn bus_genesis(move cart: Cartridge, pal: bool, japan: bool) -> M68kBus {
     genesis_z80_reset(mut mut_bus.z80)
     mut_bus.z80_bus = z80_bus_genesis()
     mut_bus.io_regs = io_reset(pal, japan)
-    mut_bus.pad0 = pad_new()
-    mut_bus.pad1 = pad_new()
+    mut_bus.pad0 = pad_from_header(mut_bus.cart.header.io_support, six_override, pal)
+    mut_bus.pad1 = pad_from_header(mut_bus.cart.header.io_support, six_override, pal)
     mut_bus.open_bus = 0
     mut_bus.tmss = 0
     mut_bus.cpu_pc = 0
@@ -967,6 +1093,68 @@ priv struct HeadlessResult {
     wav: Vec<u8>
     audio_frames: u32
     pcm: Vec<i16>
+    state: Vec<u8>
+    rewind_frames: u32
+    rewind_bytes: u64
+    version: u8
+    lines_per_frame: u16
+}
+
+priv struct HeadlessOpts {
+    press0_frame: u32
+    press0_mask: u16
+    press1_frame: u32
+    press1_mask: u16
+    six_override: i32
+    load_bytes: Vec<u8>
+    save: bool
+    save_at: u32
+    rewind_limit: u32
+    rewind_bytes: u64
+    rewind_back: u32
+}
+
+priv fn headless_opts_default() -> HeadlessOpts {
+    HeadlessOpts {
+        press0_frame: 0
+        press0_mask: 0
+        press1_frame: 0
+        press1_mask: 0
+        six_override: -1
+        load_bytes: []
+        save: false
+        save_at: 0
+        rewind_limit: 0
+        rewind_bytes: 0
+        rewind_back: 0
+    }
+}
+
+priv fn headless_apply_input(mut bus: M68kBus, opts: HeadlessOpts, frame: u32) {
+    if opts.press0_frame != 0 && frame >= opts.press0_frame {
+        pad_apply_libretro(mut bus.pad0, opts.press0_mask)
+    } else {
+        bus.pad0.buttons = 0
+    }
+    if opts.press1_frame != 0 && frame >= opts.press1_frame {
+        pad_apply_libretro(mut bus.pad1, opts.press1_mask)
+    } else {
+        bus.pad1.buttons = 0
+    }
+}
+
+priv fn headless_capture_rgb(bus: M68kBus) -> Vec<u8> {
+    let nbytes = bus.vdp.viewport_w.to_u64() * bus.vdp.viewport_h.to_u64() * 3
+    let rgb = Vec.with_capacity<u8>(nbytes)
+    let mut_i = 0u64
+    loop {
+        if mut_i >= nbytes {
+            break
+        }
+        rgb.push(bus.vdp.framebuffer[mut_i])
+        mut_i += 1
+    }
+    rgb
 }
 
 priv fn genesis_power_on_master(pal: bool) -> u32 {
@@ -976,10 +1164,15 @@ priv fn genesis_power_on_master(pal: bool) -> u32 {
     (raw / 7) * 7
 }
 
-priv fn genesis_run_headless(move cart: Cartridge, region_sel: RegionSelect, frames: u32, checkpoint: u32) -> HeadlessResult {
-    let pal = region_sel is RegionSelect.Pal
-    let japan = region_sel is RegionSelect.NtscJ
-    let mut_bus = bus_genesis(move cart, pal, japan)
+priv fn genesis_run_headless(move cart: Cartridge, region_sel: RegionSelect, frames: u32, checkpoint: u32) -> HeadlessResult fails { StateError } {
+    genesis_run_headless_opts(move cart, region_sel, frames, checkpoint, headless_opts_default())?
+}
+
+priv fn genesis_run_headless_opts(move cart: Cartridge, region_sel: RegionSelect, frames: u32, checkpoint: u32, opts: HeadlessOpts) -> HeadlessResult fails { StateError } {
+    let mut_region = region_sel
+    let pal = mut_region is RegionSelect.Pal
+    let japan = mut_region is RegionSelect.NtscJ
+    let mut_bus = bus_genesis(move cart, pal, japan, opts.six_override)
     let mut_cpu = m68k_new()
     let start_master = genesis_power_on_master(pal)
     mut_cpu.clock = (start_master / 7).to_u64()
@@ -989,33 +1182,88 @@ priv fn genesis_run_headless(move cart: Cartridge, region_sel: RegionSelect, fra
     mut_bus.vdp.master = (mut_cpu.clock * 7).to_u32()
     mut_cpu.refresh_at = ((mut_cpu.clock / 128) * 128) + 128
     mut_cpu.refresh_master = ((mut_bus.vdp.master / 896) * 896) + 896
-    let target = if checkpoint > frames { checkpoint } else { frames }
     let mut_frame = 1u32
+    if !(opts.load_bytes.is_empty()) {
+        let loaded = state_load(move opts.load_bytes.clone(), move mut_bus)?
+        mut_cpu = loaded.cpu
+        mut_bus = loaded.bus
+        mut_region = loaded.region_sel
+        mut_frame = loaded.frame + 1
+    }
+    let target = if checkpoint > frames { checkpoint } else { frames }
     let mut_width = mut_bus.vdp.viewport_w
     let mut_height = mut_bus.vdp.viewport_h
     let mut_rgb: Vec<u8> = []
+    let mut_state: Vec<u8> = []
+    if mut_frame > checkpoint && !(opts.load_bytes.is_empty()) {
+        mut_width = mut_bus.vdp.viewport_w
+        mut_height = mut_bus.vdp.viewport_h
+        mut_rgb = headless_capture_rgb(mut_bus)
+    }
+    let max_frames = if opts.rewind_limit == 0 { 120u32 } else { opts.rewind_limit }
+    let max_bytes = if opts.rewind_bytes == 0 { 33_554_432u64 } else { opts.rewind_bytes }
+    let mut_ring = rewind_new(max_frames, max_bytes)
+    let keep_rewind = opts.rewind_limit != 0 || opts.rewind_back != 0
     loop {
         if mut_frame > target {
             break
         }
+        headless_apply_input(mut mut_bus, opts, mut_frame)
         genesis_frame(mut mut_bus, mut mut_cpu)
+        if keep_rewind {
+            rewind_push(mut mut_ring, move state_save(mut_cpu, mut_bus, mut_region, mut_frame))
+        }
+        if opts.save && (opts.save_at == 0 || opts.save_at == mut_frame) {
+            mut_state = state_save(mut_cpu, mut_bus, mut_region, mut_frame)
+        }
         if mut_frame == checkpoint {
             mut_width = mut_bus.vdp.viewport_w
             mut_height = mut_bus.vdp.viewport_h
-            let nbytes = mut_width.to_u64() * mut_height.to_u64() * 3
-            mut_rgb = Vec.with_capacity<u8>(nbytes)
-            let mut_i = 0u64
-            loop {
-                if mut_i >= nbytes {
-                    break
-                }
-                mut_rgb.push(mut_bus.vdp.framebuffer[mut_i])
-                mut_i += 1
-            }
+            mut_rgb = headless_capture_rgb(mut_bus)
         }
         mut_frame += 1
     }
+    if opts.rewind_back != 0 {
+        let mut_left = opts.rewind_back
+        loop {
+            if mut_left == 0 {
+                break
+            }
+            let _dropped = rewind_pop(mut mut_ring)
+            mut_left = mut_left - 1
+        }
+        if mut_ring.states.len() != 0 {
+            let blob = mut_ring.states[mut_ring.states.len() - 1].clone()
+            let loaded = state_load(move blob, move mut_bus)?
+            mut_cpu = loaded.cpu
+            mut_bus = loaded.bus
+            mut_region = loaded.region_sel
+        }
+        mut_width = mut_bus.vdp.viewport_w
+        mut_height = mut_bus.vdp.viewport_h
+        mut_rgb = headless_capture_rgb(mut_bus)
+    }
+    if opts.save && mut_state.is_empty() {
+        mut_state = state_save(mut_cpu, mut_bus, mut_region, if mut_frame == 0 { 0 } else { mut_frame - 1 })
+    }
     let wav = audio_wav_bytes(mut_bus.audio.pcm)
     let audio_frames = (mut_bus.audio.pcm.len() / 2).to_u32()
-    HeadlessResult { width: mut_width, height: mut_height, rgb: mut_rgb, zram: mut_bus.zram.clone(), wram: mut_bus.wram.clone(), zpc: mut_bus.z80.pc, zstate: genesis_zstate(mut_bus.machine), bank: mut_bus.machine.bank, wav, audio_frames, pcm: mut_bus.audio.pcm }
+    HeadlessResult {
+        width: mut_width
+        height: mut_height
+        rgb: mut_rgb
+        zram: mut_bus.zram.clone()
+        wram: mut_bus.wram.clone()
+        zpc: mut_bus.z80.pc
+        zstate: genesis_zstate(mut_bus.machine)
+        bank: mut_bus.machine.bank
+        wav
+        audio_frames
+        pcm: mut_bus.audio.pcm
+        state: mut_state
+        rewind_frames: mut_ring.states.len().to_u32()
+        rewind_bytes: mut_ring.bytes
+        version: mut_bus.io_regs[0]
+        lines_per_frame: mut_bus.vdp.lines_per_frame
+    }
 }

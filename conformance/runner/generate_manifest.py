@@ -201,11 +201,14 @@ def main() -> None:
         )
 
     av_cases = [
-        ("testcard", "testcard.bin", None),
-        ("inputtest", "inputtest.bin", "1:2"),
-        ("overscan", "overscan.bin", None),
+        ("testcard", "testcard.bin", None, None),
+        ("inputtest", "inputtest.bin", "1:2", "3"),
+        ("inputtest_3b_combo", "inputtest.bin", "1:267", "3"),
+        ("inputtest_6b_xyz", "inputtest.bin", "1:3588", "6"),
+        ("inputtest_6b_all", "inputtest.bin", "1:4095", "6"),
+        ("overscan", "overscan.bin", None, None),
     ]
-    for case_id, filename, press in av_cases:
+    for case_id, filename, press, pad in av_cases:
         digest = av_checksums.get(filename, "")
         lines.extend(
             [
@@ -223,6 +226,8 @@ def main() -> None:
         )
         if press:
             lines.append(f'press = "{press}"')
+        if pad:
+            lines.append(f'pad = "{pad}"')
         lines.append("")
 
     OUT.write_text("\n".join(lines) + "\n")

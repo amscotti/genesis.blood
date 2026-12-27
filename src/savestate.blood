@@ -1,0 +1,1240 @@
+namespace genesis
+
+priv const BGEN_MAGIC0: u8 = 0x42
+priv const BGEN_MAGIC1: u8 = 0x47
+priv const BGEN_MAGIC2: u8 = 0x45
+priv const BGEN_MAGIC3: u8 = 0x4E
+priv const BGEN_VERSION: u32 = 1
+@derive(Copy, Eq, Show)
+priv enum StateError {
+    Truncated
+    BadMagic
+    UnknownVersion
+    RomMismatch
+    Corrupt
+}
+
+priv fn state_error_message(err: StateError) -> str {
+    match err {
+        StateError.Truncated => "truncated .bgen save state",
+        StateError.BadMagic => "not a .bgen save state",
+        StateError.UnknownVersion => "unknown .bgen save-state version",
+        StateError.RomMismatch => ".bgen save state does not match the loaded ROM",
+        StateError.Corrupt => "corrupt .bgen save state",
+    }
+}
+
+priv struct StateReader {
+    data: Vec<u8>
+    at: u64
+}
+
+priv fn put_u8(mut out: Vec<u8>, value: u8) {
+    out.push(value)
+}
+
+priv fn put_bool(mut out: Vec<u8>, value: bool) {
+    out.push(if value { 1u8 } else { 0u8 })
+}
+
+priv fn put_u16(mut out: Vec<u8>, value: u16) {
+    out.push((value & 0xFF).to_u8())
+    out.push((value >> 8).to_u8())
+}
+
+priv fn put_u32(mut out: Vec<u8>, value: u32) {
+    out.push((value & 0xFF).to_u8())
+    out.push(((value >> 8) & 0xFF).to_u8())
+    out.push(((value >> 16) & 0xFF).to_u8())
+    out.push(((value >> 24) & 0xFF).to_u8())
+}
+
+priv fn put_u64(mut out: Vec<u8>, value: u64) {
+    put_u32(mut out, (value & 0xFFFFFFFF).to_u32())
+    put_u32(mut out, (value >> 32).to_u32())
+}
+
+priv fn i32_bits(value: i32) -> u32 {
+    if value >= 0 {
+        value.to_u32()
+    } else if value == -2147483648 {
+        0x8000_0000
+    } else {
+        0u32.wrapping_sub((0 - value).to_u32())
+    }
+}
+
+priv fn bits_i32(bits: u32) -> i32 {
+    if bits <= 0x7FFFFFFF {
+        bits.to_i32()
+    } else if bits == 0x8000_0000 {
+        -2147483648
+    } else {
+        0 - (0u32.wrapping_sub(bits)).to_i32()
+    }
+}
+
+priv fn put_i32(mut out: Vec<u8>, value: i32) {
+    put_u32(mut out, i32_bits(value))
+}
+
+priv fn put_i16(mut out: Vec<u8>, value: i16) {
+    put_u16(mut out, i32_bits(value.to_i32()).to_u16())
+}
+
+priv fn put_bytes(mut out: Vec<u8>, bytes: Vec<u8>) {
+    put_u32(mut out, bytes.len().to_u32())
+    for i in 0..bytes.len() {
+        out.push(bytes[i])
+    }
+}
+
+priv fn put_u16s(mut out: Vec<u8>, values: Vec<u16>) {
+    put_u32(mut out, values.len().to_u32())
+    for i in 0..values.len() {
+        put_u16(mut out, values[i])
+    }
+}
+
+priv fn put_u32s(mut out: Vec<u8>, values: Vec<u32>) {
+    put_u32(mut out, values.len().to_u32())
+    for i in 0..values.len() {
+        put_u32(mut out, values[i])
+    }
+}
+
+priv fn put_i16s(mut out: Vec<u8>, values: Vec<i16>) {
+    put_u32(mut out, values.len().to_u32())
+    for i in 0..values.len() {
+        put_i16(mut out, values[i])
+    }
+}
+
+priv fn state_need(reader: StateReader, n: u64) -> () fails { StateError } {
+    if reader.at + n > reader.data.len() {
+        fail StateError.Truncated
+    }
+}
+
+priv fn get_u8(mut reader: StateReader) -> u8 fails { StateError } {
+    state_need(reader, 1)?
+    let value = reader.data[reader.at]
+    reader.at = reader.at + 1
+    value
+}
+
+priv fn get_bool(mut reader: StateReader) -> bool fails { StateError } {
+    let value = get_u8(mut reader)?
+    if value > 1 {
+        fail StateError.Corrupt
+    }
+    value == 1
+}
+
+priv fn get_u16(mut reader: StateReader) -> u16 fails { StateError } {
+    state_need(reader, 2)?
+    let value = reader.data[reader.at].to_u16() | (reader.data[reader.at + 1].to_u16() << 8)
+    reader.at = reader.at + 2
+    value
+}
+
+priv fn get_u32(mut reader: StateReader) -> u32 fails { StateError } {
+    state_need(reader, 4)?
+    let value = reader.data[reader.at].to_u32()
+        | (reader.data[reader.at + 1].to_u32() << 8)
+        | (reader.data[reader.at + 2].to_u32() << 16)
+        | (reader.data[reader.at + 3].to_u32() << 24)
+    reader.at = reader.at + 4
+    value
+}
+
+priv fn get_u64(mut reader: StateReader) -> u64 fails { StateError } {
+    let lo = get_u32(mut reader)?
+    let hi = get_u32(mut reader)?
+    lo.to_u64() | (hi.to_u64() << 32)
+}
+
+priv fn get_i32(mut reader: StateReader) -> i32 fails { StateError } {
+    bits_i32(get_u32(mut reader)?)
+}
+
+priv fn get_i16(mut reader: StateReader) -> i16 fails { StateError } {
+    bits_i32(get_u16(mut reader)?.to_u32()).to_i16()
+}
+
+priv fn get_len(mut reader: StateReader, max_len: u64) -> u64 fails { StateError } {
+    let n = get_u32(mut reader)?.to_u64()
+    if n > max_len {
+        fail StateError.Corrupt
+    }
+    n
+}
+
+priv fn get_bytes(mut reader: StateReader, max_len: u64) -> Vec<u8> fails { StateError } {
+    let n = get_len(mut reader, max_len)?
+    state_need(reader, n)?
+    let out = Vec.with_capacity<u8>(n)
+    for _i in 0..n {
+        out.push(reader.data[reader.at])
+        reader.at = reader.at + 1
+    }
+    out
+}
+
+priv fn get_bytes_exact(mut reader: StateReader, expect: u64) -> Vec<u8> fails { StateError } {
+    let bytes = get_bytes(mut reader, expect)?
+    if bytes.len() != expect {
+        fail StateError.Corrupt
+    }
+    bytes
+}
+
+priv fn get_u16s_exact(mut reader: StateReader, expect: u64) -> Vec<u16> fails { StateError } {
+    let n = get_len(mut reader, expect)?
+    if n != expect {
+        fail StateError.Corrupt
+    }
+    let out = Vec.with_capacity<u16>(n)
+    for _i in 0..n {
+        out.push(get_u16(mut reader)?)
+    }
+    out
+}
+
+priv fn get_u32s(mut reader: StateReader, max_len: u64) -> Vec<u32> fails { StateError } {
+    let n = get_len(mut reader, max_len)?
+    let out = Vec.with_capacity<u32>(n)
+    for _i in 0..n {
+        out.push(get_u32(mut reader)?)
+    }
+    out
+}
+
+priv fn get_i16s(mut reader: StateReader, max_len: u64) -> Vec<i16> fails { StateError } {
+    let n = get_len(mut reader, max_len)?
+    let out = Vec.with_capacity<i16>(n)
+    for _i in 0..n {
+        out.push(get_i16(mut reader)?)
+    }
+    out
+}
+
+priv fn region_tag(region_sel: RegionSelect) -> u8 {
+    match region_sel {
+        RegionSelect.NtscU => 0,
+        RegionSelect.NtscJ => 1,
+        RegionSelect.Pal => 2,
+    }
+}
+
+priv fn region_from_tag(tag: u8) -> RegionSelect fails { StateError } {
+    match tag {
+        0 => RegionSelect.NtscU,
+        1 => RegionSelect.NtscJ,
+        2 => RegionSelect.Pal,
+        _ => {
+            fail StateError.Corrupt
+        },
+    }
+}
+
+priv fn put_pad(mut out: Vec<u8>, pad: GenesisPad) {
+    put_bool(mut out, pad.th)
+    put_u8(mut out, pad.ctrl)
+    put_u8(mut out, pad.data)
+    put_u16(mut out, pad.buttons)
+    put_bool(mut out, pad.six)
+    put_u8(mut out, pad.counter)
+    put_u32(mut out, pad.last_th_master)
+    put_u32(mut out, pad.timeout)
+}
+
+priv fn get_pad(mut reader: StateReader) -> GenesisPad fails { StateError } {
+    GenesisPad {
+        th: get_bool(mut reader)?
+        ctrl: get_u8(mut reader)?
+        data: get_u8(mut reader)?
+        buttons: get_u16(mut reader)?
+        six: get_bool(mut reader)?
+        counter: get_u8(mut reader)?
+        last_th_master: get_u32(mut reader)?
+        timeout: get_u32(mut reader)?
+    }
+}
+
+priv fn put_cpu(mut out: Vec<u8>, cpu: M68k) {
+    for i in 0..16 {
+        put_u32(mut out, cpu.r[i])
+    }
+    put_u32(mut out, cpu.other_sp)
+    put_u16(mut out, cpu.sr)
+    put_u16(mut out, cpu.ir)
+    put_u16(mut out, cpu.irc)
+    put_u32(mut out, cpu.pc)
+    put_u32(mut out, cpu.fault_pc)
+    put_u16(mut out, cpu.opcode)
+    put_u32(mut out, cpu.cycles)
+    put_i32(mut out, cpu.ipl_clock)
+    put_u64(mut out, cpu.clock)
+    put_u8(mut out, cpu.ipl)
+    put_bool(mut out, cpu.nmi_edge)
+    put_bool(mut out, cpu.trace_pending)
+    put_bool(mut out, cpu.untraced)
+    put_bool(mut out, cpu.processing_exception)
+    put_bool(mut out, cpu.stopped)
+    put_bool(mut out, cpu.halted)
+    put_u64(mut out, cpu.refresh_at)
+    put_u32(mut out, cpu.refresh_master)
+    put_bool(mut out, cpu.refresh_skip)
+}
+
+priv fn get_cpu(mut reader: StateReader) -> M68k fails { StateError } {
+    let mut_cpu = m68k_new()
+    for i in 0..16 {
+        mut_cpu.r[i] = get_u32(mut reader)?
+    }
+    mut_cpu.other_sp = get_u32(mut reader)?
+    mut_cpu.sr = get_u16(mut reader)?
+    mut_cpu.ir = get_u16(mut reader)?
+    mut_cpu.irc = get_u16(mut reader)?
+    mut_cpu.pc = get_u32(mut reader)?
+    mut_cpu.fault_pc = get_u32(mut reader)?
+    mut_cpu.opcode = get_u16(mut reader)?
+    mut_cpu.cycles = get_u32(mut reader)?
+    mut_cpu.ipl_clock = get_i32(mut reader)?
+    mut_cpu.clock = get_u64(mut reader)?
+    mut_cpu.ipl = get_u8(mut reader)?
+    mut_cpu.nmi_edge = get_bool(mut reader)?
+    mut_cpu.trace_pending = get_bool(mut reader)?
+    mut_cpu.untraced = get_bool(mut reader)?
+    mut_cpu.processing_exception = get_bool(mut reader)?
+    mut_cpu.stopped = get_bool(mut reader)?
+    mut_cpu.halted = get_bool(mut reader)?
+    mut_cpu.refresh_at = get_u64(mut reader)?
+    mut_cpu.refresh_master = get_u32(mut reader)?
+    mut_cpu.refresh_skip = get_bool(mut reader)?
+    mut_cpu
+}
+
+priv fn put_z80(mut out: Vec<u8>, cpu: Z80) {
+    put_u8(mut out, cpu.a)
+    put_u8(mut out, cpu.b)
+    put_u8(mut out, cpu.c)
+    put_u8(mut out, cpu.d)
+    put_u8(mut out, cpu.e)
+    put_u8(mut out, cpu.f)
+    put_u8(mut out, cpu.h)
+    put_u8(mut out, cpu.l)
+    put_u8(mut out, cpu.i)
+    put_u8(mut out, cpu.r)
+    put_u16(mut out, cpu.ix)
+    put_u16(mut out, cpu.iy)
+    put_u16(mut out, cpu.sp)
+    put_u16(mut out, cpu.pc)
+    put_u16(mut out, cpu.wz)
+    put_u16(mut out, cpu.af_)
+    put_u16(mut out, cpu.bc_)
+    put_u16(mut out, cpu.de_)
+    put_u16(mut out, cpu.hl_)
+    put_bool(mut out, cpu.iff1)
+    put_bool(mut out, cpu.iff2)
+    put_u8(mut out, cpu.im)
+    put_bool(mut out, cpu.ei)
+    put_bool(mut out, cpu.p)
+    put_u8(mut out, cpu.q)
+    put_bool(mut out, cpu.sq)
+    put_bool(mut out, cpu.halt)
+    put_bool(mut out, cpu.irq)
+    put_u8(mut out, cpu.rprefix)
+    put_u16(mut out, cpu.prefix)
+    put_u8(mut out, cpu.data)
+    put_u64(mut out, cpu.tstates)
+    put_bool(mut out, cpu.suite)
+}
+
+priv fn get_z80(mut reader: StateReader) -> Z80 fails { StateError } {
+    let mut_cpu = z80_new()
+    mut_cpu.a = get_u8(mut reader)?
+    mut_cpu.b = get_u8(mut reader)?
+    mut_cpu.c = get_u8(mut reader)?
+    mut_cpu.d = get_u8(mut reader)?
+    mut_cpu.e = get_u8(mut reader)?
+    mut_cpu.f = get_u8(mut reader)?
+    mut_cpu.h = get_u8(mut reader)?
+    mut_cpu.l = get_u8(mut reader)?
+    mut_cpu.i = get_u8(mut reader)?
+    mut_cpu.r = get_u8(mut reader)?
+    mut_cpu.ix = get_u16(mut reader)?
+    mut_cpu.iy = get_u16(mut reader)?
+    mut_cpu.sp = get_u16(mut reader)?
+    mut_cpu.pc = get_u16(mut reader)?
+    mut_cpu.wz = get_u16(mut reader)?
+    mut_cpu.af_ = get_u16(mut reader)?
+    mut_cpu.bc_ = get_u16(mut reader)?
+    mut_cpu.de_ = get_u16(mut reader)?
+    mut_cpu.hl_ = get_u16(mut reader)?
+    mut_cpu.iff1 = get_bool(mut reader)?
+    mut_cpu.iff2 = get_bool(mut reader)?
+    mut_cpu.im = get_u8(mut reader)?
+    mut_cpu.ei = get_bool(mut reader)?
+    mut_cpu.p = get_bool(mut reader)?
+    mut_cpu.q = get_u8(mut reader)?
+    mut_cpu.sq = get_bool(mut reader)?
+    mut_cpu.halt = get_bool(mut reader)?
+    mut_cpu.irq = get_bool(mut reader)?
+    mut_cpu.rprefix = get_u8(mut reader)?
+    mut_cpu.prefix = get_u16(mut reader)?
+    mut_cpu.data = get_u8(mut reader)?
+    mut_cpu.tstates = get_u64(mut reader)?
+    mut_cpu.suite = get_bool(mut reader)?
+    mut_cpu
+}
+
+priv fn mapper_tag(kind: MapperKind) -> u8 {
+    match kind {
+        MapperKind.Flat => 0,
+        MapperKind.SramBank => 1,
+        MapperKind.Ssf2 => 2,
+    }
+}
+
+priv fn mapper_from_tag(tag: u8) -> MapperKind fails { StateError } {
+    match tag {
+        0 => MapperKind.Flat,
+        1 => MapperKind.SramBank,
+        2 => MapperKind.Ssf2,
+        _ => {
+            fail StateError.Corrupt
+        },
+    }
+}
+
+priv fn lanes_tag(lanes: SramLanes) -> u8 {
+    match lanes {
+        SramLanes.None => 0,
+        SramLanes.Word => 1,
+        SramLanes.Even => 2,
+        SramLanes.Odd => 3,
+        SramLanes.Serial => 4,
+    }
+}
+
+priv fn lanes_from_tag(tag: u8) -> SramLanes fails { StateError } {
+    match tag {
+        0 => SramLanes.None,
+        1 => SramLanes.Word,
+        2 => SramLanes.Even,
+        3 => SramLanes.Odd,
+        4 => SramLanes.Serial,
+        _ => {
+            fail StateError.Corrupt
+        },
+    }
+}
+
+priv fn eeprom_kind_tag(kind: EepromKind) -> u8 {
+    match kind {
+        EepromKind.X24C01 => 0,
+        EepromKind.C01 => 1,
+        EepromKind.C02 => 2,
+        EepromKind.C04 => 3,
+        EepromKind.C08 => 4,
+        EepromKind.C16 => 5,
+        EepromKind.C64 => 6,
+    }
+}
+
+priv fn eeprom_kind_from_tag(tag: u8) -> EepromKind fails { StateError } {
+    match tag {
+        0 => EepromKind.X24C01,
+        1 => EepromKind.C01,
+        2 => EepromKind.C02,
+        3 => EepromKind.C04,
+        4 => EepromKind.C08,
+        5 => EepromKind.C16,
+        6 => EepromKind.C64,
+        _ => {
+            fail StateError.Corrupt
+        },
+    }
+}
+
+priv fn i2c_tag(state: I2cState) -> u8 {
+    match state {
+        I2cState.StandBy => 0,
+        I2cState.WaitStop => 1,
+        I2cState.DeviceAddress => 2,
+        I2cState.WordAddress7 => 3,
+        I2cState.WordAddressHigh => 4,
+        I2cState.WordAddressLow => 5,
+        I2cState.WriteData => 6,
+        I2cState.ReadData => 7,
+    }
+}
+
+priv fn i2c_from_tag(tag: u8) -> I2cState fails { StateError } {
+    match tag {
+        0 => I2cState.StandBy,
+        1 => I2cState.WaitStop,
+        2 => I2cState.DeviceAddress,
+        3 => I2cState.WordAddress7,
+        4 => I2cState.WordAddressHigh,
+        5 => I2cState.WordAddressLow,
+        6 => I2cState.WriteData,
+        7 => I2cState.ReadData,
+        _ => {
+            fail StateError.Corrupt
+        },
+    }
+}
+
+priv fn put_eeprom(mut out: Vec<u8>, chip: Eeprom) {
+    put_u8(mut out, eeprom_kind_tag(chip.kind))
+    put_bytes(mut out, chip.data)
+    put_bool(mut out, chip.dirty)
+    put_bool(mut out, chip.sda)
+    put_bool(mut out, chip.scl)
+    put_bool(mut out, chip.old_sda)
+    put_bool(mut out, chip.old_scl)
+    put_u8(mut out, chip.cycles)
+    put_bool(mut out, chip.reading)
+    put_u16(mut out, chip.device_address)
+    put_u16(mut out, chip.word_address)
+    put_u8(mut out, chip.buffer)
+    put_u8(mut out, i2c_tag(chip.state))
+}
+
+priv fn get_eeprom(mut reader: StateReader) -> Eeprom fails { StateError } {
+    Eeprom {
+        kind: eeprom_kind_from_tag(get_u8(mut reader)?)?
+        data: get_bytes(mut reader, 8_192)?
+        dirty: get_bool(mut reader)?
+        sda: get_bool(mut reader)?
+        scl: get_bool(mut reader)?
+        old_sda: get_bool(mut reader)?
+        old_scl: get_bool(mut reader)?
+        cycles: get_u8(mut reader)?
+        reading: get_bool(mut reader)?
+        device_address: get_u16(mut reader)?
+        word_address: get_u16(mut reader)?
+        buffer: get_u8(mut reader)?
+        state: i2c_from_tag(get_u8(mut reader)?)?
+    }
+}
+
+priv fn put_cart_runtime(mut out: Vec<u8>, cart: Cartridge) {
+    put_u8(mut out, mapper_tag(cart.mapper))
+    put_bytes(mut out, cart.sram)
+    put_u32(mut out, cart.sram_start)
+    put_u32(mut out, cart.sram_end)
+    put_u8(mut out, lanes_tag(cart.sram_lanes))
+    put_bool(mut out, cart.sram_enabled)
+    put_bool(mut out, cart.sram_locked)
+    put_bool(mut out, cart.sram_dirty)
+    for i in 0..8 {
+        put_u8(mut out, cart.banks[i])
+    }
+    if cart.eeprom is Option.Some(chip) {
+        put_u8(mut out, 1)
+        put_eeprom(mut out, chip)
+    } else {
+        put_u8(mut out, 0)
+    }
+}
+
+priv fn get_cart_runtime(mut reader: StateReader, move cart: Cartridge) -> Cartridge fails { StateError } {
+    cart.mapper = mapper_from_tag(get_u8(mut reader)?)?
+    cart.sram = get_bytes(mut reader, 1_048_576)?
+    cart.sram_start = get_u32(mut reader)?
+    cart.sram_end = get_u32(mut reader)?
+    cart.sram_lanes = lanes_from_tag(get_u8(mut reader)?)?
+    cart.sram_enabled = get_bool(mut reader)?
+    cart.sram_locked = get_bool(mut reader)?
+    cart.sram_dirty = get_bool(mut reader)?
+    for i in 0..8 {
+        cart.banks[i] = get_u8(mut reader)?
+    }
+    let present = get_u8(mut reader)?
+    if present == 1 {
+        cart.eeprom = Option.Some(get_eeprom(mut reader)?)
+    } else if present == 0 {
+        cart.eeprom = Option.None
+    } else {
+        fail StateError.Corrupt
+    }
+    cart
+}
+
+priv fn dma_tag(kind: DmaKind) -> u8 {
+    match kind {
+        DmaKind.BusCramVsram => 0,
+        DmaKind.BusVram => 1,
+        DmaKind.Fill => 2,
+        DmaKind.Copy => 3,
+    }
+}
+
+priv fn dma_from_tag(tag: u8) -> DmaKind fails { StateError } {
+    match tag {
+        0 => DmaKind.BusCramVsram,
+        1 => DmaKind.BusVram,
+        2 => DmaKind.Fill,
+        3 => DmaKind.Copy,
+        _ => {
+            fail StateError.Corrupt
+        },
+    }
+}
+
+priv fn put_clip(mut out: Vec<u8>, clip: WindowClip) {
+    put_u16(mut out, clip.left)
+    put_u16(mut out, clip.right)
+    put_bool(mut out, clip.enable)
+}
+
+priv fn get_clip(mut reader: StateReader) -> WindowClip fails { StateError } {
+    WindowClip {
+        left: get_u16(mut reader)?
+        right: get_u16(mut reader)?
+        enable: get_bool(mut reader)?
+    }
+}
+
+priv fn put_sprites(mut out: Vec<u8>, objs: Vec<SpriteObj>) {
+    put_u32(mut out, objs.len().to_u32())
+    for i in 0..objs.len() {
+        put_u16(mut out, objs[i].attr)
+        put_u16(mut out, objs[i].xpos)
+        put_u16(mut out, objs[i].ypos)
+        put_u8(mut out, objs[i].size)
+    }
+}
+
+priv fn get_sprites(mut reader: StateReader) -> Vec<SpriteObj> fails { StateError } {
+    let n = get_len(mut reader, 80)?
+    let out = Vec.with_capacity<SpriteObj>(n)
+    for _i in 0..n {
+        out.push(SpriteObj {
+            attr: get_u16(mut reader)?
+            xpos: get_u16(mut reader)?
+            ypos: get_u16(mut reader)?
+            size: get_u8(mut reader)?
+        })
+    }
+    out
+}
+
+priv fn put_vdp(mut out: Vec<u8>, vdp: Vdp) {
+    put_bytes(mut out, vdp.vram)
+    put_u16s(mut out, vdp.cram)
+    put_bytes(mut out, vdp.vsram)
+    put_bytes(mut out, vdp.sat)
+    put_bytes(mut out, vdp.regs)
+    put_u16s(mut out, vdp.fifo)
+    put_u32s(mut out, vdp.fifo_cycles)
+    put_u64(mut out, vdp.fifo_idx)
+    put_bool(mut out, vdp.fifo_byte_access)
+    put_u16(mut out, vdp.addr)
+    put_u16(mut out, vdp.addr_latch)
+    put_u8(mut out, vdp.code)
+    put_bool(mut out, vdp.pending)
+    put_u16(mut out, vdp.status)
+    put_u32(mut out, vdp.dma_length)
+    put_u32(mut out, vdp.dma_end)
+    put_u8(mut out, dma_tag(vdp.dma_kind))
+    put_u16(mut out, vdp.dma_src)
+    put_bool(mut out, vdp.dmafill)
+    put_i32(mut out, vdp.cached_write)
+    put_bool(mut out, vdp.hint_pending)
+    put_bool(mut out, vdp.vint_pending)
+    put_bool(mut out, vdp.irq_delay)
+    put_u8(mut out, vdp.h_counter)
+    put_u16(mut out, vdp.v_counter)
+    put_u16(mut out, vdp.vc_max)
+    put_u16(mut out, vdp.lines_per_frame)
+    put_u16(mut out, vdp.viewport_w)
+    put_u16(mut out, vdp.viewport_h)
+    put_bool(mut out, vdp.pal)
+    put_bool(mut out, vdp.odd_frame)
+    put_bool(mut out, vdp.interlaced)
+    put_bool(mut out, vdp.im2)
+    put_u16(mut out, vdp.ntab)
+    put_u16(mut out, vdp.ntbb)
+    put_u16(mut out, vdp.ntwb)
+    put_u16(mut out, vdp.satb)
+    put_u16(mut out, vdp.hscb)
+    put_u16(mut out, vdp.sat_base_mask)
+    put_u16(mut out, vdp.sat_addr_mask)
+    put_u8(mut out, vdp.hscroll_mask)
+    put_u8(mut out, vdp.playfield_shift)
+    put_u8(mut out, vdp.playfield_col_mask)
+    put_u16(mut out, vdp.playfield_row_mask)
+    put_u8(mut out, vdp.border)
+    put_u16(mut out, vdp.max_sprite_pixels)
+    put_u32(mut out, vdp.vint_cycle)
+    put_u32(mut out, vdp.hblank_start)
+    put_u32(mut out, vdp.hblank_end)
+    put_u32(mut out, vdp.hvc_latch)
+    put_bool(mut out, vdp.spr_ovr)
+    put_bool(mut out, vdp.spr_col)
+    put_clip(mut out, vdp.clip_a)
+    put_clip(mut out, vdp.clip_w)
+    put_sprites(mut out, vdp.obj0)
+    put_sprites(mut out, vdp.obj1)
+    put_u8(mut out, vdp.obj_count0)
+    put_u8(mut out, vdp.obj_count1)
+    put_bytes(mut out, vdp.linebuf_b)
+    put_bytes(mut out, vdp.linebuf_a)
+    put_bytes(mut out, vdp.framebuffer)
+    put_u32(mut out, vdp.mcycles_vdp)
+    put_u32(mut out, vdp.master)
+    put_u32(mut out, vdp.stall_until)
+    put_bool(mut out, vdp.fifo_stalled)
+    put_i32(mut out, vdp.rendered_line)
+}
+
+priv fn get_vdp(mut reader: StateReader) -> Vdp fails { StateError } {
+    let mut_vdp = vdp_new(false)
+    mut_vdp.vram = get_bytes_exact(mut reader, VDP_VRAM_SIZE)?
+    mut_vdp.cram = get_u16s_exact(mut reader, VDP_CRAM_WORDS)?
+    mut_vdp.vsram = get_bytes_exact(mut reader, VDP_VSRAM_SIZE)?
+    mut_vdp.sat = get_bytes_exact(mut reader, VDP_SAT_SIZE)?
+    mut_vdp.regs = get_bytes_exact(mut reader, 32)?
+    mut_vdp.fifo = get_u16s_exact(mut reader, 4)?
+    let fifo_cycles = get_u32s(mut reader, 4)?
+    if fifo_cycles.len() != 4 {
+        fail StateError.Corrupt
+    }
+    mut_vdp.fifo_cycles = fifo_cycles
+    mut_vdp.fifo_idx = get_u64(mut reader)?
+    mut_vdp.fifo_byte_access = get_bool(mut reader)?
+    mut_vdp.addr = get_u16(mut reader)?
+    mut_vdp.addr_latch = get_u16(mut reader)?
+    mut_vdp.code = get_u8(mut reader)?
+    mut_vdp.pending = get_bool(mut reader)?
+    mut_vdp.status = get_u16(mut reader)?
+    mut_vdp.dma_length = get_u32(mut reader)?
+    mut_vdp.dma_end = get_u32(mut reader)?
+    mut_vdp.dma_kind = dma_from_tag(get_u8(mut reader)?)?
+    mut_vdp.dma_src = get_u16(mut reader)?
+    mut_vdp.dmafill = get_bool(mut reader)?
+    mut_vdp.cached_write = get_i32(mut reader)?
+    mut_vdp.hint_pending = get_bool(mut reader)?
+    mut_vdp.vint_pending = get_bool(mut reader)?
+    mut_vdp.irq_delay = get_bool(mut reader)?
+    mut_vdp.h_counter = get_u8(mut reader)?
+    mut_vdp.v_counter = get_u16(mut reader)?
+    mut_vdp.vc_max = get_u16(mut reader)?
+    mut_vdp.lines_per_frame = get_u16(mut reader)?
+    mut_vdp.viewport_w = get_u16(mut reader)?
+    mut_vdp.viewport_h = get_u16(mut reader)?
+    mut_vdp.pal = get_bool(mut reader)?
+    mut_vdp.odd_frame = get_bool(mut reader)?
+    mut_vdp.interlaced = get_bool(mut reader)?
+    mut_vdp.im2 = get_bool(mut reader)?
+    mut_vdp.ntab = get_u16(mut reader)?
+    mut_vdp.ntbb = get_u16(mut reader)?
+    mut_vdp.ntwb = get_u16(mut reader)?
+    mut_vdp.satb = get_u16(mut reader)?
+    mut_vdp.hscb = get_u16(mut reader)?
+    mut_vdp.sat_base_mask = get_u16(mut reader)?
+    mut_vdp.sat_addr_mask = get_u16(mut reader)?
+    mut_vdp.hscroll_mask = get_u8(mut reader)?
+    mut_vdp.playfield_shift = get_u8(mut reader)?
+    mut_vdp.playfield_col_mask = get_u8(mut reader)?
+    mut_vdp.playfield_row_mask = get_u16(mut reader)?
+    mut_vdp.border = get_u8(mut reader)?
+    mut_vdp.max_sprite_pixels = get_u16(mut reader)?
+    mut_vdp.vint_cycle = get_u32(mut reader)?
+    mut_vdp.hblank_start = get_u32(mut reader)?
+    mut_vdp.hblank_end = get_u32(mut reader)?
+    mut_vdp.hvc_latch = get_u32(mut reader)?
+    mut_vdp.spr_ovr = get_bool(mut reader)?
+    mut_vdp.spr_col = get_bool(mut reader)?
+    mut_vdp.clip_a = get_clip(mut reader)?
+    mut_vdp.clip_w = get_clip(mut reader)?
+    mut_vdp.obj0 = get_sprites(mut reader)?
+    mut_vdp.obj1 = get_sprites(mut reader)?
+    mut_vdp.obj_count0 = get_u8(mut reader)?
+    mut_vdp.obj_count1 = get_u8(mut reader)?
+    mut_vdp.linebuf_b = get_bytes_exact(mut reader, 384)?
+    mut_vdp.linebuf_a = get_bytes_exact(mut reader, 384)?
+    mut_vdp.framebuffer = get_bytes_exact(mut reader, 320 * 240 * 3)?
+    mut_vdp.mcycles_vdp = get_u32(mut reader)?
+    mut_vdp.master = get_u32(mut reader)?
+    mut_vdp.stall_until = get_u32(mut reader)?
+    mut_vdp.fifo_stalled = get_bool(mut reader)?
+    mut_vdp.rendered_line = get_i32(mut reader)?
+    mut_vdp
+}
+
+priv fn put_slot(mut out: Vec<u8>, slot: YmSlot) {
+    put_u8(mut out, slot.dt)
+    put_u8(mut out, slot.ksr_sel)
+    put_u32(mut out, slot.ar)
+    put_u32(mut out, slot.d1r)
+    put_u32(mut out, slot.d2r)
+    put_u32(mut out, slot.rr)
+    put_u32(mut out, slot.ksr)
+    put_u32(mut out, slot.mul)
+    put_u32(mut out, slot.phase)
+    put_i32(mut out, slot.incr)
+    put_u8(mut out, slot.state)
+    put_u32(mut out, slot.tl)
+    put_i32(mut out, slot.volume)
+    put_u32(mut out, slot.sl)
+    put_u32(mut out, slot.vol_out)
+    put_u8(mut out, slot.eg_sh_ar)
+    put_u8(mut out, slot.eg_sel_ar)
+    put_u8(mut out, slot.eg_sh_d1r)
+    put_u8(mut out, slot.eg_sel_d1r)
+    put_u8(mut out, slot.eg_sh_d2r)
+    put_u8(mut out, slot.eg_sel_d2r)
+    put_u8(mut out, slot.eg_sh_rr)
+    put_u8(mut out, slot.eg_sel_rr)
+    put_u8(mut out, slot.ssg)
+    put_u8(mut out, slot.ssgn)
+    put_u8(mut out, slot.key)
+    put_u32(mut out, slot.am_mask)
+}
+
+priv fn get_slot(mut reader: StateReader) -> YmSlot fails { StateError } {
+    YmSlot {
+        dt: get_u8(mut reader)?
+        ksr_sel: get_u8(mut reader)?
+        ar: get_u32(mut reader)?
+        d1r: get_u32(mut reader)?
+        d2r: get_u32(mut reader)?
+        rr: get_u32(mut reader)?
+        ksr: get_u32(mut reader)?
+        mul: get_u32(mut reader)?
+        phase: get_u32(mut reader)?
+        incr: get_i32(mut reader)?
+        state: get_u8(mut reader)?
+        tl: get_u32(mut reader)?
+        volume: get_i32(mut reader)?
+        sl: get_u32(mut reader)?
+        vol_out: get_u32(mut reader)?
+        eg_sh_ar: get_u8(mut reader)?
+        eg_sel_ar: get_u8(mut reader)?
+        eg_sh_d1r: get_u8(mut reader)?
+        eg_sel_d1r: get_u8(mut reader)?
+        eg_sh_d2r: get_u8(mut reader)?
+        eg_sel_d2r: get_u8(mut reader)?
+        eg_sh_rr: get_u8(mut reader)?
+        eg_sel_rr: get_u8(mut reader)?
+        ssg: get_u8(mut reader)?
+        ssgn: get_u8(mut reader)?
+        key: get_u8(mut reader)?
+        am_mask: get_u32(mut reader)?
+    }
+}
+
+priv fn put_ym(mut out: Vec<u8>, ym: Ym2612) {
+    for ch in 0..6 {
+        for s in 0..4 {
+            put_slot(mut out, ym.ch[ch].slots[s])
+        }
+        put_u8(mut out, ym.ch[ch].algo)
+        put_u8(mut out, ym.ch[ch].fb)
+        put_i32(mut out, ym.ch[ch].op1_out0)
+        put_i32(mut out, ym.ch[ch].op1_out1)
+        put_i32(mut out, ym.ch[ch].mem_value)
+        put_u32(mut out, ym.ch[ch].pms)
+        put_u8(mut out, ym.ch[ch].ams)
+        put_u32(mut out, ym.ch[ch].fc)
+        put_u8(mut out, ym.ch[ch].kcode)
+        put_u32(mut out, ym.ch[ch].block_fnum)
+    }
+    for i in 0..12 {
+        put_u32(mut out, ym.pan[i])
+    }
+    put_u8(mut out, ym.dacen)
+    put_i32(mut out, ym.dacout)
+    put_u32(mut out, ym.eg_cnt)
+    put_u32(mut out, ym.eg_timer)
+    put_u8(mut out, ym.lfo_cnt)
+    put_u32(mut out, ym.lfo_timer)
+    put_u32(mut out, ym.lfo_timer_overflow)
+    put_u32(mut out, ym.lfo_am)
+    put_u32(mut out, ym.lfo_pm)
+    put_u16(mut out, ym.address)
+    put_u8(mut out, ym.status)
+    put_u32(mut out, ym.mode)
+    put_u8(mut out, ym.fn_h)
+    put_i32(mut out, ym.ta)
+    put_i32(mut out, ym.tal)
+    put_i32(mut out, ym.tac)
+    put_i32(mut out, ym.tb)
+    put_i32(mut out, ym.tbl)
+    put_i32(mut out, ym.tbc)
+    for i in 0..256 {
+        put_i32(mut out, ym.dt_tab[i])
+    }
+    for i in 0..3 {
+        put_u32(mut out, ym.sl3_fc[i])
+        put_u8(mut out, ym.sl3_kcode[i])
+        put_u32(mut out, ym.sl3_block_fnum[i])
+    }
+    put_u8(mut out, ym.sl3_fn_h)
+    put_u8(mut out, ym.sl3_key_csm)
+    for i in 0..32 {
+        put_u32(mut out, ym.op_mask[i])
+    }
+}
+
+priv fn get_ym(mut reader: StateReader) -> Ym2612 fails { StateError } {
+    let mut_ym = ym2612_new()
+    for ch in 0..6 {
+        for s in 0..4 {
+            mut_ym.ch[ch].slots[s] = get_slot(mut reader)?
+        }
+        mut_ym.ch[ch].algo = get_u8(mut reader)?
+        mut_ym.ch[ch].fb = get_u8(mut reader)?
+        mut_ym.ch[ch].op1_out0 = get_i32(mut reader)?
+        mut_ym.ch[ch].op1_out1 = get_i32(mut reader)?
+        mut_ym.ch[ch].mem_value = get_i32(mut reader)?
+        mut_ym.ch[ch].pms = get_u32(mut reader)?
+        mut_ym.ch[ch].ams = get_u8(mut reader)?
+        mut_ym.ch[ch].fc = get_u32(mut reader)?
+        mut_ym.ch[ch].kcode = get_u8(mut reader)?
+        mut_ym.ch[ch].block_fnum = get_u32(mut reader)?
+    }
+    for i in 0..12 {
+        mut_ym.pan[i] = get_u32(mut reader)?
+    }
+    mut_ym.dacen = get_u8(mut reader)?
+    mut_ym.dacout = get_i32(mut reader)?
+    mut_ym.eg_cnt = get_u32(mut reader)?
+    mut_ym.eg_timer = get_u32(mut reader)?
+    mut_ym.lfo_cnt = get_u8(mut reader)?
+    mut_ym.lfo_timer = get_u32(mut reader)?
+    mut_ym.lfo_timer_overflow = get_u32(mut reader)?
+    mut_ym.lfo_am = get_u32(mut reader)?
+    mut_ym.lfo_pm = get_u32(mut reader)?
+    mut_ym.address = get_u16(mut reader)?
+    mut_ym.status = get_u8(mut reader)?
+    mut_ym.mode = get_u32(mut reader)?
+    mut_ym.fn_h = get_u8(mut reader)?
+    mut_ym.ta = get_i32(mut reader)?
+    mut_ym.tal = get_i32(mut reader)?
+    mut_ym.tac = get_i32(mut reader)?
+    mut_ym.tb = get_i32(mut reader)?
+    mut_ym.tbl = get_i32(mut reader)?
+    mut_ym.tbc = get_i32(mut reader)?
+    for i in 0..256 {
+        mut_ym.dt_tab[i] = get_i32(mut reader)?
+    }
+    for i in 0..3 {
+        mut_ym.sl3_fc[i] = get_u32(mut reader)?
+        mut_ym.sl3_kcode[i] = get_u8(mut reader)?
+        mut_ym.sl3_block_fnum[i] = get_u32(mut reader)?
+    }
+    mut_ym.sl3_fn_h = get_u8(mut reader)?
+    mut_ym.sl3_key_csm = get_u8(mut reader)?
+    for i in 0..32 {
+        mut_ym.op_mask[i] = get_u32(mut reader)?
+    }
+    mut_ym
+}
+
+priv fn put_psg(mut out: Vec<u8>, psg: Psg) {
+    put_i32(mut out, psg.clocks)
+    put_i32(mut out, psg.latch)
+    put_i32(mut out, psg.zero_freq_inc)
+    put_i32(mut out, psg.noise_shift_value)
+    put_i32(mut out, psg.noise_shift_width)
+    put_i32(mut out, psg.noise_bit_mask)
+    for i in 0..8 {
+        put_i32(mut out, psg.regs[i])
+    }
+    for i in 0..4 {
+        put_i32(mut out, psg.freq_inc[i])
+        put_i32(mut out, psg.freq_counter[i])
+        put_i32(mut out, psg.polarity[i])
+        put_i32(mut out, psg.chan_delta_l[i])
+        put_i32(mut out, psg.chan_delta_r[i])
+        put_i32(mut out, psg.chan_out_l[i])
+        put_i32(mut out, psg.chan_out_r[i])
+        put_i32(mut out, psg.chan_amp_l[i])
+        put_i32(mut out, psg.chan_amp_r[i])
+    }
+}
+
+priv fn get_psg(mut reader: StateReader) -> Psg fails { StateError } {
+    let mut_psg = psg_new()
+    mut_psg.clocks = get_i32(mut reader)?
+    mut_psg.latch = get_i32(mut reader)?
+    mut_psg.zero_freq_inc = get_i32(mut reader)?
+    mut_psg.noise_shift_value = get_i32(mut reader)?
+    mut_psg.noise_shift_width = get_i32(mut reader)?
+    mut_psg.noise_bit_mask = get_i32(mut reader)?
+    for i in 0..8 {
+        mut_psg.regs[i] = get_i32(mut reader)?
+    }
+    for i in 0..4 {
+        mut_psg.freq_inc[i] = get_i32(mut reader)?
+        mut_psg.freq_counter[i] = get_i32(mut reader)?
+        mut_psg.polarity[i] = get_i32(mut reader)?
+        mut_psg.chan_delta_l[i] = get_i32(mut reader)?
+        mut_psg.chan_delta_r[i] = get_i32(mut reader)?
+        mut_psg.chan_out_l[i] = get_i32(mut reader)?
+        mut_psg.chan_out_r[i] = get_i32(mut reader)?
+        mut_psg.chan_amp_l[i] = get_i32(mut reader)?
+        mut_psg.chan_amp_r[i] = get_i32(mut reader)?
+    }
+    mut_psg
+}
+
+priv fn put_audio(mut out: Vec<u8>, audio: AudioChip) {
+    put_bool(mut out, audio.pal)
+    put_u32(mut out, audio.fm_cycles_count)
+    put_i32(mut out, audio.fm_last_l)
+    put_i32(mut out, audio.fm_last_r)
+    put_u64(mut out, audio.sample_phase)
+    put_i32(mut out, audio.hp_prev_l)
+    put_i32(mut out, audio.hp_prev_r)
+    put_i32(mut out, audio.hp_sum_l)
+    put_i32(mut out, audio.hp_sum_r)
+    put_i16s(mut out, audio.pcm)
+}
+
+priv fn get_audio(mut reader: StateReader) -> AudioChip fails { StateError } {
+    AudioChip {
+        pal: get_bool(mut reader)?
+        fm_cycles_count: get_u32(mut reader)?
+        fm_last_l: get_i32(mut reader)?
+        fm_last_r: get_i32(mut reader)?
+        sample_phase: get_u64(mut reader)?
+        hp_prev_l: get_i32(mut reader)?
+        hp_prev_r: get_i32(mut reader)?
+        hp_sum_l: get_i32(mut reader)?
+        hp_sum_r: get_i32(mut reader)?
+        pcm: get_i16s(mut reader, 4_000_000)?
+    }
+}
+
+priv fn put_machine(mut out: Vec<u8>, machine: GenesisMachine) {
+    put_bool(mut out, machine.busreq)
+    put_bool(mut out, machine.reset_released)
+    put_bool(mut out, machine.z80_irq)
+    put_u32(mut out, machine.bank)
+    put_u16(mut out, machine.line)
+    put_u16(mut out, machine.lines_per_frame)
+    put_u16(mut out, machine.viewport_h)
+    put_u64(mut out, machine.master)
+    put_u64(mut out, machine.m68k_debt)
+    put_u64(mut out, machine.z80_debt)
+}
+
+priv fn get_machine(mut reader: StateReader) -> GenesisMachine fails { StateError } {
+    GenesisMachine {
+        busreq: get_bool(mut reader)?
+        reset_released: get_bool(mut reader)?
+        z80_irq: get_bool(mut reader)?
+        bank: get_u32(mut reader)?
+        line: get_u16(mut reader)?
+        lines_per_frame: get_u16(mut reader)?
+        viewport_h: get_u16(mut reader)?
+        master: get_u64(mut reader)?
+        m68k_debt: get_u64(mut reader)?
+        z80_debt: get_u64(mut reader)?
+    }
+}
+
+priv fn put_z80_bus(mut out: Vec<u8>, bus: Z80Bus) {
+    put_bytes(mut out, bus.genesis_zram)
+    put_u32(mut out, bus.genesis_bank)
+    put_bytes(mut out, bus.genesis_wram)
+    put_u64(mut out, bus.genesis_tstates)
+    put_u32(mut out, bus.genesis_dma_end)
+    put_bool(mut out, bus.genesis_dma_bus)
+    put_u32(mut out, bus.genesis_fm_busy_until)
+    put_ym(mut out, bus.genesis_ym)
+    put_psg(mut out, bus.genesis_psg)
+    put_audio(mut out, bus.genesis_audio)
+}
+
+priv fn get_z80_bus(mut reader: StateReader, move rom: Vec<u8>) -> Z80Bus fails { StateError } {
+    let mut_bus = z80_bus_genesis()
+    mut_bus.genesis_zram = get_bytes_exact(mut reader, 8_192)?
+    mut_bus.genesis_bank = get_u32(mut reader)?
+    mut_bus.genesis_wram = get_bytes_exact(mut reader, 65_536)?
+    mut_bus.genesis_tstates = get_u64(mut reader)?
+    mut_bus.genesis_dma_end = get_u32(mut reader)?
+    mut_bus.genesis_dma_bus = get_bool(mut reader)?
+    mut_bus.genesis_fm_busy_until = get_u32(mut reader)?
+    mut_bus.genesis_ym = get_ym(mut reader)?
+    mut_bus.genesis_psg = get_psg(mut reader)?
+    mut_bus.genesis_audio = get_audio(mut reader)?
+    mut_bus.genesis_rom = rom
+    mut_bus
+}
+
+/// Serialize the full Genesis machine into a versioned `.bgen` blob.
+priv fn state_save(cpu: M68k, bus: M68kBus, region_sel: RegionSelect, frame: u32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(512_000)
+    put_u8(mut out, BGEN_MAGIC0)
+    put_u8(mut out, BGEN_MAGIC1)
+    put_u8(mut out, BGEN_MAGIC2)
+    put_u8(mut out, BGEN_MAGIC3)
+    put_u32(mut out, BGEN_VERSION)
+    put_u8(mut out, region_tag(region_sel))
+    put_u32(mut out, bus.cart.rom.len().to_u32())
+    put_u32(mut out, frame)
+    put_cpu(mut out, cpu)
+    put_z80(mut out, bus.z80)
+    put_machine(mut out, bus.machine)
+    put_cart_runtime(mut out, bus.cart)
+    put_bytes(mut out, bus.wram)
+    put_bytes(mut out, bus.zram)
+    put_bytes(mut out, bus.io_regs)
+    put_pad(mut out, bus.pad0)
+    put_pad(mut out, bus.pad1)
+    put_u16(mut out, bus.open_bus)
+    put_u16(mut out, bus.tmss)
+    put_u32(mut out, bus.cpu_pc)
+    put_u32(mut out, bus.fm_busy_until)
+    put_bool(mut out, bus.live_on)
+    put_u32(mut out, bus.slice_master)
+    put_u64(mut out, bus.slice_clock)
+    put_u64(mut out, bus.live_clock)
+    put_u32(mut out, bus.stall_cycles)
+    put_u32(mut out, bus.insn_master)
+    put_u32(mut out, bus.insn_mcycles)
+    put_bool(mut out, bus.dma_insn_stall)
+    put_vdp(mut out, bus.vdp)
+    put_ym(mut out, bus.ym)
+    put_psg(mut out, bus.psg)
+    put_audio(mut out, bus.audio)
+    put_z80_bus(mut out, bus.z80_bus)
+    out
+}
+
+priv fn state_version(data: Vec<u8>) -> u32 fails { StateError } {
+    if data.len() < 8 {
+        fail StateError.Truncated
+    }
+    if data[0] != BGEN_MAGIC0 || data[1] != BGEN_MAGIC1 || data[2] != BGEN_MAGIC2 || data[3] != BGEN_MAGIC3 {
+        fail StateError.BadMagic
+    }
+    data[4].to_u32() | (data[5].to_u32() << 8) | (data[6].to_u32() << 16) | (data[7].to_u32() << 24)
+}
+
+priv struct LoadedState {
+    cpu: M68k
+    bus: M68kBus
+    region_sel: RegionSelect
+    frame: u32
+}
+
+/// Restore a `.bgen` blob onto an already loaded cartridge bus.
+priv fn state_load(move data: Vec<u8>, move bus: M68kBus) -> LoadedState fails { StateError } {
+    let version = state_version(data)?
+    if version != BGEN_VERSION {
+        fail StateError.UnknownVersion
+    }
+    let mut_reader = StateReader { data, at: 8 }
+    let region_sel = region_from_tag(get_u8(mut mut_reader)?)?
+    let rom_size = get_u32(mut mut_reader)?
+    if rom_size.to_u64() != bus.cart.rom.len() {
+        fail StateError.RomMismatch
+    }
+    let frame = get_u32(mut mut_reader)?
+    let cpu = get_cpu(mut mut_reader)?
+    bus.z80 = get_z80(mut mut_reader)?
+    bus.machine = get_machine(mut mut_reader)?
+    bus.cart = get_cart_runtime(mut mut_reader, move bus.cart.clone())?
+    bus.wram = get_bytes_exact(mut mut_reader, 65_536)?
+    bus.zram = get_bytes_exact(mut mut_reader, 8_192)?
+    bus.io_regs = get_bytes_exact(mut mut_reader, 16)?
+    bus.pad0 = get_pad(mut mut_reader)?
+    bus.pad1 = get_pad(mut mut_reader)?
+    bus.open_bus = get_u16(mut mut_reader)?
+    bus.tmss = get_u16(mut mut_reader)?
+    bus.cpu_pc = get_u32(mut mut_reader)?
+    bus.fm_busy_until = get_u32(mut mut_reader)?
+    bus.live_on = get_bool(mut mut_reader)?
+    bus.slice_master = get_u32(mut mut_reader)?
+    bus.slice_clock = get_u64(mut mut_reader)?
+    bus.live_clock = get_u64(mut mut_reader)?
+    bus.stall_cycles = get_u32(mut mut_reader)?
+    bus.insn_master = get_u32(mut mut_reader)?
+    bus.insn_mcycles = get_u32(mut mut_reader)?
+    bus.dma_insn_stall = get_bool(mut mut_reader)?
+    bus.vdp = get_vdp(mut mut_reader)?
+    bus.ym = get_ym(mut mut_reader)?
+    bus.psg = get_psg(mut mut_reader)?
+    bus.audio = get_audio(mut mut_reader)?
+    bus.z80_bus = get_z80_bus(mut mut_reader, bus.cart.rom.clone())?
+    bus.kind = M68kBusKind.Genesis
+    if mut_reader.at != mut_reader.data.len() {
+        fail StateError.Corrupt
+    }
+    LoadedState { cpu, bus, region_sel, frame }
+}
+
+priv struct RewindRing {
+    states: Vec<Vec<u8>>
+    max_frames: u32
+    max_bytes: u64
+    bytes: u64
+}
+
+priv fn rewind_new(max_frames: u32, max_bytes: u64) -> RewindRing {
+    RewindRing {
+        states: []
+        max_frames
+        max_bytes
+        bytes: 0
+    }
+}
+
+priv fn rewind_trim(mut ring: RewindRing) {
+    loop {
+        if ring.states.len() == 0 {
+            break
+        }
+        let over_frames = ring.states.len() > ring.max_frames.to_u64()
+        let over_bytes = ring.bytes > ring.max_bytes
+        if !(over_frames) && !(over_bytes) {
+            break
+        }
+        let dropped = ring.states[0].len()
+        let next = Vec.with_capacity<Vec<u8>>(ring.states.len() - 1)
+        for i in 1..ring.states.len() {
+            next.push(ring.states[i].clone())
+        }
+        ring.states = next
+        if ring.bytes >= dropped {
+            ring.bytes = ring.bytes - dropped
+        } else {
+            ring.bytes = 0
+        }
+    }
+}
+
+priv fn rewind_push(mut ring: RewindRing, move state: Vec<u8>) {
+    ring.bytes = ring.bytes + state.len()
+    ring.states.push(move state)
+    rewind_trim(mut ring)
+}
+
+priv fn rewind_pop(mut ring: RewindRing) -> Option<Vec<u8>> {
+    if ring.states.len() == 0 {
+        return Option.None
+    }
+    let last = ring.states.len() - 1
+    let state = ring.states[last].clone()
+    let next = Vec.with_capacity<Vec<u8>>(last)
+    for i in 0..last {
+        next.push(ring.states[i].clone())
+    }
+    ring.states = next
+    if ring.bytes >= state.len() {
+        ring.bytes = ring.bytes - state.len()
+    } else {
+        ring.bytes = 0
+    }
+    Option.Some(state)
+}
