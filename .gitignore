@@ -37,4 +37,5 @@
 /conformance/reports/av-test-roms-checksums.txt
 /conformance/reports/phase-0-oracle-self.json
 /conformance/reports/phase-1-oracle-self.json
+/conformance/reports/phase-2-oracle-self.json
 **/__pycache__/

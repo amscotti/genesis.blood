@@ -1,0 +1,168 @@
+namespace genesis
+
+@derive(Copy, Eq)
+priv enum ShiftKind {
+    As
+    Ls
+    Rox
+    Ro
+}
+
+priv fn shift_nz(result: u32, size: u64) -> u16 {
+    let flags0: u16 = if (result & msb_size(size)) != 0 { SR_N } else { 0 }
+    if (result & mask_size(size)) == 0 { flags0 | SR_Z } else { flags0 }
+}
+
+priv fn m68k_shift_value(kind: ShiftKind, left: bool, value: u32, count: u32, size: u64, x: u16) -> (u32, u16) {
+    let bits = size.to_u32() * 8
+    let mask = mask_size(size)
+    let msb = msb_size(size)
+    if count == 0 {
+        let carry: u16 = if kind == ShiftKind.Rox && x != 0 { SR_C } else { 0 }
+        let extend: u16 = if kind == ShiftKind.Rox && x != 0 { SR_X } else { 0 }
+        return (value, shift_nz(value, size) | carry | extend)
+    }
+    if kind == ShiftKind.As && left {
+        return loop (step: u32 = 0, result: u32 = value, overflow: bool = false, carry: u16 = 0) {
+            if step >= count {
+                let flags = shift_nz(result, size) | (if overflow { SR_V } else { 0 })
+                break (result, flags | (if carry != 0 { SR_X | SR_C } else { 0 }))
+            }
+            let next_carry: u16 = if (result & msb) != 0 { 1 } else { 0 }
+            let shifted = (result << 1) & mask
+            let next_overflow = overflow || ((shifted ^ result) & msb) != 0
+            continue(step + 1, shifted, next_overflow, next_carry)
+        }
+    }
+    m68k_shift_value_rest(kind, left, value, count, size, x, bits, mask, msb)
+}
+
+priv fn m68k_shift_value_rest(kind: ShiftKind, left: bool, value: u32, count: u32, size: u64, x: u16, bits: u32, mask: u32, msb: u32) -> (u32, u16) {
+    if kind == ShiftKind.As {
+        let signed = if (value & msb) != 0 {
+            let width: i64 = 1 << bits.to_i64()
+            value.to_i64() - width
+        } else {
+            value.to_i64()
+        }
+        if count >= bits {
+            let result = if signed < 0 { mask } else { 0 }
+            let carry: u16 = if signed < 0 { SR_X | SR_C } else { 0 }
+            return (result, shift_nz(result, size) | carry)
+        }
+        let carry_bit = ((signed >> (count - 1).to_i64()) & 1).to_u16()
+        let result = (signed >> count.to_i64()).to_u32() & mask
+        return (result, shift_nz(result, size) | (if carry_bit != 0 { SR_X | SR_C } else { 0 }))
+    }
+    if kind == ShiftKind.Ls {
+        if left {
+            let carry_bit = if count <= bits { (value >> (bits - count)) & 1 } else { 0 }
+            let result = if count >= 32 { 0 } else { (value << count) & mask }
+            return (result, shift_nz(result, size) | (if carry_bit != 0 { SR_X | SR_C } else { 0 }))
+        }
+        let carry_bit = if count <= bits { (value >> (count - 1)) & 1 } else { 0 }
+        let result = if count < bits { value >> count } else { 0 }
+        return (result, shift_nz(result, size) | (if carry_bit != 0 { SR_X | SR_C } else { 0 }))
+    }
+    if kind == ShiftKind.Ro {
+        let steps = count % bits
+        if steps == 0 {
+            let carry: u16 = if left {
+                if (value & 1) != 0 { SR_C } else { 0 }
+            } else if (value & msb) != 0 {
+                SR_C
+            } else {
+                0
+            }
+            return (value, shift_nz(value, size) | carry)
+        }
+        if left {
+            let result = ((value << steps) | (value >> (bits - steps))) & mask
+            let carry: u16 = if (result & 1) != 0 { SR_C } else { 0 }
+            return (result, shift_nz(result, size) | carry)
+        }
+        let result = ((value >> steps) | (value << (bits - steps))) & mask
+        let carry: u16 = if (result & msb) != 0 { SR_C } else { 0 }
+        return (result, shift_nz(result, size) | carry)
+    }
+    let steps = count % (bits + 1)
+    let wide0 = (x.to_u64() << bits) | value.to_u64()
+    let wide_mask = (mask.to_u64() << 1) | 1
+    let wide = if steps == 0 {
+        wide0
+    } else if left {
+        ((wide0 << steps) | (wide0 >> (bits + 1 - steps))) & wide_mask
+    } else {
+        ((wide0 >> steps) | (wide0 << (bits + 1 - steps))) & wide_mask
+    }
+    let extend = (wide >> bits) & 1
+    let result = wide.to_u32() & mask
+    (result, shift_nz(result, size) | (if extend != 0 { SR_X | SR_C } else { 0 }))
+}
+
+priv fn m68k_set_shift_flags(mut cpu: M68k, kind: ShiftKind, flags: u16, count: u32) {
+    let keep0 = 0xFF00
+    let keep = if kind == ShiftKind.Ro || (count == 0 && kind != ShiftKind.Rox) {
+        keep0 | SR_X
+    } else {
+        keep0
+    }
+    cpu.sr = (cpu.sr & keep) | (flags & ~keep & 0xFF)
+}
+
+priv fn m68k_shift_register(mut cpu: M68k, mut bus: M68kBus, opcode: u16, kind: ShiftKind) -> () fails { GroupZero } {
+    let size = SIZE_FIELD[((opcode >> 6) & 3).to_u64()]
+    let count = if (opcode & 0x20) != 0 {
+        cpu.r[((opcode >> 9) & 7).to_u64()] & 63
+    } else {
+        QUICK_FIELD[((opcode >> 9) & 7).to_u64()]
+    }
+    let register = opcode & 7
+    let x = (cpu.sr >> 4) & 1
+    let pair = m68k_shift_value(kind, (opcode & 0x0100) != 0, cpu.r[register.to_u64()] & mask_size(size), count, size, x)
+    m68k_set_shift_flags(mut cpu, kind, pair.1, count)
+    m68k_prefetch(mut cpu, mut bus)?
+    cpu.cycles += (if size == 4 { 4 } else { 2 }) + 2 * count
+    m68k_write_register(mut cpu, register, size, pair.0)
+}
+
+priv fn m68k_shift_memory(mut cpu: M68k, mut bus: M68kBus, opcode: u16, kind: ShiftKind) -> () fails { GroupZero } {
+    let fetched = m68k_ea_fetch(mut cpu, mut bus, ea_kind(opcode & 0x3F), opcode & 7, 2)?
+    let x = (cpu.sr >> 4) & 1
+    let pair = m68k_shift_value(kind, (opcode & 0x0100) != 0, fetched.1, 1, 2, x)
+    m68k_set_shift_flags(mut cpu, kind, pair.1, 1)
+    m68k_prefetch(mut cpu, mut bus)?
+    m68k_write_word(mut cpu, mut bus, fetched.0, pair.0)?
+}
+
+priv fn m68k_op_asd(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_shift_register(mut cpu, mut bus, opcode, ShiftKind.As)?
+}
+
+priv fn m68k_op_lsd(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_shift_register(mut cpu, mut bus, opcode, ShiftKind.Ls)?
+}
+
+priv fn m68k_op_roxd(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_shift_register(mut cpu, mut bus, opcode, ShiftKind.Rox)?
+}
+
+priv fn m68k_op_rod(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_shift_register(mut cpu, mut bus, opcode, ShiftKind.Ro)?
+}
+
+priv fn m68k_op_asd_memory(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_shift_memory(mut cpu, mut bus, opcode, ShiftKind.As)?
+}
+
+priv fn m68k_op_lsd_memory(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_shift_memory(mut cpu, mut bus, opcode, ShiftKind.Ls)?
+}
+
+priv fn m68k_op_roxd_memory(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_shift_memory(mut cpu, mut bus, opcode, ShiftKind.Rox)?
+}
+
+priv fn m68k_op_rod_memory(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_shift_memory(mut cpu, mut bus, opcode, ShiftKind.Ro)?
+}

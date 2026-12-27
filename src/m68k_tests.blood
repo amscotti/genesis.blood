@@ -1,0 +1,240 @@
+namespace genesis
+
+priv fn test_bus() -> M68kBus {
+    bus_new(false, false)
+}
+
+priv fn poke16(mut bus: M68kBus, addr: u32, value: u16) {
+    bus_poke_word(mut bus, addr, value)
+}
+
+priv fn poke32(mut bus: M68kBus, addr: u32, value: u32) {
+    bus_poke_word(mut bus, addr, (value >> 16).to_u16())
+    bus_poke_word(mut bus, u32_add(addr, 2), value.to_u16())
+}
+
+priv fn boot_cpu(mut cpu: M68k, mut bus: M68kBus, pc: u32, ssp: u32) {
+    poke32(mut bus, 0, ssp)
+    poke32(mut bus, 4, pc)
+    let _clocks = m68k_reset(mut cpu, mut bus)
+}
+
+test "reset loads SSP from 0 and PC from 4" {
+    let cpu = m68k_new()
+    let bus = test_bus()
+    poke16(mut bus, 0x200, 0x4E71)
+    poke16(mut bus, 0x202, 0x4E71)
+    boot_cpu(mut cpu, mut bus, 0x200, 0x00FF0000)
+    assert m68k_ssp(cpu) == 0x00FF0000
+    assert cpu.pc == 0x204
+    assert cpu.ir == 0x4E71
+    assert (cpu.sr & SR_S) != 0
+    assert ((cpu.sr >> 8) & 7) == 7
+}
+
+test "illegal opcode vectors through 0x0010" {
+    let cpu = m68k_new()
+    let bus = test_bus()
+    poke32(mut bus, 0x10, 0x300)
+    poke16(mut bus, 0x200, 0x4AFC)
+    poke16(mut bus, 0x202, 0x4E71)
+    poke16(mut bus, 0x300, 0x4E71)
+    poke16(mut bus, 0x302, 0x4E71)
+    boot_cpu(mut cpu, mut bus, 0x200, 0x00FF0000)
+    m68k_step(mut cpu, mut bus)
+    assert cpu.ir == 0x4E71
+    assert u32_sub(cpu.pc, 4) == 0x300
+}
+
+test "privilege violation vectors from user mode STOP" {
+    let cpu = m68k_new()
+    let bus = test_bus()
+    poke32(mut bus, 0x20, 0x400)
+    poke16(mut bus, 0x200, 0x4E72)
+    poke16(mut bus, 0x202, 0x2700)
+    poke16(mut bus, 0x400, 0x4E71)
+    poke16(mut bus, 0x402, 0x4E71)
+    boot_cpu(mut cpu, mut bus, 0x200, 0x00FF0000)
+    m68k_set_sr(mut cpu, 0x0000)
+    cpu.r[15] = 0x00FE0000
+    cpu.other_sp = 0x00FF0000
+    m68k_step(mut cpu, mut bus)
+    assert u32_sub(cpu.pc, 4) == 0x400
+    assert (cpu.sr & SR_S) != 0
+}
+
+test "trace exception follows a completed instruction" {
+    let cpu = m68k_new()
+    let bus = test_bus()
+    poke32(mut bus, 0x24, 0x500)
+    poke16(mut bus, 0x200, 0x4E71)
+    poke16(mut bus, 0x202, 0x4E71)
+    poke16(mut bus, 0x500, 0x4E71)
+    poke16(mut bus, 0x502, 0x4E71)
+    boot_cpu(mut cpu, mut bus, 0x200, 0x00FF0000)
+    m68k_set_sr(mut cpu, SR_S | SR_T | 0x0700)
+    m68k_step(mut cpu, mut bus)
+    assert cpu.trace_pending
+    m68k_step(mut cpu, mut bus)
+    assert u32_sub(cpu.pc, 4) == 0x500
+}
+
+test "interrupt mask holds levels at or below the mask" {
+    let cpu = m68k_new()
+    let bus = test_bus()
+    poke32(mut bus, 0x74, 0x600)
+    poke16(mut bus, 0x200, 0x4E71)
+    poke16(mut bus, 0x202, 0x4E71)
+    poke16(mut bus, 0x600, 0x4E71)
+    poke16(mut bus, 0x602, 0x4E71)
+    boot_cpu(mut cpu, mut bus, 0x200, 0x00FF0000)
+    m68k_set_sr(mut cpu, SR_S | 0x0400)
+    m68k_set_ipl(mut cpu, 4)
+    m68k_step(mut cpu, mut bus)
+    assert u32_sub(cpu.pc, 4) == 0x202
+    m68k_set_ipl(mut cpu, 5)
+    m68k_step(mut cpu, mut bus)
+    assert u32_sub(cpu.pc, 4) == 0x600
+}
+
+priv fn assert_mask_holds_then_accepts(mask: u8) {
+    let cpu = m68k_new()
+    let bus = test_bus()
+    let held_vector = (24 + mask.to_u32()) * 4
+    poke32(mut bus, held_vector, 0x600)
+    poke16(mut bus, 0x200, 0x4E71)
+    poke16(mut bus, 0x202, 0x4E71)
+    poke16(mut bus, 0x204, 0x4E71)
+    poke16(mut bus, 0x600, 0x4E71)
+    poke16(mut bus, 0x602, 0x4E71)
+    boot_cpu(mut cpu, mut bus, 0x200, 0x00FF0000)
+    m68k_set_sr(mut cpu, SR_S | (mask.to_u16() << 8))
+    m68k_set_ipl(mut cpu, mask)
+    m68k_step(mut cpu, mut bus)
+    assert u32_sub(cpu.pc, 4) == 0x202
+    if mask < 7 {
+        let next = mask + 1
+        let next_vector = (24 + next.to_u32()) * 4
+        poke32(mut bus, next_vector, 0x700)
+        poke16(mut bus, 0x700, 0x4E71)
+        poke16(mut bus, 0x702, 0x4E71)
+        m68k_set_ipl(mut cpu, next)
+        m68k_step(mut cpu, mut bus)
+        assert u32_sub(cpu.pc, 4) == 0x700
+    }
+}
+
+test "interrupt mask 1 holds level 1 and accepts level 2" {
+    assert_mask_holds_then_accepts(1)
+}
+
+test "interrupt mask 2 holds level 2 and accepts level 3" {
+    assert_mask_holds_then_accepts(2)
+}
+
+test "interrupt mask 3 holds level 3 and accepts level 4" {
+    assert_mask_holds_then_accepts(3)
+}
+
+test "interrupt mask 4 holds level 4 and accepts level 5" {
+    assert_mask_holds_then_accepts(4)
+}
+
+test "interrupt mask 5 holds level 5 and accepts level 6" {
+    assert_mask_holds_then_accepts(5)
+}
+
+test "interrupt mask 6 holds level 6 and accepts level 7" {
+    assert_mask_holds_then_accepts(6)
+}
+
+test "interrupt mask 7 holds a consumed level-7 line until a new NMI edge" {
+    let cpu = m68k_new()
+    let bus = test_bus()
+    poke32(mut bus, 0x7C, 0x700)
+    poke16(mut bus, 0x200, 0x4E71)
+    poke16(mut bus, 0x202, 0x4E71)
+    poke16(mut bus, 0x204, 0x4E71)
+    poke16(mut bus, 0x700, 0x4E71)
+    poke16(mut bus, 0x702, 0x4E71)
+    poke16(mut bus, 0x704, 0x4E71)
+    boot_cpu(mut cpu, mut bus, 0x200, 0x00FF0000)
+    m68k_set_sr(mut cpu, SR_S | 0x0700)
+    m68k_set_ipl(mut cpu, 7)
+    m68k_step(mut cpu, mut bus)
+    assert u32_sub(cpu.pc, 4) == 0x700
+    m68k_step(mut cpu, mut bus)
+    assert u32_sub(cpu.pc, 4) == 0x702
+    m68k_set_ipl(mut cpu, 0)
+    m68k_set_ipl(mut cpu, 7)
+    m68k_step(mut cpu, mut bus)
+    assert u32_sub(cpu.pc, 4) == 0x700
+}
+
+test "level 7 NMI is edge triggered even with mask 7" {
+    let cpu = m68k_new()
+    let bus = test_bus()
+    poke32(mut bus, 0x7C, 0x700)
+    poke16(mut bus, 0x200, 0x4E71)
+    poke16(mut bus, 0x202, 0x4E71)
+    poke16(mut bus, 0x700, 0x4E71)
+    poke16(mut bus, 0x702, 0x4E71)
+    boot_cpu(mut cpu, mut bus, 0x200, 0x00FF0000)
+    m68k_set_ipl(mut cpu, 7)
+    m68k_step(mut cpu, mut bus)
+    assert u32_sub(cpu.pc, 4) == 0x700
+    m68k_step(mut cpu, mut bus)
+    assert u32_sub(cpu.pc, 4) == 0x702
+}
+
+test "TRAPV dispatches through vector 7 when V is set" {
+    let cpu = m68k_new()
+    let bus = test_bus()
+    poke32(mut bus, 0x1C, 0x800)
+    poke16(mut bus, 0x200, 0x4E76)
+    poke16(mut bus, 0x202, 0x4E71)
+    poke16(mut bus, 0x800, 0x4E71)
+    poke16(mut bus, 0x802, 0x4E71)
+    boot_cpu(mut cpu, mut bus, 0x200, 0x00FF0000)
+    cpu.sr = cpu.sr | SR_V
+    m68k_step(mut cpu, mut bus)
+    assert u32_sub(cpu.pc, 4) == 0x800
+}
+
+test "TRAPV is a no-op prefetch when V is clear" {
+    let cpu = m68k_new()
+    let bus = test_bus()
+    poke16(mut bus, 0x200, 0x4E76)
+    poke16(mut bus, 0x202, 0x4E71)
+    poke16(mut bus, 0x204, 0x4E71)
+    boot_cpu(mut cpu, mut bus, 0x200, 0x00FF0000)
+    cpu.sr = cpu.sr & ~SR_V
+    m68k_step(mut cpu, mut bus)
+    assert u32_sub(cpu.pc, 4) == 0x202
+}
+
+test "Genesis TAS updates flags and suppresses RAM write-back" {
+    let cpu = m68k_new()
+    let bus = bus_new(false, false)
+    poke16(mut bus, 0x200, 0x4AD0)
+    poke16(mut bus, 0x202, 0x4E71)
+    poke16(mut bus, 0x1000, 0x7F00)
+    boot_cpu(mut cpu, mut bus, 0x200, 0x00FF0000)
+    cpu.r[8] = 0x1000
+    m68k_step(mut cpu, mut bus)
+    assert bus_peek_word(bus, 0x1000) == 0x7F00
+    assert (cpu.sr & SR_Z) == 0
+    assert (cpu.sr & SR_N) == 0
+}
+
+test "suite TAS writes the tested byte back" {
+    let cpu = m68k_new()
+    let bus = bus_new(false, true)
+    poke16(mut bus, 0x200, 0x4AD0)
+    poke16(mut bus, 0x202, 0x4E71)
+    poke16(mut bus, 0x1000, 0x7F00)
+    boot_cpu(mut cpu, mut bus, 0x200, 0x00FF0000)
+    cpu.r[8] = 0x1000
+    m68k_step(mut cpu, mut bus)
+    assert bus_peek_word(bus, 0x1000) == 0xFF00
+}

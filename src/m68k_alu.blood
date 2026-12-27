@@ -1,0 +1,606 @@
+namespace genesis
+
+priv const SIZE_FIELD: [u64; 4] = [1, 2, 4, 0]
+priv const QUICK_FIELD: [u32; 8] = [8, 1, 2, 3, 4, 5, 6, 7]
+
+@derive(Copy, Eq)
+priv enum AluKind {
+    Add
+    Sub
+    And
+    Or
+    Eor
+    Addx
+    Subx
+}
+
+priv fn popcount16(value: u32) -> u32 {
+    let v = value & 0xFFFF
+    loop (n: u32 = v, count: u32 = 0) {
+        if n == 0 {
+            break count
+        }
+        continue(n & (n - 1), count + 1)
+    }
+}
+
+priv fn multiply_unsigned_clocks(source: u32) -> u32 {
+    38 + 2 * popcount16(source)
+}
+
+priv fn multiply_signed_clocks(source: u32) -> u32 {
+    let pattern = (source & 0xFFFF) << 1
+    38 + 2 * popcount16((pattern ^ (pattern >> 1)) & 0xFFFF)
+}
+
+priv fn divide_unsigned_clocks(dividend: u32, divisor: u32) -> u32 {
+    let d = divisor & 0xFFFF
+    let remainder0 = dividend >> 16
+    let low0 = dividend & 0xFFFF
+    if remainder0 >= d {
+        return 10
+    }
+    loop (step: u32 = 0, remainder: u32 = remainder0, low: u32 = low0, clocks: u32 = 76) {
+        if step >= 16 {
+            break clocks
+        }
+        let carry = remainder & 0x8000
+        let next_rem0 = (remainder << 1) | (low >> 15)
+        let next_low = (low << 1) & 0xFFFF
+        let quotient_bit = carry != 0 || next_rem0 >= d
+        let next_rem = if quotient_bit { next_rem0.wrapping_sub(d) } else { next_rem0 }
+        let extra = if step < 15 {
+            if carry != 0 {
+                0
+            } else if quotient_bit {
+                2
+            } else {
+                4
+            }
+        } else {
+            0
+        }
+        continue(step + 1, next_rem, next_low, clocks + extra)
+    }
+}
+
+priv fn i32_abs(value: i64) -> i64 {
+    if value < 0 { -value } else { value }
+}
+
+priv fn divide_signed_clocks(dividend: i64, divisor: i64) -> u32 {
+    let magnitude = i32_abs(dividend)
+    let divisor_magnitude = i32_abs(divisor)
+    if (magnitude >> 16) >= divisor_magnitude {
+        return if dividend < 0 { 18 } else { 16 }
+    }
+    let quotient = magnitude / divisor_magnitude
+    let clocks0: u32 = 120 + (if dividend < 0 { 4 } else { 0 }) + (if (dividend < 0) != (divisor < 0) { 2 } else { 0 })
+    loop (bit: u32 = 1, clocks: u32 = clocks0) {
+        if bit >= 16 {
+            break clocks
+        }
+        let extra = if ((quotient >> bit.to_i64()) & 1) == 0 { 2 } else { 0 }
+        continue(bit + 1, clocks + extra)
+    }
+}
+
+priv fn m68k_add(mut cpu: M68k, destination: u32, source: u32, size: u64) -> u32 {
+    let result = destination.to_u64() + source.to_u64()
+    m68k_flags_add(mut cpu, destination, source, result, size)
+    result.to_u32() & mask_size(size)
+}
+
+priv fn m68k_sub(mut cpu: M68k, destination: u32, source: u32, size: u64) -> u32 {
+    let result = destination.to_i64() - source.to_i64()
+    m68k_flags_sub(mut cpu, destination, source, result, size)
+    result.to_u32() & mask_size(size)
+}
+
+priv fn m68k_and(mut cpu: M68k, destination: u32, source: u32, size: u64) -> u32 {
+    let result = destination & source
+    m68k_flags_logic(mut cpu, result, size)
+    result
+}
+
+priv fn m68k_or(mut cpu: M68k, destination: u32, source: u32, size: u64) -> u32 {
+    let result = destination | source
+    m68k_flags_logic(mut cpu, result, size)
+    result
+}
+
+priv fn m68k_eor(mut cpu: M68k, destination: u32, source: u32, size: u64) -> u32 {
+    let result = destination ^ source
+    m68k_flags_logic(mut cpu, result, size)
+    result
+}
+
+priv fn m68k_addx(mut cpu: M68k, destination: u32, source: u32, size: u64) -> u32 {
+    let extend = ((cpu.sr >> 4) & 1).to_u64()
+    let result = destination.to_u64() + source.to_u64() + extend
+    m68k_flags_addx(mut cpu, destination, source, result, size)
+    result.to_u32() & mask_size(size)
+}
+
+priv fn m68k_subx(mut cpu: M68k, destination: u32, source: u32, size: u64) -> u32 {
+    let extend = ((cpu.sr >> 4) & 1).to_i64()
+    let result = destination.to_i64() - source.to_i64() - extend
+    m68k_flags_subx(mut cpu, destination, source, result, size)
+    result.to_u32() & mask_size(size)
+}
+
+priv fn m68k_cmp(mut cpu: M68k, destination: u32, source: u32, size: u64) {
+    m68k_flags_cmp(mut cpu, destination, source, destination.to_i64() - source.to_i64(), size)
+}
+
+priv fn alu_apply(mut cpu: M68k, kind: AluKind, destination: u32, source: u32, size: u64) -> u32 {
+    match kind {
+        AluKind.Add => m68k_add(mut cpu, destination, source, size),
+        AluKind.Sub => m68k_sub(mut cpu, destination, source, size),
+        AluKind.And => m68k_and(mut cpu, destination, source, size),
+        AluKind.Or => m68k_or(mut cpu, destination, source, size),
+        AluKind.Eor => m68k_eor(mut cpu, destination, source, size),
+        AluKind.Addx => m68k_addx(mut cpu, destination, source, size),
+        AluKind.Subx => m68k_subx(mut cpu, destination, source, size),
+    }
+}
+
+priv fn m68k_to_data_register(mut cpu: M68k, mut bus: M68kBus, register: u16, size: u64, result: u32, kind: i8) -> () fails { GroupZero } {
+    m68k_prefetch(mut cpu, mut bus)?
+    if size == 4 {
+        cpu.cycles += if kind == EA_DN || kind == EA_AN || kind == EA_IMM { 4 } else { 2 }
+        cpu.r[register.to_u64()] = result
+    } else {
+        m68k_write_register(mut cpu, register, size, result)
+    }
+}
+
+priv fn m68k_write_result(mut cpu: M68k, mut bus: M68kBus, address: u32, size: u64, result: u32) -> () fails { GroupZero } {
+    if size == 4 {
+        m68k_write_long_low_first(mut cpu, mut bus, address, result)?
+    } else if size == 2 {
+        m68k_write_word(mut cpu, mut bus, address, result)?
+    } else {
+        m68k_write_byte(mut cpu, mut bus, address, result)
+    }
+}
+
+priv fn m68k_modify(mut cpu: M68k, mut bus: M68kBus, kind: i8, register: u16, size: u64, op: AluKind, source: u32) -> () fails { GroupZero } {
+    if kind == EA_DN {
+        let result = alu_apply(mut cpu, op, cpu.r[register.to_u64()] & mask_size(size), source, size)
+        m68k_prefetch(mut cpu, mut bus)?
+        if size == 4 {
+            cpu.cycles += 4
+        }
+        m68k_write_register(mut cpu, register, size, result)
+        return
+    }
+    let fetched = m68k_ea_fetch(mut cpu, mut bus, kind, register, size)?
+    let result = alu_apply(mut cpu, op, fetched.1, source, size)
+    m68k_prefetch(mut cpu, mut bus)?
+    m68k_write_result(mut cpu, mut bus, fetched.0, size, result)?
+}
+
+priv fn m68k_binary(mut cpu: M68k, mut bus: M68kBus, opcode: u16, op: AluKind) -> () fails { GroupZero } {
+    let size = SIZE_FIELD[((opcode >> 6) & 3).to_u64()]
+    let kind = ea_kind(opcode & 0x3F)
+    let register = opcode & 7
+    let dn = (opcode >> 9) & 7
+    if (opcode & 0x0100) != 0 {
+        m68k_modify(mut cpu, mut bus, kind, register, size, op, cpu.r[dn.to_u64()] & mask_size(size))?
+        return
+    }
+    let source = m68k_ea_read(mut cpu, mut bus, kind, register, size)?
+    let result = alu_apply(mut cpu, op, cpu.r[dn.to_u64()] & mask_size(size), source, size)
+    m68k_to_data_register(mut cpu, mut bus, dn, size, result, kind)?
+}
+
+priv fn m68k_op_add(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_binary(mut cpu, mut bus, opcode, AluKind.Add)?
+}
+
+priv fn m68k_op_sub(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_binary(mut cpu, mut bus, opcode, AluKind.Sub)?
+}
+
+priv fn m68k_op_and(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_binary(mut cpu, mut bus, opcode, AluKind.And)?
+}
+
+priv fn m68k_op_or(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_binary(mut cpu, mut bus, opcode, AluKind.Or)?
+}
+
+priv fn m68k_op_eor(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    let size = SIZE_FIELD[((opcode >> 6) & 3).to_u64()]
+    m68k_modify(mut cpu, mut bus, ea_kind(opcode & 0x3F), opcode & 7, size, AluKind.Eor, cpu.r[((opcode >> 9) & 7).to_u64()] & mask_size(size))?
+}
+
+priv fn m68k_op_cmp(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    let size = SIZE_FIELD[((opcode >> 6) & 3).to_u64()]
+    let source = m68k_ea_read(mut cpu, mut bus, ea_kind(opcode & 0x3F), opcode & 7, size)?
+    m68k_cmp(mut cpu, cpu.r[((opcode >> 9) & 7).to_u64()] & mask_size(size), source, size)
+    m68k_prefetch(mut cpu, mut bus)?
+    if size == 4 {
+        cpu.cycles += 2
+    }
+}
+
+priv fn m68k_address_source(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> (u32, i8) fails { GroupZero } {
+    let size: u64 = if (opcode & 0x0100) != 0 { 4 } else { 2 }
+    let kind = ea_kind(opcode & 0x3F)
+    let source0 = m68k_ea_read(mut cpu, mut bus, kind, opcode & 7, size)?
+    let source = if size == 2 { word_to_long(source0) } else { source0 }
+    (source, kind)
+}
+
+priv fn m68k_address_idle(mut cpu: M68k, opcode: u16, kind: i8) {
+    if (opcode & 0x0100) == 0 || kind == EA_DN || kind == EA_AN || kind == EA_IMM {
+        cpu.cycles += 4
+    } else {
+        cpu.cycles += 2
+    }
+}
+
+priv fn m68k_op_adda(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    let pair = m68k_address_source(mut cpu, mut bus, opcode)?
+    let an = 8 + ((opcode >> 9) & 7).to_u64()
+    m68k_prefetch(mut cpu, mut bus)?
+    m68k_address_idle(mut cpu, opcode, pair.1)
+    cpu.r[an] = u32_add(cpu.r[an], pair.0)
+}
+
+priv fn m68k_op_suba(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    let pair = m68k_address_source(mut cpu, mut bus, opcode)?
+    let an = 8 + ((opcode >> 9) & 7).to_u64()
+    m68k_prefetch(mut cpu, mut bus)?
+    m68k_address_idle(mut cpu, opcode, pair.1)
+    cpu.r[an] = u32_sub(cpu.r[an], pair.0)
+}
+
+priv fn m68k_op_cmpa(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    let pair = m68k_address_source(mut cpu, mut bus, opcode)?
+    m68k_cmp(mut cpu, cpu.r[8 + ((opcode >> 9) & 7).to_u64()], pair.0, 4)
+    m68k_prefetch(mut cpu, mut bus)?
+    cpu.cycles += 2
+}
+
+priv fn m68k_immediate(mut cpu: M68k, mut bus: M68kBus, size: u64) -> u32 fails { GroupZero } {
+    if size == 4 {
+        let high = m68k_extension(mut cpu, mut bus)?
+        m68k_commit_pc(mut cpu)
+        return (high.to_u32() << 16) | m68k_extension(mut cpu, mut bus)?.to_u32()
+    }
+    m68k_commit_pc(mut cpu)
+    m68k_extension(mut cpu, mut bus)?.to_u32() & mask_size(size)
+}
+
+priv fn m68k_immediate_to_ea(mut cpu: M68k, mut bus: M68kBus, opcode: u16, op: AluKind) -> () fails { GroupZero } {
+    let size = SIZE_FIELD[((opcode >> 6) & 3).to_u64()]
+    let source = m68k_immediate(mut cpu, mut bus, size)?
+    m68k_modify(mut cpu, mut bus, ea_kind(opcode & 0x3F), opcode & 7, size, op, source)?
+}
+
+priv fn m68k_op_addi(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_immediate_to_ea(mut cpu, mut bus, opcode, AluKind.Add)?
+}
+
+priv fn m68k_op_subi(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_immediate_to_ea(mut cpu, mut bus, opcode, AluKind.Sub)?
+}
+
+priv fn m68k_op_andi(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_immediate_to_ea(mut cpu, mut bus, opcode, AluKind.And)?
+}
+
+priv fn m68k_op_ori(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_immediate_to_ea(mut cpu, mut bus, opcode, AluKind.Or)?
+}
+
+priv fn m68k_op_eori(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_immediate_to_ea(mut cpu, mut bus, opcode, AluKind.Eor)?
+}
+
+priv fn m68k_op_cmpi(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    let size = SIZE_FIELD[((opcode >> 6) & 3).to_u64()]
+    let source = m68k_immediate(mut cpu, mut bus, size)?
+    let kind = ea_kind(opcode & 0x3F)
+    let destination = m68k_ea_read(mut cpu, mut bus, kind, opcode & 7, size)?
+    m68k_cmp(mut cpu, destination, source, size)
+    m68k_prefetch(mut cpu, mut bus)?
+    if size == 4 && kind == EA_DN {
+        cpu.cycles += 2
+    }
+}
+
+priv fn m68k_quick(mut cpu: M68k, mut bus: M68kBus, opcode: u16, op: AluKind, sign: i32) -> () fails { GroupZero } {
+    let size = SIZE_FIELD[((opcode >> 6) & 3).to_u64()]
+    let data = QUICK_FIELD[((opcode >> 9) & 7).to_u64()]
+    let kind = ea_kind(opcode & 0x3F)
+    let register = opcode & 7
+    if kind == EA_AN {
+        m68k_prefetch(mut cpu, mut bus)?
+        cpu.cycles += 4
+        let an = 8 + register.to_u64()
+        if sign > 0 {
+            cpu.r[an] = u32_add(cpu.r[an], data)
+        } else {
+            cpu.r[an] = u32_sub(cpu.r[an], data)
+        }
+        return
+    }
+    m68k_modify(mut cpu, mut bus, kind, register, size, op, data)?
+}
+
+priv fn m68k_op_addq(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_quick(mut cpu, mut bus, opcode, AluKind.Add, 1)?
+}
+
+priv fn m68k_op_subq(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_quick(mut cpu, mut bus, opcode, AluKind.Sub, -1)?
+}
+
+priv fn m68k_extended(mut cpu: M68k, mut bus: M68kBus, opcode: u16, op: AluKind) -> () fails { GroupZero } {
+    let size = SIZE_FIELD[((opcode >> 6) & 3).to_u64()]
+    let rx = (opcode >> 9) & 7
+    let ry = opcode & 7
+    if (opcode & 8) == 0 {
+        let result = alu_apply(mut cpu, op, cpu.r[rx.to_u64()] & mask_size(size), cpu.r[ry.to_u64()] & mask_size(size), size)
+        m68k_prefetch(mut cpu, mut bus)?
+        if size == 4 {
+            cpu.cycles += 4
+            cpu.r[rx.to_u64()] = result
+        } else {
+            m68k_write_register(mut cpu, rx, size, result)
+        }
+        return
+    }
+    cpu.cycles += 2
+    m68k_commit_pc(mut cpu)
+    if size == 4 {
+        let source_address = u32_sub(cpu.r[8 + ry.to_u64()], 4)
+        let low_s = m68k_read_word(mut cpu, mut bus, u32_add(source_address, 2))?
+        cpu.r[8 + ry.to_u64()] = source_address
+        let source = (m68k_read_word(mut cpu, mut bus, source_address)?.to_u32() << 16) | low_s.to_u32()
+        let destination_address = u32_sub(cpu.r[8 + rx.to_u64()], 4)
+        let low_d = m68k_read_word(mut cpu, mut bus, u32_add(destination_address, 2))?
+        cpu.r[8 + rx.to_u64()] = destination_address
+        let destination = (m68k_read_word(mut cpu, mut bus, destination_address)?.to_u32() << 16) | low_d.to_u32()
+        let result = alu_apply(mut cpu, op, destination, source, 4)
+        let sample = cpu.cycles.to_i32()
+        m68k_write_word(mut cpu, mut bus, u32_add(destination_address, 2), result)?
+        m68k_prefetch(mut cpu, mut bus)?
+        cpu.ipl_clock = sample
+        m68k_write_word(mut cpu, mut bus, destination_address, result >> 16)?
+        return
+    }
+    let source_address = u32_sub(cpu.r[8 + ry.to_u64()], m68k_step_size(ry, size))
+    cpu.r[8 + ry.to_u64()] = source_address
+    let source = m68k_read(mut cpu, mut bus, size, source_address)?
+    let destination_address = u32_sub(cpu.r[8 + rx.to_u64()], m68k_step_size(rx, size))
+    cpu.r[8 + rx.to_u64()] = destination_address
+    let sample = cpu.cycles.to_i32()
+    let destination = m68k_read(mut cpu, mut bus, size, destination_address)?
+    let result = alu_apply(mut cpu, op, destination, source, size)
+    m68k_prefetch(mut cpu, mut bus)?
+    cpu.ipl_clock = sample
+    m68k_write(mut cpu, mut bus, size, destination_address, result)?
+}
+
+priv fn m68k_op_addx(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_extended(mut cpu, mut bus, opcode, AluKind.Addx)?
+}
+
+priv fn m68k_op_subx(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_extended(mut cpu, mut bus, opcode, AluKind.Subx)?
+}
+
+priv fn m68k_op_cmpm(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    let size = SIZE_FIELD[((opcode >> 6) & 3).to_u64()]
+    let ay = 8 + (opcode & 7).to_u64()
+    let ax = 8 + ((opcode >> 9) & 7).to_u64()
+    m68k_commit_pc(mut cpu)
+    let address_y = cpu.r[ay]
+    let source = if size == 4 {
+        cpu.r[ay] = u32_add(address_y, 2)
+        let high = m68k_read_word(mut cpu, mut bus, address_y)?
+        cpu.r[ay] = u32_add(address_y, 4)
+        (high.to_u32() << 16) | m68k_read_word(mut cpu, mut bus, u32_add(address_y, 2))?.to_u32()
+    } else {
+        cpu.r[ay] = u32_add(address_y, m68k_step_size(opcode & 7, size))
+        m68k_read(mut cpu, mut bus, size, address_y)?
+    }
+    let address_x = cpu.r[ax]
+    let sample = cpu.cycles.to_i32()
+    let destination = m68k_read(mut cpu, mut bus, size, address_x)?
+    cpu.r[ax] = u32_add(address_x, if size != 4 { m68k_step_size((ax - 8).to_u16(), size) } else { 4 })
+    m68k_cmp(mut cpu, destination, source, size)
+    m68k_prefetch(mut cpu, mut bus)?
+    cpu.ipl_clock = sample
+}
+
+priv fn unary_neg(mut cpu: M68k, value: u32, size: u64) -> u32 {
+    m68k_sub(mut cpu, 0, value, size)
+}
+
+priv fn unary_negx(mut cpu: M68k, value: u32, size: u64) -> u32 {
+    m68k_subx(mut cpu, 0, value, size)
+}
+
+priv fn unary_not(mut cpu: M68k, value: u32, size: u64) -> u32 {
+    let result = ~value & mask_size(size)
+    m68k_flags_logic(mut cpu, result, size)
+    result
+}
+
+priv fn unary_clr(mut cpu: M68k, _value: u32, _size: u64) -> u32 {
+    cpu.sr = (cpu.sr & (0xFF00 | SR_X)) | SR_Z
+    0
+}
+
+@derive(Copy, Eq)
+priv enum UnaryKind {
+    Neg
+    Negx
+    Not
+    Clr
+}
+
+priv fn unary_apply(mut cpu: M68k, kind: UnaryKind, value: u32, size: u64) -> u32 {
+    match kind {
+        UnaryKind.Neg => unary_neg(mut cpu, value, size),
+        UnaryKind.Negx => unary_negx(mut cpu, value, size),
+        UnaryKind.Not => unary_not(mut cpu, value, size),
+        UnaryKind.Clr => unary_clr(mut cpu, value, size),
+    }
+}
+
+priv fn m68k_unary(mut cpu: M68k, mut bus: M68kBus, opcode: u16, kind: UnaryKind) -> () fails { GroupZero } {
+    let size = SIZE_FIELD[((opcode >> 6) & 3).to_u64()]
+    let ea = ea_kind(opcode & 0x3F)
+    let register = opcode & 7
+    if ea == EA_DN {
+        let result = unary_apply(mut cpu, kind, cpu.r[register.to_u64()] & mask_size(size), size)
+        m68k_prefetch(mut cpu, mut bus)?
+        if size == 4 {
+            cpu.cycles += 2
+        }
+        m68k_write_register(mut cpu, register, size, result)
+        return
+    }
+    let fetched = m68k_ea_fetch(mut cpu, mut bus, ea, register, size)?
+    let result = unary_apply(mut cpu, kind, fetched.1, size)
+    m68k_prefetch(mut cpu, mut bus)?
+    m68k_write_result(mut cpu, mut bus, fetched.0, size, result)?
+}
+
+priv fn m68k_op_neg(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_unary(mut cpu, mut bus, opcode, UnaryKind.Neg)?
+}
+
+priv fn m68k_op_negx(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_unary(mut cpu, mut bus, opcode, UnaryKind.Negx)?
+}
+
+priv fn m68k_op_not(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_unary(mut cpu, mut bus, opcode, UnaryKind.Not)?
+}
+
+priv fn m68k_op_clr(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_unary(mut cpu, mut bus, opcode, UnaryKind.Clr)?
+}
+
+priv fn m68k_op_tst(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    let size = SIZE_FIELD[((opcode >> 6) & 3).to_u64()]
+    let value = m68k_ea_read(mut cpu, mut bus, ea_kind(opcode & 0x3F), opcode & 7, size)?
+    m68k_flags_logic(mut cpu, value, size)
+    m68k_prefetch(mut cpu, mut bus)?
+}
+
+priv fn m68k_tas_write(mut cpu: M68k, mut bus: M68kBus, address: u32, value: u8) {
+    cpu.cycles += 4
+    if bus.tas_writes_back {
+        bus_host_write_byte(mut bus, address, value, m68k_fc(cpu, false))
+    } else if bus.logging {
+        // Genesis drops the write half of TAS; flags still update from the read.
+        bus_log(mut bus, TxnKind.Tas, m68k_fc(cpu, false), address & ~1, value.to_u16(), if (address & 1) != 0 { 0 } else { 1 }, if (address & 1) != 0 { 1 } else { 0 }, false)
+    }
+}
+
+priv fn m68k_op_tas(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    let kind = ea_kind(opcode & 0x3F)
+    let register = opcode & 7
+    if kind == EA_DN {
+        let value = cpu.r[register.to_u64()] & 0xFF
+        m68k_flags_logic(mut cpu, value, 1)
+        m68k_prefetch(mut cpu, mut bus)?
+        cpu.r[register.to_u64()] = cpu.r[register.to_u64()] | 0x80
+        return
+    }
+    let fetched = m68k_ea_fetch(mut cpu, mut bus, kind, register, 1)?
+    cpu.cycles += 2
+    m68k_flags_logic(mut cpu, fetched.1, 1)
+    m68k_tas_write(mut cpu, mut bus, fetched.0, (fetched.1 | 0x80).to_u8())
+    m68k_prefetch(mut cpu, mut bus)?
+}
+
+priv fn m68k_op_mulu(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    let source = m68k_ea_read(mut cpu, mut bus, ea_kind(opcode & 0x3F), opcode & 7, 2)?
+    let dn = ((opcode >> 9) & 7).to_u64()
+    let product = (cpu.r[dn] & 0xFFFF) * source
+    m68k_flags_logic(mut cpu, product, 4)
+    m68k_prefetch(mut cpu, mut bus)?
+    cpu.cycles += multiply_unsigned_clocks(source) - 4
+    cpu.r[dn] = product
+}
+
+priv fn m68k_op_muls(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    let source = m68k_ea_read(mut cpu, mut bus, ea_kind(opcode & 0x3F), opcode & 7, 2)?
+    let dn = ((opcode >> 9) & 7).to_u64()
+    let product = (sign16(cpu.r[dn]).to_i32().to_i64() * sign16(source).to_i32().to_i64()).to_u32()
+    m68k_flags_logic(mut cpu, product, 4)
+    m68k_prefetch(mut cpu, mut bus)?
+    cpu.cycles += multiply_signed_clocks(source) - 4
+    cpu.r[dn] = product
+}
+
+priv fn m68k_divide_by_zero(mut cpu: M68k, mut bus: M68kBus, signed: bool, dividend: u32) -> () fails { GroupZero } {
+    let ccr0 = cpu.sr & (0xFF00 | SR_X)
+    cpu.sr = if signed {
+        ccr0 | SR_Z
+    } else {
+        let with_n = if (dividend & 0x80000000) != 0 { ccr0 | SR_N } else { ccr0 }
+        if (dividend & 0xFFFF0000) == 0 { with_n | SR_Z } else { with_n }
+    }
+    m68k_exception(mut cpu, mut bus, VEC_DIV0, u32_sub(cpu.pc, 2), 8, Option.None, true)?
+}
+
+priv fn m68k_op_divu(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    let source = m68k_ea_read(mut cpu, mut bus, ea_kind(opcode & 0x3F), opcode & 7, 2)?
+    let dn = ((opcode >> 9) & 7).to_u64()
+    let dividend = cpu.r[dn]
+    if source == 0 {
+        m68k_divide_by_zero(mut cpu, mut bus, false, dividend)?
+        return
+    }
+    let quotient = dividend / source
+    let remainder = dividend % source
+    cpu.cycles += divide_unsigned_clocks(dividend, source) - 4
+    if quotient > 0xFFFF {
+        cpu.sr = (cpu.sr & (0xFF00 | SR_X)) | SR_V | SR_N
+    } else {
+        cpu.r[dn] = (remainder << 16) | quotient
+        m68k_flags_logic(mut cpu, quotient, 2)
+    }
+    m68k_prefetch(mut cpu, mut bus)?
+}
+
+priv fn m68k_op_divs(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    let source = m68k_ea_read(mut cpu, mut bus, ea_kind(opcode & 0x3F), opcode & 7, 2)?
+    let dn = ((opcode >> 9) & 7).to_u64()
+    let dividend = if (cpu.r[dn] & 0x80000000) != 0 {
+        cpu.r[dn].to_i64() - 0x100000000
+    } else {
+        cpu.r[dn].to_i64()
+    }
+    let divisor = if (source & 0x8000) != 0 {
+        sign16(source).to_i32().to_i64()
+    } else {
+        source.to_i64()
+    }
+    if divisor == 0 {
+        m68k_divide_by_zero(mut cpu, mut bus, true, cpu.r[dn])?
+        return
+    }
+    let quotient_mag = i32_abs(dividend) / i32_abs(divisor)
+    let quotient = if (dividend < 0) != (divisor < 0) { -quotient_mag } else { quotient_mag }
+    let remainder = dividend - quotient * divisor
+    cpu.cycles += divide_signed_clocks(dividend, divisor) - 4
+    if quotient < -0x8000 || quotient > 0x7FFF {
+        cpu.sr = (cpu.sr & (0xFF00 | SR_X)) | SR_V | SR_N
+    } else {
+        cpu.r[dn] = ((remainder.to_u32() & 0xFFFF) << 16) | (quotient.to_u32() & 0xFFFF)
+        m68k_flags_logic(mut cpu, quotient.to_u32() & 0xFFFF, 2)
+    }
+    m68k_prefetch(mut cpu, mut bus)?
+}

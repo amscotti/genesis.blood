@@ -1,0 +1,290 @@
+namespace genesis
+
+@derive(Copy, Eq, Show)
+priv enum SuiteError {
+    Truncated
+    BadMagic
+    BadLength
+}
+
+priv const FILE_MAGIC: u32 = 0x1A3F5D71
+priv const TEST_MAGIC: u32 = 0xABC12367
+priv const NAME_MAGIC: u32 = 0x89ABCDEF
+priv const STATE_MAGIC: u32 = 0x01234567
+priv const TRANSACTIONS_MAGIC: u32 = 0x456789AB
+
+@derive(Copy, Eq, Show)
+priv struct SuiteTxn {
+    kind: u8
+    fc: u8
+    addr: u32
+    data: u16
+    uds: u8
+    lds: u8
+}
+
+priv struct SuiteState {
+    regs: [u32; 19]
+    ir: u16
+    irc: u16
+    ram_addr: Vec<u32>
+    ram_word: Vec<u16>
+}
+
+priv struct SuiteCase {
+    initial: SuiteState
+    final_state: SuiteState
+    cycles: u32
+    txns: Vec<SuiteTxn>
+}
+
+priv struct SuiteScore {
+    passed: u32
+    failed: u32
+    total: u32
+    first_fail: str
+}
+
+priv fn need(bytes: [u8], at: u64, n: u64) -> () fails { SuiteError } {
+    if at + n > bytes.len() {
+        fail SuiteError.Truncated
+    }
+}
+
+priv fn load_u32(bytes: [u8], at: u64) -> u32 fails { SuiteError } {
+    need(bytes, at, 4)?
+    std.bytes.load_u32_le(bytes, at)
+}
+
+priv fn load_u16(bytes: [u8], at: u64) -> u16 fails { SuiteError } {
+    need(bytes, at, 2)?
+    std.bytes.load_u16_le(bytes, at)
+}
+
+priv fn parse_state(bytes: [u8], offset: u64) -> (SuiteState, u64) fails { SuiteError } {
+    let size = load_u32(bytes, offset)?.to_u64()
+    let magic = load_u32(bytes, offset + 4)?
+    if magic != STATE_MAGIC {
+        fail SuiteError.BadMagic
+    }
+    let regs = [
+        load_u32(bytes, offset + 8)?,
+        load_u32(bytes, offset + 12)?,
+        load_u32(bytes, offset + 16)?,
+        load_u32(bytes, offset + 20)?,
+        load_u32(bytes, offset + 24)?,
+        load_u32(bytes, offset + 28)?,
+        load_u32(bytes, offset + 32)?,
+        load_u32(bytes, offset + 36)?,
+        load_u32(bytes, offset + 40)?,
+        load_u32(bytes, offset + 44)?,
+        load_u32(bytes, offset + 48)?,
+        load_u32(bytes, offset + 52)?,
+        load_u32(bytes, offset + 56)?,
+        load_u32(bytes, offset + 60)?,
+        load_u32(bytes, offset + 64)?,
+        load_u32(bytes, offset + 68)?,
+        load_u32(bytes, offset + 72)?,
+        load_u32(bytes, offset + 76)?,
+        load_u32(bytes, offset + 80)?,
+    ]
+    let ir = load_u32(bytes, offset + 84)?.to_u16()
+    let irc = load_u32(bytes, offset + 88)?.to_u16()
+    let count = load_u32(bytes, offset + 92)?.to_u64()
+    let ram_addr: Vec<u32> = []
+    let ram_word: Vec<u16> = []
+    loop (i: u64 = 0, position: u64 = offset + 96) {
+        if i >= count {
+            if position != offset + size {
+                fail SuiteError.BadLength
+            }
+            break (SuiteState { regs, ir, irc, ram_addr, ram_word }, position)
+        }
+        ram_addr.push(load_u32(bytes, position)?)
+        ram_word.push(load_u16(bytes, position + 4)?)
+        continue(i + 1, position + 6)
+    }
+}
+
+priv fn parse_txns(bytes: [u8], offset: u64) -> (u32, Vec<SuiteTxn>, u64) fails { SuiteError } {
+    let size = load_u32(bytes, offset)?.to_u64()
+    let magic = load_u32(bytes, offset + 4)?
+    if magic != TRANSACTIONS_MAGIC {
+        fail SuiteError.BadMagic
+    }
+    let cycles = load_u32(bytes, offset + 8)?
+    let count = load_u32(bytes, offset + 12)?.to_u64()
+    let txns: Vec<SuiteTxn> = []
+    loop (i: u64 = 0, position: u64 = offset + 16) {
+        if i >= count {
+            if position != offset + size {
+                fail SuiteError.BadLength
+            }
+            break (cycles, txns, position)
+        }
+        need(bytes, position, 5)?
+        let kind = bytes[position]
+        let length_at = position + 1
+        let _length = load_u32(bytes, length_at)?
+        if kind == 0 {
+            continue(i + 1, position + 5)
+        }
+        let fc = load_u32(bytes, position + 5)?.to_u8()
+        let addr = load_u32(bytes, position + 9)?
+        let data = load_u32(bytes, position + 13)?.to_u16()
+        let uds = load_u32(bytes, position + 17)?.to_u8()
+        let lds = load_u32(bytes, position + 21)?.to_u8()
+        txns.push(SuiteTxn { kind, fc, addr, data, uds, lds })
+        continue(i + 1, position + 25)
+    }
+}
+
+priv fn parse_suite(bytes: [u8]) -> Vec<SuiteCase> fails { SuiteError } {
+    let magic = load_u32(bytes, 0)?
+    if magic != FILE_MAGIC {
+        fail SuiteError.BadMagic
+    }
+    let count = load_u32(bytes, 4)?.to_u64()
+    let cases: Vec<SuiteCase> = []
+    loop (i: u64 = 0, offset: u64 = 8) {
+        if i >= count {
+            break cases
+        }
+        let size = load_u32(bytes, offset)?.to_u64()
+        let test_magic = load_u32(bytes, offset + 4)?
+        if test_magic != TEST_MAGIC {
+            fail SuiteError.BadMagic
+        }
+        let name_magic = load_u32(bytes, offset + 12)?
+        if name_magic != NAME_MAGIC {
+            fail SuiteError.BadMagic
+        }
+        let name_len = load_u32(bytes, offset + 16)?.to_u64()
+        let after_name = offset + 20 + name_len
+        let initial_pair = parse_state(bytes, after_name)?
+        let final_pair = parse_state(bytes, initial_pair.1)?
+        let txn_triple = parse_txns(bytes, final_pair.1)?
+        if txn_triple.2 != offset + size {
+            fail SuiteError.BadLength
+        }
+        cases.push(SuiteCase {
+            initial: initial_pair.0
+            final_state: final_pair.0
+            cycles: txn_triple.0
+            txns: txn_triple.1
+        })
+        continue(i + 1, offset + size)
+    }
+}
+
+priv fn suite_load(mut cpu: M68k, mut bus: M68kBus, state: SuiteState) {
+    for i in 0..8 {
+        cpu.r[i] = state.regs[i]
+    }
+    for i in 0..7 {
+        cpu.r[8 + i] = state.regs[8 + i]
+    }
+    cpu.sr = state.regs[17].to_u16()
+    if (cpu.sr & SR_S) != 0 {
+        cpu.r[15] = state.regs[16]
+        cpu.other_sp = state.regs[15]
+    } else {
+        cpu.r[15] = state.regs[15]
+        cpu.other_sp = state.regs[16]
+    }
+    cpu.ir = state.ir
+    cpu.irc = state.irc
+    cpu.opcode = state.ir
+    cpu.pc = state.regs[18]
+    cpu.fault_pc = state.regs[18]
+    for i in 0..state.ram_addr.len() {
+        bus_poke_word(mut bus, state.ram_addr[i], state.ram_word[i])
+    }
+}
+
+priv fn txn_kind_code(kind: TxnKind) -> u8 {
+    match kind {
+        TxnKind.Idle => 0,
+        TxnKind.Write => 1,
+        TxnKind.Read => 2,
+        TxnKind.Tas => 3,
+        TxnKind.ReadError => 4,
+        TxnKind.WriteError => 5,
+    }
+}
+
+priv fn suite_compare(cpu: M68k, bus: M68kBus, case: SuiteCase, cycles: u32) -> bool {
+    let regs = case.final_state.regs
+    for i in 0..8 {
+        if cpu.r[i] != regs[i] {
+            return false
+        }
+    }
+    for i in 0..7 {
+        if cpu.r[8 + i] != regs[8 + i] {
+            return false
+        }
+    }
+    if m68k_usp(cpu) != regs[15] || m68k_ssp(cpu) != regs[16] {
+        return false
+    }
+    if cpu.sr != regs[17].to_u16() || cpu.pc != regs[18] {
+        return false
+    }
+    if cpu.ir != case.final_state.ir || cpu.irc != case.final_state.irc {
+        return false
+    }
+    for i in 0..case.final_state.ram_addr.len() {
+        if bus_peek_word(bus, case.final_state.ram_addr[i]) != case.final_state.ram_word[i] {
+            return false
+        }
+    }
+    if cycles != case.cycles {
+        return false
+    }
+    if bus.log.len() != case.txns.len() {
+        return false
+    }
+    for i in 0..case.txns.len() {
+        let got = bus.log[i]
+        let want = case.txns[i]
+        if txn_kind_code(got.kind) != want.kind {
+            return false
+        }
+        if got.fc != want.fc || got.addr != want.addr || got.uds != want.uds || got.lds != want.lds {
+            return false
+        }
+        if want.kind != 4 && want.kind != 5 && got.data != want.data {
+            return false
+        }
+    }
+    true
+}
+
+priv fn run_suite_bytes(bytes: [u8]) -> SuiteScore fails { SuiteError } {
+    let cases = parse_suite(bytes)?
+    loop (i: u64 = 0, passed: u32 = 0, failed: u32 = 0, first_fail: str = "") {
+        if i >= cases.len() {
+            break SuiteScore { passed, failed, total: cases.len().to_u32(), first_fail }
+        }
+        let cpu = m68k_new()
+        let bus = bus_new(true, true)
+        suite_load(mut cpu, mut bus, cases[i].initial)
+        bus.log.clear()
+        let cycles = m68k_step(mut cpu, mut bus)
+        if suite_compare(cpu, bus, cases[i], cycles) {
+            continue(i + 1, passed + 1, failed, first_fail)
+        }
+        let next_fail = if first_fail.is_empty() {
+            "case $i"
+        } else {
+            first_fail
+        }
+        continue(i + 1, passed, failed + 1, next_fail)
+    }
+}
+
+priv fn run_suite_path(path: str) -> SuiteScore needs { std.sys.Fs } fails { SuiteError, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    run_suite_bytes(bytes.view_of())?
+}

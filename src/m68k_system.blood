@@ -1,0 +1,191 @@
+namespace genesis
+
+priv fn m68k_not_executed(mut cpu: M68k, mut bus: M68kBus, vector: u8) -> () fails { GroupZero } {
+    m68k_exception(mut cpu, mut bus, vector, u32_sub(cpu.pc, 4), 4, Option.None, false)?
+    cpu.untraced = true
+}
+
+priv fn m68k_privilege_violation(mut cpu: M68k, mut bus: M68kBus) -> () fails { GroupZero } {
+    m68k_not_executed(mut cpu, mut bus, VEC_PRIV)?
+}
+
+priv fn m68k_op_illegal(mut cpu: M68k, mut bus: M68kBus, _opcode: u16) -> () fails { GroupZero } {
+    m68k_not_executed(mut cpu, mut bus, VEC_ILLEGAL)?
+}
+
+priv fn m68k_op_line_a(mut cpu: M68k, mut bus: M68kBus, _opcode: u16) -> () fails { GroupZero } {
+    m68k_not_executed(mut cpu, mut bus, VEC_LINEA)?
+}
+
+priv fn m68k_op_line_f(mut cpu: M68k, mut bus: M68kBus, _opcode: u16) -> () fails { GroupZero } {
+    m68k_not_executed(mut cpu, mut bus, VEC_LINEF)?
+}
+
+priv fn m68k_op_trap(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    m68k_exception(mut cpu, mut bus, VEC_TRAP0 + (opcode & 0xF).to_u8(), u32_sub(cpu.pc, 2), 4, Option.None, true)?
+}
+
+priv fn m68k_op_trapv(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    if (cpu.sr & SR_V) == 0 {
+        m68k_prefetch(mut cpu, mut bus)?
+        return
+    }
+    let saved = m68k_enter_supervisor(mut cpu)
+    m68k_prefetch(mut cpu, mut bus)?
+    cpu.opcode = opcode
+    m68k_exception(mut cpu, mut bus, VEC_TRAPV, u32_sub(cpu.pc, 4), 0, Option.Some(saved), true)?
+}
+
+priv fn m68k_op_chk(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    let bound_u = m68k_ea_read(mut cpu, mut bus, ea_kind(opcode & 0x3F), opcode & 7, 2)?
+    let bound = if (bound_u & 0x8000) != 0 { bound_u.to_i32() - 0x10000 } else { bound_u.to_i32() }
+    let value_u = cpu.r[((opcode >> 9) & 7).to_u64()] & 0xFFFF
+    let value = if (value_u & 0x8000) != 0 { value_u.to_i32() - 0x10000 } else { value_u.to_i32() }
+    let ccr0 = cpu.sr & (0xFF00 | SR_X)
+    let ccr1 = if value == 0 { ccr0 | SR_Z } else { ccr0 }
+    cpu.sr = if value < 0 { ccr1 | SR_N } else { ccr1 }
+    if value > bound {
+        m68k_exception(mut cpu, mut bus, VEC_CHK, u32_sub(cpu.pc, 2), 8, Option.None, true)?
+    } else if value < 0 {
+        let idle: u32 = if ((bound - value) & 0x8000) != 0 { 8 } else { 10 }
+        m68k_exception(mut cpu, mut bus, VEC_CHK, u32_sub(cpu.pc, 2), idle, Option.None, true)?
+    } else {
+        cpu.cycles += 6
+        m68k_prefetch(mut cpu, mut bus)?
+    }
+}
+
+priv fn m68k_refill_after_status(mut cpu: M68k, mut bus: M68kBus) -> () fails { GroupZero } {
+    m68k_jump(mut cpu, mut bus, u32_sub(cpu.pc, 2))?
+}
+
+priv fn m68k_write_status(mut cpu: M68k, mut bus: M68kBus, value: u16, idle: u32) -> () fails { GroupZero } {
+    cpu.cycles += idle
+    m68k_set_sr(mut cpu, value)
+    m68k_refill_after_status(mut cpu, mut bus)?
+}
+
+priv fn m68k_write_ccr(mut cpu: M68k, mut bus: M68kBus, value: u16, idle: u32) -> () fails { GroupZero } {
+    cpu.cycles += idle
+    m68k_set_ccr(mut cpu, value)
+    m68k_refill_after_status(mut cpu, mut bus)?
+}
+
+priv fn m68k_op_ori_to_ccr(mut cpu: M68k, mut bus: M68kBus, _opcode: u16) -> () fails { GroupZero } {
+    let data = m68k_immediate(mut cpu, mut bus, 1)?
+    m68k_write_ccr(mut cpu, mut bus, ((cpu.sr | data.to_u16()) & CCR_BITS), 8)?
+}
+
+priv fn m68k_op_andi_to_ccr(mut cpu: M68k, mut bus: M68kBus, _opcode: u16) -> () fails { GroupZero } {
+    let data = m68k_immediate(mut cpu, mut bus, 1)?
+    m68k_write_ccr(mut cpu, mut bus, cpu.sr & data.to_u16() & CCR_BITS, 8)?
+}
+
+priv fn m68k_op_eori_to_ccr(mut cpu: M68k, mut bus: M68kBus, _opcode: u16) -> () fails { GroupZero } {
+    let data = m68k_immediate(mut cpu, mut bus, 1)?
+    m68k_write_ccr(mut cpu, mut bus, (cpu.sr ^ data.to_u16()) & CCR_BITS, 8)?
+}
+
+priv fn m68k_op_ori_to_sr(mut cpu: M68k, mut bus: M68kBus, _opcode: u16) -> () fails { GroupZero } {
+    if (cpu.sr & SR_S) == 0 {
+        m68k_privilege_violation(mut cpu, mut bus)?
+        return
+    }
+    let data = m68k_immediate(mut cpu, mut bus, 2)?
+    m68k_write_status(mut cpu, mut bus, cpu.sr | data.to_u16(), 8)?
+}
+
+priv fn m68k_op_andi_to_sr(mut cpu: M68k, mut bus: M68kBus, _opcode: u16) -> () fails { GroupZero } {
+    if (cpu.sr & SR_S) == 0 {
+        m68k_privilege_violation(mut cpu, mut bus)?
+        return
+    }
+    let data = m68k_immediate(mut cpu, mut bus, 2)?
+    m68k_write_status(mut cpu, mut bus, cpu.sr & data.to_u16(), 8)?
+}
+
+priv fn m68k_op_eori_to_sr(mut cpu: M68k, mut bus: M68kBus, _opcode: u16) -> () fails { GroupZero } {
+    if (cpu.sr & SR_S) == 0 {
+        m68k_privilege_violation(mut cpu, mut bus)?
+        return
+    }
+    let data = m68k_immediate(mut cpu, mut bus, 2)?
+    m68k_write_status(mut cpu, mut bus, cpu.sr ^ data.to_u16(), 8)?
+}
+
+priv fn m68k_op_move_to_ccr(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    let value = m68k_ea_read(mut cpu, mut bus, ea_kind(opcode & 0x3F), opcode & 7, 2)?
+    m68k_write_ccr(mut cpu, mut bus, value.to_u16(), 4)?
+}
+
+priv fn m68k_op_move_to_sr(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    if (cpu.sr & SR_S) == 0 {
+        m68k_privilege_violation(mut cpu, mut bus)?
+        return
+    }
+    let value = m68k_ea_read(mut cpu, mut bus, ea_kind(opcode & 0x3F), opcode & 7, 2)?
+    m68k_write_status(mut cpu, mut bus, value.to_u16(), 4)?
+}
+
+priv fn m68k_op_move_from_sr(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    let kind = ea_kind(opcode & 0x3F)
+    let register = opcode & 7
+    if kind == EA_DN {
+        m68k_prefetch(mut cpu, mut bus)?
+        cpu.cycles += 2
+        m68k_write_register(mut cpu, register, 2, cpu.sr.to_u32())
+        return
+    }
+    let fetched = m68k_ea_fetch(mut cpu, mut bus, kind, register, 2)?
+    m68k_prefetch(mut cpu, mut bus)?
+    m68k_write_word(mut cpu, mut bus, fetched.0, cpu.sr.to_u32())?
+}
+
+priv fn m68k_op_move_usp(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
+    if (cpu.sr & SR_S) == 0 {
+        m68k_privilege_violation(mut cpu, mut bus)?
+        return
+    }
+    let an = 8 + (opcode & 7).to_u64()
+    if (opcode & 8) != 0 {
+        cpu.r[an] = cpu.other_sp
+    } else {
+        cpu.other_sp = cpu.r[an]
+    }
+    m68k_prefetch(mut cpu, mut bus)?
+}
+
+priv fn m68k_op_rte(mut cpu: M68k, mut bus: M68kBus, _opcode: u16) -> () fails { GroupZero } {
+    if (cpu.sr & SR_S) == 0 {
+        m68k_privilege_violation(mut cpu, mut bus)?
+        return
+    }
+    let sp = cpu.r[15]
+    let status = m68k_read_word(mut cpu, mut bus, sp)?
+    let high = m68k_read_word(mut cpu, mut bus, u32_add(sp, 2))?
+    cpu.r[15] = u32_add(sp, 6)
+    let pc = (high.to_u32() << 16) | m68k_read_word(mut cpu, mut bus, u32_add(sp, 4))?.to_u32()
+    m68k_set_sr(mut cpu, status)
+    m68k_jump(mut cpu, mut bus, pc)?
+}
+
+priv fn m68k_op_stop(mut cpu: M68k, mut bus: M68kBus, _opcode: u16) -> () fails { GroupZero } {
+    if (cpu.sr & SR_S) == 0 {
+        m68k_privilege_violation(mut cpu, mut bus)?
+        return
+    }
+    let data = cpu.irc
+    cpu.cycles += 4
+    m68k_set_sr(mut cpu, data)
+    cpu.stopped = true
+}
+
+priv fn m68k_op_reset(mut cpu: M68k, mut bus: M68kBus, _opcode: u16) -> () fails { GroupZero } {
+    if (cpu.sr & SR_S) == 0 {
+        m68k_privilege_violation(mut cpu, mut bus)?
+        return
+    }
+    cpu.cycles += 128
+    m68k_prefetch(mut cpu, mut bus)?
+    cpu.ipl_clock = 2
+}
