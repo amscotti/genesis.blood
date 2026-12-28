@@ -1,0 +1,124 @@
+namespace genesis
+
+test "settings round-trip through MemFs including escaped last_rom" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let settings = SettingsState {
+            scale_name: "square"
+            dar: false
+            fullscreen: true
+            last_rom: "/tmp/a\"b.md"
+        }
+        settings_save("settings.json", settings)?
+        let loaded = settings_load("settings.json")
+        assert loaded.scale_name == "square"
+        assert !(loaded.dar)
+        assert loaded.fullscreen
+        assert loaded.last_rom == "/tmp/a\"b.md"
+        assert !(std.sys.Fs.exists("settings.json.tmp")?)
+    }
+}
+
+test "malformed settings file falls back to defaults" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.write_text("settings.json", "{not json")?
+        let loaded = settings_load("settings.json")
+        assert loaded.scale_name == "integer"
+        assert loaded.dar
+        assert !(loaded.fullscreen)
+        assert loaded.last_rom.is_empty()
+    }
+}
+
+test "missing settings file falls back to defaults" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let loaded = settings_load("settings.json")
+        assert loaded.scale_name == "integer"
+        assert loaded.dar
+    }
+}
+
+test "invalid scale name in settings falls back to integer" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.write_text("settings.json", "{\"scale\":\"huge\",\"dar\":1,\"fullscreen\":0,\"last_rom\":\"\"}")?
+        let loaded = settings_load("settings.json")
+        assert loaded.scale_name == "integer"
+    }
+}
+
+test "absolute_path leaves absolute paths unchanged" {
+    provide { std.sys.Host } {
+        assert absolute_path("/tmp/game.md") == "/tmp/game.md"
+    }
+}
+
+test "input script parser handles spans prefixes and comments" {
+    let parsed = parse_input_script("# comment\n1-2 A B\nP2:3 START # trailing\n5 UP\n")
+    assert parsed is Option.Some(_)
+    if parsed is Option.Some(pair) {
+        assert pair.0.len() == 2
+        assert pair.0[0].start == 1
+        assert pair.0[0].end == 2
+        assert pair.0[0].mask == 0x0003u16
+        assert pair.0[1].start == 5
+        assert pair.0[1].end == 5
+        assert pair.1.len() == 1
+        assert pair.1[0].mask == 0x0008u16
+    }
+}
+
+test "input script parser rejects malformed lines" {
+    assert parse_input_script("0 A") is Option.None
+    assert parse_input_script("5-2 A") is Option.None
+    assert parse_input_script("1 JUMP") is Option.None
+    assert parse_input_script("garbage\n") is Option.None
+    assert parse_input_script("1-2\n") is Option.None
+}
+
+test "input spans apply libretro masks inside their frame window only" {
+    let mut_bus = bus_genesis(cartridge_blank(), false, false, 1)
+    let mut_opts = headless_opts_default()
+    mut_opts.spans0 = [InputSpan { start: 2, end: 3, mask: 0x000Au16 }]
+    headless_apply_input(mut mut_bus, mut_opts, 1)
+    assert mut_bus.pad0.buttons == 0
+    headless_apply_input(mut mut_bus, mut_opts, 2)
+    assert mut_bus.pad0.buttons == (PAD_A | PAD_START)
+    headless_apply_input(mut mut_bus, mut_opts, 4)
+    assert mut_bus.pad0.buttons == 0
+}
+
+test "cart_info_text summarizes a synthetic cartridge" {
+    let cart = cartridge_from_rom(synthetic_rom_sized(1024)?)?
+    let info = cart_info_text(cart)
+    assert info.contains("GENESIS BLOOD SYNTH")
+    assert info.contains("rom_bytes=1024")
+    assert info.contains("mapper=flat")
+    assert info.contains("region=ntsc-u")
+}
+
+test "rewind ring wraps, trims by bytes, and pops newest first" {
+    let mut_ring = rewind_new(3, 100000)
+    rewind_push(mut mut_ring, Vec.filled(1, 1u8))
+    rewind_push(mut mut_ring, Vec.filled(1, 2u8))
+    rewind_push(mut mut_ring, Vec.filled(1, 3u8))
+    rewind_push(mut mut_ring, Vec.filled(1, 4u8))
+    assert mut_ring.count == 3
+    let mut_peek_ok = false
+    if rewind_peek(mut_ring) is Option.Some(s) {
+        mut_peek_ok = bytes_eq(s, Vec.filled(1, 4u8))
+    }
+    assert mut_peek_ok
+    let mut_pop_ok = false
+    if rewind_pop(mut mut_ring) is Option.Some(s) {
+        mut_pop_ok = bytes_eq(s, Vec.filled(1, 4u8))
+    }
+    assert mut_pop_ok
+    let mut_ring2 = rewind_new(10, 2)
+    rewind_push(mut mut_ring2, Vec.filled(1, 1u8))
+    rewind_push(mut mut_ring2, Vec.filled(1, 2u8))
+    rewind_push(mut mut_ring2, Vec.filled(1, 3u8))
+    assert mut_ring2.count == 2
+    assert mut_ring2.bytes == 2
+    let mut_ring3 = rewind_new(4, 1000)
+    assert rewind_pop(mut mut_ring3) is Option.None
+    assert rewind_peek(mut_ring3) is Option.None
+}

@@ -7,9 +7,10 @@ on:
 jobs:
   blood:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Install Blood 0.0.23
+      - name: Install pinned Blood
         run: ./tools/install-blood.sh
       - name: check
         run: ./dev check
@@ -17,5 +18,35 @@ jobs:
         run: BLOOD_NO_VERDICT_CACHE=1 ./dev test
       - name: lint
         run: ./dev lint
+      - name: build
+        run: ./dev build && ./build/genesis --version
       - name: format
-        run: ./dev format
+        run: ./dev format && git diff --exit-code
+
+  conform:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Blood
+        run: ./tools/install-blood.sh
+      - name: conformance (oracle + suites)
+        run: xvfb-run -a ./dev conform
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Blood
+        run: ./tools/install-blood.sh
+      - name: check
+        run: ./dev check
+      - name: test
+        run: BLOOD_NO_VERDICT_CACHE=1 ./dev test
+      - name: lint
+        run: ./dev lint
+      - name: build
+        run: ./dev build && ./build/genesis --version
+      - name: package smoke
+        run: ./dev package ci-smoke && tar -tzf ci-smoke.tar.gz && rm -rf dist ci-smoke.tar.gz SHA256SUMS.txt

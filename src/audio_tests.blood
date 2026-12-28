@@ -206,11 +206,11 @@ test "SN76489 tone frequency, noise LFSR, and attenuation table" {
     psg_write(mut mut_psg, 0, 0xE4)
     assert (mut_psg.regs[6] & 0x04) != 0
     let before = mut_psg.noise_shift_value
-    psg_run_until(mut mut_psg, 20_000)
+    let _avg1 = psg_run_until(mut mut_psg, 20_000)
     assert mut_psg.noise_shift_value != before
     psg_write(mut mut_psg, 20_000, 0xE0)
     let periodic_before = mut_psg.noise_shift_value
-    psg_run_until(mut mut_psg, 40_000)
+    let _avg2 = psg_run_until(mut mut_psg, 40_000)
     assert mut_psg.noise_shift_value != periodic_before
     psg_write(mut mut_psg, 40_000, 0x9F)
     assert mut_psg.chan_out_l[0] == 0
@@ -315,4 +315,22 @@ test "68000 and Z80 can both write YM2612 and PSG registers" {
     assert mut_zbus.genesis_ym.dacout == ((0xC0 - 0x80) << 6)
     z80_genesis_write(mut mut_zbus, 0x7F11, 0xBF)
     assert mut_zbus.genesis_psg.latch == 3
+}
+
+test "YM2612 feedback above zero renders without trapping" {
+    let mut_ym = ym2612_new()
+    ym_program_tone(mut mut_ym, 7)
+    ym2612_write(mut mut_ym, 0, 0xB0)
+    ym2612_write(mut mut_ym, 1, 0x3F)
+    let peak = ym_peak(mut mut_ym, 400)
+    assert peak > 100
+}
+
+test "PSG fast divider integrates to a duty-cycle average instead of aliasing" {
+    let mut_psg = psg_new()
+    psg_write(mut mut_psg, 0, 0x81)
+    psg_write(mut mut_psg, 0, 0x90)
+    let avg = psg_run_until(mut mut_psg, 240_000)
+    assert avg.0 == avg.1
+    assert avg.0 > 1000 && avg.0 < 3200
 }

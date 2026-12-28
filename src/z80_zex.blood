@@ -29,6 +29,7 @@ priv fn z80_bus_cpm() -> Z80Bus {
         genesis_ym: ym2612_new()
         genesis_psg: psg_new()
         genesis_audio: audio_new()
+        genesis_vdp: vdp_new(false)
     }
 }
 
@@ -130,7 +131,3 @@ priv fn run_zex_bytes(bytes: [u8]) -> ZexResult {
     ZexResult { ok: finished, output, groups_ok: counts.0, groups_fail: counts.1 }
 }
 
-priv fn run_zex_path(path: str) -> ZexResult needs { std.sys.Fs } fails { std.sys.IoError } {
-    let bytes = std.sys.Fs.read(path)?
-    run_zex_bytes(bytes.view_of())
-}

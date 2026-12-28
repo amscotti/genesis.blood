@@ -1,0 +1,122 @@
+namespace genesis
+
+@derive(Copy, Eq, Show)
+priv struct InputSpan {
+    start: u32
+    end: u32
+    mask: u16
+}
+
+/// Button masks are libretro joypad bits (the same currency as --press);
+/// headless_apply_input converts the combined mask exactly once.
+priv fn input_button_mask(name: str) -> Option<u16> {
+    let n = std.text.ascii_lower_str(name)
+    if n == "up" { Option.Some(0x0010u16) }
+    else if n == "down" { Option.Some(0x0020u16) }
+    else if n == "left" { Option.Some(0x0040u16) }
+    else if n == "right" { Option.Some(0x0080u16) }
+    else if n == "b" { Option.Some(0x0001u16) }
+    else if n == "c" { Option.Some(0x0100u16) }
+    else if n == "a" { Option.Some(0x0002u16) }
+    else if n == "start" { Option.Some(0x0008u16) }
+    else if n == "z" { Option.Some(0x0800u16) }
+    else if n == "y" { Option.Some(0x0200u16) }
+    else if n == "x" { Option.Some(0x0400u16) }
+    else if n == "mode" { Option.Some(0x0004u16) }
+    else { Option.None }
+}
+
+priv fn input_split_ws(line: str) -> Vec<str> {
+    let flat = line.replace("\t", " ")
+    let mut_out = Vec.new<str>()
+    for part in flat.split(" ") {
+        if !(part.is_empty()) {
+            mut_out.push(part.clone())
+        }
+    }
+    mut_out
+}
+
+/// Parse an input script: one span per line, `START-END BUTTON...` or a
+/// single `FRAME BUTTON...`, optionally prefixed with `P1:`/`P2:`.
+/// Frames are 1-based; blank lines and `#` comments are ignored.
+/// Returns None on the first malformed line.
+priv fn parse_input_script(text: str) -> Option<(Vec<InputSpan>, Vec<InputSpan>)> {
+    let mut_spans0 = Vec.new<InputSpan>()
+    let mut_spans1 = Vec.new<InputSpan>()
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let tokens = input_split_ws(line)
+        if tokens.len() < 2 {
+            return Option.None
+        }
+        let mut_target1 = true
+        let mut_first = tokens[0].clone()
+        if mut_first.starts_with("P2:") {
+            mut_target1 = false
+            let rest: view str = mut_first[3..]
+            mut_first = rest.to_owned()
+        } else if mut_first.starts_with("P1:") {
+            let rest: view str = mut_first[3..]
+            mut_first = rest.to_owned()
+        }
+        let dash: Option<u64> = try {
+            Option.Some(mut_first.find("-")?)
+        } catch {
+            std.NotFound => Option.None,
+        }
+        let mut_start = 0u32
+        let mut_end = 0u32
+        if dash is Option.Some(at) {
+            let lo: view str = mut_first[..at]
+            if parse_u32(lo.to_owned()) is Option.Some(a) {
+                mut_start = a
+            } else {
+                return Option.None
+            }
+            let hi: view str = mut_first[at + 1..]
+            if parse_u32(hi.to_owned()) is Option.Some(b) {
+                mut_end = b
+            } else {
+                return Option.None
+            }
+        } else if parse_u32(mut_first) is Option.Some(a) {
+            mut_start = a
+            mut_end = a
+        } else {
+            return Option.None
+        }
+        if mut_start == 0 || mut_end < mut_start {
+            return Option.None
+        }
+        let mut_mask = 0u16
+        let mut_i = 1u64
+        loop {
+            if mut_i >= tokens.len() {
+                break
+            }
+            if tokens[mut_i].starts_with("#") {
+                break
+            }
+            if input_button_mask(tokens[mut_i]) is Option.Some(bit) {
+                mut_mask = mut_mask | bit
+            } else {
+                return Option.None
+            }
+            mut_i += 1
+        }
+        if mut_mask == 0 {
+            return Option.None
+        }
+        let span = InputSpan { start: mut_start, end: mut_end, mask: mut_mask }
+        if mut_target1 {
+            mut_spans0.push(span)
+        } else {
+            mut_spans1.push(span)
+        }
+    }
+    Option.Some((mut_spans0, mut_spans1))
+}

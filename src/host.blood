@@ -4,6 +4,7 @@ extern service HostIo {
     fn read_stdin(mut buf: [u8]) -> i32 = "blood_host_read_stdin";
     fn write_stdout(buf: [u8]) -> i32 = "blood_host_write_stdout";
     fn sleep_ns(ns: u64) = "blood_host_sleep_ns";
+    fn now_ns() -> u64 = "blood_host_now_ns";
     fn rss_kb() -> u64 = "blood_host_rss_kb";
 }
 
@@ -20,6 +21,7 @@ extern service HostSdl {
     fn window_h() -> i32 = "blood_sdl_window_h";
     fn set_scale(mode: i32, dar_43: i32) = "blood_sdl_set_scale";
     fn present(rgb: [u8], width: i32, height: i32) -> i32 = "blood_sdl_present";
+    fn set_readback(on: i32) = "blood_sdl_set_readback";
     fn copy_present(mut out: [u8]) -> i32 = "blood_sdl_copy_present";
     fn present_w() -> i32 = "blood_sdl_present_w";
     fn present_h() -> i32 = "blood_sdl_present_h";
@@ -49,8 +51,7 @@ priv fn bytes_from_cstr_buf(buf: Vec<u8>, n: i32) -> str {
 priv fn pcm_bytes(pcm: Vec<i16>) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(pcm.len() * 2)
     for sample in pcm {
-        out.push((sample.to_u16() & 0xFF).to_u8())
-        out.push((sample.to_u16() >> 8).to_u8())
+        put_u16_le(mut out, sample.to_u16())
     }
     out
 }

@@ -1,0 +1,263 @@
+namespace genesis
+
+priv fn fuzz_xorshift(s: u64) -> u64 {
+    let v = s
+    v ^= v << 13
+    v ^= v >> 7
+    v ^= v << 17
+    v
+}
+
+priv fn fuzz_flip_at(mut data: Vec<u8>, at: u64, xor: u8) {
+    if at >= data.len() {
+        return
+    }
+    let prev: u8 = data[at]
+    let _old = std.Vec.replace(mut data, at, prev ^ xor) ?? 0u8
+}
+
+priv fn fuzz_fix_crc(mut data: Vec<u8>) {
+    if data.len() < 4 {
+        return
+    }
+    let payload = data.len() - 4
+    let crc = std.hash.crc32(data[..payload])
+    let _a = std.Vec.replace(mut data, payload, crc.to_u8()) ?? 0u8
+    let _b = std.Vec.replace(mut data, payload + 1, (crc >> 8).to_u8()) ?? 0u8
+    let _c = std.Vec.replace(mut data, payload + 2, (crc >> 16).to_u8()) ?? 0u8
+    let _d = std.Vec.replace(mut data, payload + 3, (crc >> 24).to_u8()) ?? 0u8
+}
+
+test "random mutated ROM bytes fail cleanly and valid results reparse" (seed: u64) {
+    let base = synthetic_rom_sized(1024)?
+    // Deterministic classifications first.
+    let truncated = base.slice(0, 256)
+    let trunc_code = try {
+        let _cart = cartridge_from_rom(truncated)?
+        0u32
+    } catch {
+        CartridgeError.TooSmall => 1u32,
+        CartridgeError.TooLarge => 2u32,
+        CartridgeError.OddSize => 3u32,
+        CartridgeError.BadHeader => 4u32,
+        CartridgeError.UnsupportedHardware => 5u32,
+        CartridgeError.InterleavedSmd => 6u32,
+        CartridgeError.BadSavSize => 7u32,
+    }
+    assert trunc_code == 1
+    let mut_bad_magic = base.clone()
+    fuzz_flip_at(mut mut_bad_magic, HEADER_OFFSET, 0xFF)
+    let magic_code = try {
+        let _cart = cartridge_from_rom(mut_bad_magic)?
+        0u32
+    } catch {
+        CartridgeError.TooSmall => 1u32,
+        CartridgeError.TooLarge => 2u32,
+        CartridgeError.OddSize => 3u32,
+        CartridgeError.BadHeader => 4u32,
+        CartridgeError.UnsupportedHardware => 5u32,
+        CartridgeError.InterleavedSmd => 6u32,
+        CartridgeError.BadSavSize => 7u32,
+    }
+    assert magic_code == 4
+    let mut_state: u64 = seed + 0xC0FFEE123456789
+    let mut_oks = 0u64
+    for _round in 0..40 {
+        let r = fuzz_xorshift(mut_state)
+        mut_state = r
+        let mut_data = base.clone()
+        let keep = (r >> 17) % 1024 + 1
+        fuzz_flip_at(mut mut_data, r % keep, 0xFF)
+        fuzz_flip_at(mut mut_data, (r >> 9) % 1024, 0x5A)
+        let candidate = mut_data.slice(0, keep)
+        let code = try {
+            let cart = cartridge_from_rom(candidate.clone())?
+            let _again = cartridge_from_rom(cart.rom.clone())?
+            0u32
+        } catch {
+            CartridgeError.TooSmall => 1u32,
+            CartridgeError.TooLarge => 2u32,
+            CartridgeError.OddSize => 3u32,
+            CartridgeError.BadHeader => 4u32,
+            CartridgeError.UnsupportedHardware => 5u32,
+            CartridgeError.InterleavedSmd => 6u32,
+            CartridgeError.BadSavSize => 7u32,
+        }
+        if code == 0 {
+            mut_oks = mut_oks + 1
+        }
+    }
+    assert mut_oks >= 3
+}
+
+test "mutated ZIP archives reach the parser and fail cleanly" (seed: u64) {
+    let rom = synthetic_rom_sized(1024)?
+    let names = ["game.md"]
+    let payloads = [rom.clone()]
+    let stored = zip_build(names, payloads, false)
+    let deflated = zip_build(names, payloads, true)
+    // Truncated archive: typed error, never a trap.
+    let trunc_code = try {
+        let _rom = zip_extract_rom(stored.slice(0, 20).view_of())?
+        0u32
+    } catch {
+        ZipError.Truncated => 1u32,
+        ZipError.Malformed => 2u32,
+        ZipError.Unsupported => 3u32,
+        ZipError.CrcMismatch => 4u32,
+        ZipError.TooLarge => 5u32,
+        std.Malformed { .. } => 6u32,
+    }
+    assert trunc_code != 0
+    // Corrupted payload byte in a stored archive: CRC must catch it.
+    let mut_corrupt = stored.clone()
+    fuzz_flip_at(mut mut_corrupt, 40, 0xFF)
+    let crc_code = try {
+        let _rom = zip_extract_rom(mut_corrupt.view_of())?
+        0u32
+    } catch {
+        ZipError.Truncated => 1u32,
+        ZipError.Malformed => 2u32,
+        ZipError.Unsupported => 3u32,
+        ZipError.CrcMismatch => 4u32,
+        ZipError.TooLarge => 5u32,
+        std.Malformed { .. } => 6u32,
+    }
+    assert crc_code == 4
+    // Seeded random mutations of both archive flavours.
+    let mut_state: u64 = seed + 0xFEEDFACE98765432
+    let mut_oks = 0u64
+    let mut_errs = 0u64
+    for round in 0..40 {
+        let r = fuzz_xorshift(mut_state)
+        mut_state = r
+        let mut_archive = if (round % 2) == 0 { stored.clone() } else { deflated.clone() }
+        if mut_archive.len() > 0 {
+            fuzz_flip_at(mut mut_archive, r % mut_archive.len(), 0xFF)
+        }
+        let candidate = if (r & 2) != 0 && mut_archive.len() > 32 {
+            mut_archive.slice(0, (r >> 7) % mut_archive.len())
+        } else {
+            mut_archive
+        }
+        let code = try {
+            let extracted = zip_extract_rom(candidate.view_of())?
+            if extracted.bytes.len() == 1024 { 0u32 } else { 9u32 }
+        } catch {
+            ZipError.Truncated => 1u32,
+            ZipError.Malformed => 2u32,
+            ZipError.Unsupported => 3u32,
+            ZipError.CrcMismatch => 4u32,
+            ZipError.TooLarge => 5u32,
+            std.Malformed { .. } => 6u32,
+        }
+        if code == 0 {
+            mut_oks = mut_oks + 1
+        } else {
+            mut_errs = mut_errs + 1
+        }
+    }
+    assert mut_errs >= 10
+}
+
+test "mutated save states are rejected by CRC or semantic checks" (seed: u64) {
+    let rom = phase6_rom()?
+    let mut_opts = headless_opts_default()
+    mut_opts.save = true
+    mut_opts.save_at = 2
+    let saved = genesis_run_headless_opts(cartridge_from_rom(rom.clone())?, RegionSelect.NtscU, 2, 2, mut_opts)?
+    let mut_state: u64 = seed + 0xABCDEF987654321
+    let mut_rejects = 0u64
+    for round in 0..40 {
+        let r = fuzz_xorshift(mut_state)
+        mut_state = r
+        let mut_data = saved.state.clone()
+        let at = 16 + (r % 4096)
+        fuzz_flip_at(mut mut_data, at, 0xFF)
+        let fix_crc = (round % 2) == 0
+        if fix_crc {
+            fuzz_fix_crc(mut mut_data)
+        }
+        let mut_bus = bus_genesis(cartridge_from_rom(rom.clone())?, false, false, -1)
+        let code = try {
+            let loaded = state_load(move mut_data.clone(), move mut_bus)?
+            let mut_cpu2 = loaded.cpu
+            let mut_bus2 = loaded.bus
+            genesis_frame(mut mut_bus2, mut mut_cpu2)
+            0u32
+        } catch {
+            StateError.Truncated => 1u32,
+            StateError.BadMagic => 2u32,
+            StateError.UnknownVersion => 3u32,
+            StateError.RomMismatch => 4u32,
+            StateError.Corrupt => 5u32,
+        }
+        if !(fix_crc) {
+            assert code == 5
+        }
+        if code != 0 {
+            mut_rejects = mut_rejects + 1
+        }
+    }
+    assert mut_rejects >= 20
+}
+
+test "random bus traffic round-trips savestate bytes" (seed: u64) {
+    let state: u64 = seed + 0x1111222233334444
+    let rom = phase6_rom()?
+    let mut_machine = live_boot(cartridge_from_rom(rom.clone())?, RegionSelect.NtscU, -1, "")
+    let mut_round_state = state
+    for round in 0..30 {
+        let r = fuzz_xorshift(mut_round_state)
+        mut_round_state = r
+        let addr = if (round % 4) == 0 {
+            0xC00000 + ((r >> 8) & 0x1F)
+        } else if (round % 4) == 1 {
+            0xFF0000 + ((r >> 8) & 0xFFFF)
+        } else if (round % 4) == 2 {
+            0xA00000 + ((r >> 8) & 0xFFFF)
+        } else {
+            0xA04000 + ((r >> 8) & 0x3)
+        }
+        genesis_write16(mut mut_machine.bus, addr.to_u32(), ((r >> 24) & 0xFFFF).to_u16())
+        let _read = genesis_read8(mut mut_machine.bus, addr.to_u32())
+        live_set_buttons(mut mut_machine, 0, ((r >> 40) & 0xFF).to_u16())
+        live_set_buttons(mut mut_machine, 1, ((r >> 48) & 0xFF).to_u16())
+        if (round % 3) == 0 {
+            live_step_frame(mut mut_machine)
+        }
+    }
+    live_step_frame(mut mut_machine)
+    // Distinct, non-default values in every serialized subsystem so field
+    // order swaps between equal-valued fields become visible.
+    for i in 0..24u64 {
+        mut_machine.bus.vdp.regs[i] = ((i * 7 + 1) & 0xFF).to_u8()
+    }
+    for i in 0..64u64 {
+        mut_machine.bus.vdp.cram[i] = ((i * 257) & 0xFFFF).to_u16()
+    }
+    for i in 0..256u64 {
+        mut_machine.bus.vdp.vram[i] = (255 - i).to_u8()
+    }
+    for i in 0..8u64 {
+        mut_machine.cpu.r[i] = 0x11111111u32 * (i.to_u32() + 1)
+    }
+    mut_machine.bus.z80.a = 0x12
+    mut_machine.bus.z80.f = 0xD5
+    mut_machine.bus.z80.b = 0x34
+    mut_machine.bus.z80.c = 0x56
+    mut_machine.bus.z80.sp = 0xF00D
+    let mut_ym_state = mut_round_state
+    for _k in 0..20 {
+        let r = fuzz_xorshift(mut_ym_state)
+        mut_ym_state = r
+        ym2612_write(mut mut_machine.bus.ym, (r & 1).to_u32(), ((r >> 8) & 0xFF).to_u8())
+    }
+    psg_write(mut mut_machine.bus.psg, 0, 0x9F)
+    psg_write(mut mut_machine.bus.psg, 0, 0xA5)
+    psg_write(mut mut_machine.bus.psg, 0, 0xE4)
+    let saved = live_save(mut_machine)
+    let mut_fresh = live_boot(cartridge_from_rom(rom)?, RegionSelect.NtscU, -1, "")
+    live_load(mut mut_fresh, saved.clone())?
+    assert bytes_eq(live_save(mut_fresh), saved)
+}

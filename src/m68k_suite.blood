@@ -284,7 +284,3 @@ priv fn run_suite_bytes(bytes: [u8]) -> SuiteScore fails { SuiteError } {
     }
 }
 
-priv fn run_suite_path(path: str) -> SuiteScore needs { std.sys.Fs } fails { SuiteError, std.sys.IoError } {
-    let bytes = std.sys.Fs.read(path)?
-    run_suite_bytes(bytes.view_of())?
-}

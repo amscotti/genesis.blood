@@ -111,7 +111,7 @@ priv fn vdp_u8(value: u16) -> u8 {
 
 priv fn vdp_new(pal: bool) -> Vdp {
     let lines = if pal { 313u16 } else { 262u16 }
-    let vc = if pal { 0x102u16 } else { 0xEAu16 }
+    let vc = if pal { 0xF2u16 } else { 0xDAu16 }
     Vdp {
         vram: Vec.filled(VDP_VRAM_SIZE, 0u8)
         cram: Vec.filled(VDP_CRAM_WORDS, 0u16)
@@ -420,6 +420,10 @@ priv fn vdp_window_clip(mut vdp: Vdp, data: u8, h40: bool) {
 }
 
 priv fn vdp_apply_width(mut vdp: Vdp) {
+    vdp_apply_width_mode(mut vdp, true)
+}
+
+priv fn vdp_apply_width_mode(mut vdp: Vdp, change_width: bool) {
     if vdp_h40(vdp) {
         vdp.ntwb = (vdp.regs[3].to_u16() << 10) & 0xF000
         vdp.satb = (vdp.regs[5].to_u16() << 9) & 0xFC00
@@ -429,7 +433,9 @@ priv fn vdp_apply_width(mut vdp: Vdp) {
         vdp.vint_cycle = VINT_H40
         vdp.hblank_start = HBLANK_H40_START
         vdp.hblank_end = HBLANK_H40_END
-        vdp.viewport_w = 320
+        if change_width {
+            vdp.viewport_w = 320
+        }
     } else {
         vdp.ntwb = (vdp.regs[3].to_u16() << 10) & 0xF800
         vdp.satb = (vdp.regs[5].to_u16() << 9) & 0xFE00
@@ -439,7 +445,9 @@ priv fn vdp_apply_width(mut vdp: Vdp) {
         vdp.vint_cycle = VINT_H32
         vdp.hblank_start = HBLANK_H32_START
         vdp.hblank_end = HBLANK_H32_END
-        vdp.viewport_w = 256
+        if change_width {
+            vdp.viewport_w = 256
+        }
     }
     vdp_window_clip(mut vdp, vdp.regs[17], vdp_h40(vdp))
 }
@@ -513,6 +521,10 @@ priv fn vdp_bus_write(mut vdp: Vdp, data: u16) {
             let packed = vdp_cram_pack(data)
             let slot = ((vdp.addr & 0x7E) >> 1).to_u64()
             vdp.cram[slot] = packed
+            let index = ((vdp.addr >> 1) & 0x3F).to_u8()
+            if vdp.v_counter < vdp.viewport_h && vdp_line_cycle(vdp) <= 860 && (vdp_display_on(vdp) || index == vdp.border) {
+                vdp_remap_line(mut vdp, vdp.v_counter)
+            }
         },
         0x05 => {
             vdp_vsram_set_word(mut vdp, vdp.addr, data)
@@ -598,7 +610,7 @@ priv fn vdp_reg_write(mut vdp: Vdp, r: u8, d: u8) {
                 }
             } else {
                 vdp.regs[1] = d & ~0x04
-                vdp.vc_max = if vdp.pal { 0x102 } else { 0xEA }
+                vdp.vc_max = if vdp.pal { 0xF2 } else { 0xDA }
             }
             if (changed & 0x40) != 0 && vdp.v_counter < vdp.viewport_h {
                 let offset = vdp_line_cycle(vdp)
@@ -653,8 +665,12 @@ priv fn vdp_reg_write(mut vdp: Vdp, r: u8, d: u8) {
             }
         },
         7 => {
+            let changed_border = (d & 0x3F) != vdp.border
             vdp.regs[7] = d
             vdp.border = d & 0x3F
+            if changed_border && vdp.v_counter < vdp.viewport_h && vdp_line_cycle(vdp) <= 860 {
+                vdp_remap_line(mut vdp, vdp.v_counter)
+            }
         },
         11 => {
             vdp.regs[11] = d
@@ -676,8 +692,19 @@ priv fn vdp_reg_write(mut vdp: Vdp, r: u8, d: u8) {
         12 => {
             let changed = d ^ vdp.regs[12]
             vdp.regs[12] = d
-            if (changed & 0x01) != 0 && vdp.v_counter >= vdp.viewport_h {
-                vdp_apply_width(mut vdp)
+            if (changed & 0x01) != 0 {
+                let change_width = vdp.v_counter >= vdp.viewport_h || vdp.v_counter <= 2
+                vdp_apply_width_mode(mut vdp, change_width)
+                if change_width && vdp.v_counter <= 2 && vdp.v_counter < vdp.viewport_h {
+                    let mut_redraw = 0u16
+                    loop {
+                        if mut_redraw > vdp.v_counter {
+                            break
+                        }
+                        vdp_render_line(mut vdp, mut_redraw)
+                        mut_redraw += 1
+                    }
+                }
             }
         },
         13 => {
@@ -700,8 +727,8 @@ priv fn vdp_reg_write(mut vdp: Vdp, r: u8, d: u8) {
                     vdp.playfield_col_mask = 0x3F
                 },
                 _ => {
-                    vdp.playfield_shift = 7
-                    vdp.playfield_col_mask = 0x1F
+                    vdp.playfield_shift = 0
+                    vdp.playfield_col_mask = 0x0F
                 },
             }
             match (d >> 4) & 3 {
@@ -715,7 +742,7 @@ priv fn vdp_reg_write(mut vdp: Vdp, r: u8, d: u8) {
                     vdp.playfield_row_mask = 0x3FF
                 },
                 _ => {
-                    vdp.playfield_row_mask = 0x1FF
+                    vdp.playfield_row_mask = 0x2FF
                 },
             }
         },
@@ -789,7 +816,7 @@ priv fn vdp_status_read(mut vdp: Vdp, cycles: u32) -> u16 {
     }
     let mut_temp = vdp.status
     vdp.pending = false
-    vdp.status = vdp.status & 0xFF9F
+    vdp.status = vdp.status & 0xFF1F
     if vdp_fifo_empty(vdp, cycles) {
         mut_temp = mut_temp | 0x200
     } else if vdp_fifo_full(vdp, cycles) {

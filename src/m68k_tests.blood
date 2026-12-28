@@ -238,3 +238,34 @@ test "suite TAS writes the tested byte back" {
     m68k_step(mut cpu, mut bus)
     assert bus_peek_word(bus, 0x1000) == 0xFF00
 }
+
+test "TRAP with trace mode does not trace the exception handler entry" {
+    let cpu = m68k_new()
+    let bus = test_bus()
+    poke32(mut bus, 0x24, 0x500)
+    poke32(mut bus, 0x80, 0x600)
+    poke16(mut bus, 0x200, 0x4E40)
+    poke16(mut bus, 0x202, 0x4E71)
+    poke16(mut bus, 0x500, 0x4E71)
+    poke16(mut bus, 0x600, 0x4E71)
+    poke16(mut bus, 0x602, 0x4E71)
+    boot_cpu(mut cpu, mut bus, 0x200, 0x00FF0000)
+    m68k_set_sr(mut cpu, SR_S | SR_T | 0x0700)
+    m68k_step(mut cpu, mut bus)
+    assert u32_sub(cpu.pc, 4) == 0x600
+    assert !(cpu.trace_pending)
+    m68k_step(mut cpu, mut bus)
+    assert u32_sub(cpu.pc, 4) == 0x602
+    assert !(cpu.trace_pending)
+}
+
+test "odd reset vector PC takes an address error instead of halting" {
+    let cpu = m68k_new()
+    let bus = test_bus()
+    poke32(mut bus, 0x0C, 0x800)
+    poke16(mut bus, 0x800, 0x4E71)
+    poke16(mut bus, 0x802, 0x4E71)
+    boot_cpu(mut cpu, mut bus, 0x201, 0x00FF0000)
+    assert !(cpu.halted)
+    assert u32_sub(cpu.pc, 4) == 0x800
+}

@@ -101,9 +101,10 @@ def write_scaled(path: Path, rgb: bytes, width: int, height: int, scale: int = 3
 
 def sdl_env() -> dict[str, str]:
     env = os.environ.copy()
-    env.setdefault("DISPLAY", ":1")
+    if sys.platform.startswith("linux"):
+        env.setdefault("DISPLAY", ":1")
+        env.setdefault("SDL_VIDEODRIVER", "x11")
     env.setdefault("SDL_AUDIODRIVER", "dummy")
-    env.setdefault("SDL_VIDEODRIVER", "x11")
     lib = str(ROOT / "third_party" / "sdl3" / "lib")
     env["LD_LIBRARY_PATH"] = lib + ((":" + env["LD_LIBRARY_PATH"]) if env.get("LD_LIBRARY_PATH") else "")
     return env
@@ -113,6 +114,8 @@ def capture_sdl(case: dict, work: Path) -> tuple[bytes, bytes, int, int, int, in
     work.mkdir(parents=True, exist_ok=True)
     present = work / "present.rgb"
     window = work / "window.rgb"
+    present.unlink(missing_ok=True)
+    window.unlink(missing_ok=True)
     cmd = [
         str(GENESIS),
         "--sdl-verify",
@@ -162,7 +165,11 @@ def main() -> int:
         raise SystemExit("screenshots: oracle is not built")
     manifest = tomllib.loads(MANIFEST.read_text())
     OUT.mkdir(parents=True, exist_ok=True)
+    for stale in OUT.glob("*.png"):
+        if stale.name.endswith(("-vs-oracle.png", "-oracle-self.png", "-mcp-vs-oracle.png", "-sdl-present-vs-oracle.png", "-sdl-window.png")):
+            stale.unlink(missing_ok=True)
     written = []
+    max_diff = 0
     for case in rom_cases(manifest):
         work = ROOT / "conformance" / "reports" / "work" / "screenshots" / case["id"]
         oracle_a = run_oracle(
@@ -195,6 +202,7 @@ def main() -> int:
             suffix = "oracle-self"
         else:
             rgb_path = work / "genesis.rgb"
+            rgb_path.unlink(missing_ok=True)
             proc = subprocess.run(
                 genesis_cmd(case, rgb_path),
                 check=False,
@@ -212,14 +220,14 @@ def main() -> int:
             suffix = "vs-oracle"
         banner = f"{case['id']} frame {case['checkpoint_frame']} {width}x{height}"
         path = OUT / f"{safe_name(case['id'])}-{suffix}.png"
-        write_compare(path, left, right, width, height, banner, left_label, right_label)
+        max_diff = max(max_diff, write_compare(path, left, right, width, height, banner, left_label, right_label))
         written.append(path)
         if args.engine == "genesis" and case["id"] not in {"fm_tone", "dac_pcm", "psg_tone"}:
             mcp_w, mcp_h, mcp_rgb, _png = mcp_capture_rgb(case)
             if mcp_w != width or mcp_h != height:
                 raise SystemExit(f"screenshots: MCP screenshot size mismatch for {case['id']}")
             mcp_path = OUT / f"{safe_name(case['id'])}-mcp-vs-oracle.png"
-            write_compare(
+            max_diff = max(max_diff, write_compare(
                 mcp_path,
                 mcp_rgb,
                 oracle_a["rgb"],
@@ -228,7 +236,7 @@ def main() -> int:
                 f"{case['id']} MCP frame {case['checkpoint_frame']} {width}x{height}",
                 "MCP genesis_screenshot",
                 "Genesis Plus GX",
-            )
+            ))
             written.append(mcp_path)
             present_rgb, window_rgb, sdl_w, sdl_h, win_w, win_h = capture_sdl(case, work / "sdl")
             if sdl_w != width or sdl_h != height:
@@ -237,7 +245,7 @@ def main() -> int:
             if window_diff != 0:
                 raise SystemExit(f"screenshots: SDL window scaled picture differs for {case['id']} ({window_diff}/{win_w * win_h})")
             sdl_path = OUT / f"{safe_name(case['id'])}-sdl-present-vs-oracle.png"
-            write_compare(
+            max_diff = max(max_diff, write_compare(
                 sdl_path,
                 present_rgb,
                 oracle_a["rgb"],
@@ -246,7 +254,7 @@ def main() -> int:
                 f"{case['id']} SDL3 present frame {case['checkpoint_frame']} {width}x{height}",
                 "SDL3 present",
                 "Genesis Plus GX",
-            )
+            ))
             written.append(sdl_path)
             window_path = OUT / f"{safe_name(case['id'])}-sdl-window.png"
             write_scaled(window_path, window_rgb, win_w, win_h, scale=1)
@@ -254,6 +262,9 @@ def main() -> int:
     if not written:
         raise SystemExit("screenshots: no comparison images were written")
     print(f"screenshots: {len(written)} PNGs under {OUT}")
+    if max_diff != 0:
+        print(f"screenshots: pixel differences found (max {max_diff})", file=sys.stderr)
+        return 1
     return 0
 
 

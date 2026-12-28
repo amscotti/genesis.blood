@@ -90,7 +90,11 @@ priv fn z80_parse_u64(bytes: [u8], at: u64) -> (u64, u64) fails { Z80SuiteError 
     let value = 0u64
     let pos = i
     while pos < bytes.len() && bytes[pos] >= '0' && bytes[pos] <= '9' {
-        value = value * 10 + (bytes[pos] - '0').to_u64()
+        let digit = (bytes[pos] - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 {
+            fail Z80SuiteError.BadJson
+        }
+        value = value * 10 + digit
         pos += 1
     }
     (value, pos)
@@ -481,7 +485,3 @@ priv fn run_z80_suite_bytes(bytes: [u8]) -> SuiteScore fails { Z80SuiteError } {
     SuiteScore { passed, failed, total, first_fail }
 }
 
-priv fn run_z80_suite_path(path: str) -> SuiteScore needs { std.sys.Fs } fails { Z80SuiteError, std.sys.IoError } {
-    let bytes = std.sys.Fs.read(path)?
-    run_z80_suite_bytes(bytes.view_of())?
-}

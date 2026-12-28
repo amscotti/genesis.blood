@@ -553,6 +553,7 @@ priv fn m68k_divide_by_zero(mut cpu: M68k, mut bus: M68kBus, signed: bool, divid
         if (dividend & 0xFFFF0000) == 0 { with_n | SR_Z } else { with_n }
     }
     m68k_exception(mut cpu, mut bus, VEC_DIV0, u32_sub(cpu.pc, 2), 8, Option.None, true)?
+    cpu.untraced = true
 }
 
 priv fn m68k_op_divu(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
@@ -566,10 +567,10 @@ priv fn m68k_op_divu(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails {
     let quotient = dividend / source
     let remainder = dividend % source
     cpu.cycles += divide_unsigned_clocks(dividend, source) - 4
-    cpu.refresh_skip = true
     if quotient > 0xFFFF {
         cpu.sr = (cpu.sr & (0xFF00 | SR_X)) | SR_V | SR_N
     } else {
+        cpu.refresh_skip = true
         cpu.r[dn] = (remainder << 16) | quotient
         m68k_flags_logic(mut cpu, quotient, 2)
     }

@@ -21,6 +21,9 @@ priv struct Psg {
     chan_out_r: [i32; 4]
     chan_amp_l: [i32; 4]
     chan_amp_r: [i32; 4]
+    avg_l: i64
+    avg_r: i64
+    avg_span: i64
 }
 
 priv fn psg_chan_volume(atten: i32) -> i32 {
@@ -69,6 +72,9 @@ priv fn psg_new() -> Psg {
         chan_out_r: [0, 0, 0, 0]
         chan_amp_l: [150, 150, 150, 150]
         chan_amp_r: [150, 150, 150, 150]
+        avg_l: 0
+        avg_r: 0
+        avg_span: 0
     }
     psg_reset(mut mut_psg)
     mut_psg
@@ -91,6 +97,9 @@ priv fn psg_reset(mut psg: Psg) {
         psg.chan_out_r[mut_i] = 0
         mut_i += 1
     }
+    psg.avg_l = 0
+    psg.avg_r = 0
+    psg.avg_span = 0
     psg.latch = 3
     psg.noise_shift_value = 1 << psg.noise_shift_width
     psg.clocks = 0
@@ -98,7 +107,7 @@ priv fn psg_reset(mut psg: Psg) {
 
 priv fn psg_write(mut psg: Psg, clocks: u32, data_in: u8) {
     if clocks.to_i32() > psg.clocks {
-        psg_run_until(mut psg, clocks)
+        let _avg = psg_run_until(mut psg, clocks)
         psg.clocks = psg.clocks + ((((clocks.to_i32() - psg.clocks) + PSG_MCYCLES_RATIO - 1) / PSG_MCYCLES_RATIO) * PSG_MCYCLES_RATIO)
     }
     let mut_data = data_in.to_i32()
@@ -131,20 +140,12 @@ priv fn psg_write(mut psg: Psg, clocks: u32, data_in: u8) {
             } else {
                 psg.freq_inc[3] = (0x10 << noise_freq) * PSG_MCYCLES_RATIO
             }
-            if (psg.noise_shift_value & 1) != 0 {
-                psg.chan_delta_l[3] = psg.chan_delta_l[3] - psg.chan_out_l[3]
-                psg.chan_delta_r[3] = psg.chan_delta_r[3] - psg.chan_out_r[3]
-            }
             psg.noise_shift_value = 1 << psg.noise_shift_width
         },
         7 => {
             let vol = psg_chan_volume(mut_data)
             let out_l = (vol * psg.chan_amp_l[3]) / 100
             let out_r = (vol * psg.chan_amp_r[3]) / 100
-            if (psg.noise_shift_value & 1) != 0 {
-                psg.chan_delta_l[3] = psg.chan_delta_l[3] + (out_l - psg.chan_out_l[3])
-                psg.chan_delta_r[3] = psg.chan_delta_r[3] + (out_r - psg.chan_out_r[3])
-            }
             psg.chan_out_l[3] = out_l
             psg.chan_out_r[3] = out_r
         },
@@ -153,10 +154,6 @@ priv fn psg_write(mut psg: Psg, clocks: u32, data_in: u8) {
             let vol = psg_chan_volume(mut_data)
             let out_l = (vol * psg.chan_amp_l[i]) / 100
             let out_r = (vol * psg.chan_amp_r[i]) / 100
-            if psg.polarity[i] > 0 {
-                psg.chan_delta_l[i] = psg.chan_delta_l[i] + (out_l - psg.chan_out_l[i])
-                psg.chan_delta_r[i] = psg.chan_delta_r[i] + (out_r - psg.chan_out_r[i])
-            }
             psg.chan_out_l[i] = out_l
             psg.chan_out_r[i] = out_r
         },
@@ -185,8 +182,15 @@ priv fn psg_level(psg: Psg) -> (i32, i32) {
     (mut_l, mut_r)
 }
 
-priv fn psg_run_until(mut psg: Psg, clocks: u32) {
+/// Advance to `clocks`, returning the time-weighted average channel level
+/// over [previous clocks, clocks] so transitions faster than the FM step
+/// rate are integrated instead of aliased (GPGX blip behaviour).
+priv fn psg_run_until(mut psg: Psg, clocks: u32) -> (i32, i32) {
     let limit = clocks.to_i32()
+    let start = psg.clocks
+    let span = limit - start
+    let mut_sum_l = 0i64
+    let mut_sum_r = 0i64
     let mut_i = 0u64
     loop {
         if mut_i >= 4 {
@@ -194,13 +198,26 @@ priv fn psg_run_until(mut psg: Psg, clocks: u32) {
         }
         let mut_timestamp = psg.freq_counter[mut_i]
         let mut_polarity = psg.polarity[mut_i]
+        let mut_cursor = start
         if mut_i < 3 {
             loop {
                 if mut_timestamp >= limit {
                     break
                 }
+                let seg_end = if mut_timestamp > mut_cursor { mut_timestamp } else { mut_cursor }
+                if span > 0 && mut_polarity > 0 && seg_end > mut_cursor {
+                    let dur = (seg_end - mut_cursor).to_i64()
+                    mut_sum_l = mut_sum_l + (psg.chan_out_l[mut_i].to_i64() * dur)
+                    mut_sum_r = mut_sum_r + (psg.chan_out_r[mut_i].to_i64() * dur)
+                }
+                mut_cursor = seg_end
                 mut_polarity = 0 - mut_polarity
                 mut_timestamp = mut_timestamp + psg.freq_inc[mut_i]
+            }
+            if span > 0 && mut_polarity > 0 && limit > mut_cursor {
+                let dur = (limit - mut_cursor).to_i64()
+                mut_sum_l = mut_sum_l + (psg.chan_out_l[mut_i].to_i64() * dur)
+                mut_sum_r = mut_sum_r + (psg.chan_out_r[mut_i].to_i64() * dur)
             }
         } else {
             let mut_shift = psg.noise_shift_value
@@ -208,6 +225,13 @@ priv fn psg_run_until(mut psg: Psg, clocks: u32) {
                 if mut_timestamp >= limit {
                     break
                 }
+                let seg_end = if mut_timestamp > mut_cursor { mut_timestamp } else { mut_cursor }
+                if span > 0 && (mut_shift & 1) != 0 && seg_end > mut_cursor {
+                    let dur = (seg_end - mut_cursor).to_i64()
+                    mut_sum_l = mut_sum_l + (psg.chan_out_l[3].to_i64() * dur)
+                    mut_sum_r = mut_sum_r + (psg.chan_out_r[3].to_i64() * dur)
+                }
+                mut_cursor = seg_end
                 mut_polarity = 0 - mut_polarity
                 if mut_polarity > 0 {
                     let shift_output = mut_shift & 1
@@ -219,22 +243,46 @@ priv fn psg_run_until(mut psg: Psg, clocks: u32) {
                 }
                 mut_timestamp = mut_timestamp + psg.freq_inc[3]
             }
+            if span > 0 && (mut_shift & 1) != 0 && limit > mut_cursor {
+                let dur = (limit - mut_cursor).to_i64()
+                mut_sum_l = mut_sum_l + (psg.chan_out_l[3].to_i64() * dur)
+                mut_sum_r = mut_sum_r + (psg.chan_out_r[3].to_i64() * dur)
+            }
             psg.noise_shift_value = mut_shift
         }
         psg.freq_counter[mut_i] = mut_timestamp
         psg.polarity[mut_i] = mut_polarity
-        psg.chan_delta_l[mut_i] = 0
-        psg.chan_delta_r[mut_i] = 0
         mut_i += 1
     }
     if psg.clocks < limit {
         psg.clocks = limit
     }
+    if span <= 0 {
+        return psg_level(psg)
+    }
+    psg.avg_l = psg.avg_l + mut_sum_l
+    psg.avg_r = psg.avg_r + mut_sum_r
+    psg.avg_span = psg.avg_span + span.to_i64()
+    ((psg.avg_l / psg.avg_span).to_i32(), (psg.avg_r / psg.avg_span).to_i32())
+}
+
+/// Consume the accumulated segment average since the last take. Syncing
+/// (register writes, frame ends) accumulates into the same pool, so no
+/// segment of time is ever discarded unheard.
+priv fn psg_take_average(mut psg: Psg) -> (i32, i32) {
+    if psg.avg_span <= 0 {
+        return psg_level(psg)
+    }
+    let avg = ((psg.avg_l / psg.avg_span).to_i32(), (psg.avg_r / psg.avg_span).to_i32())
+    psg.avg_l = 0
+    psg.avg_r = 0
+    psg.avg_span = 0
+    avg
 }
 
 priv fn psg_end_frame(mut psg: Psg, clocks: u32) {
     if clocks.to_i32() > psg.clocks {
-        psg_run_until(mut psg, clocks)
+        let _avg = psg_run_until(mut psg, clocks)
         psg.clocks = psg.clocks + ((((clocks.to_i32() - psg.clocks) + PSG_MCYCLES_RATIO - 1) / PSG_MCYCLES_RATIO) * PSG_MCYCLES_RATIO)
     }
     psg.clocks = psg.clocks - clocks.to_i32()

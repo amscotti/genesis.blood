@@ -48,22 +48,23 @@ test "zip with zero ROMs fails loudly" {
     let archive = zip_build(names, payloads, false)
     let failed = try {
         load_cartridge_bytes("empty.zip", move archive)?
-        true
+        0u32
     } catch {
-        LoadError.ZipEmpty => false,
-        LoadError.ZipMultiple => false,
-        LoadError.ZipInvalid => false,
-        LoadError.Unreadable => false,
-        LoadError.BadExtension => false,
-        LoadError.Cartridge => false,
-        CartridgeError.TooSmall => false,
-        CartridgeError.TooLarge => false,
-        CartridgeError.OddSize => false,
-        CartridgeError.BadHeader => false,
-        CartridgeError.UnsupportedHardware => false,
-        CartridgeError.InterleavedSmd => false,
+        LoadError.ZipEmpty => 1u32,
+        LoadError.ZipMultiple => 0u32,
+        LoadError.ZipInvalid => 0u32,
+        LoadError.Unreadable => 0u32,
+        LoadError.BadExtension => 0u32,
+        LoadError.Cartridge => 0u32,
+        CartridgeError.TooSmall => 0u32,
+        CartridgeError.TooLarge => 0u32,
+        CartridgeError.OddSize => 0u32,
+        CartridgeError.BadHeader => 0u32,
+        CartridgeError.UnsupportedHardware => 0u32,
+        CartridgeError.InterleavedSmd => 0u32,
+        CartridgeError.BadSavSize => 0u32,
     }
-    assert failed == false
+    assert failed == 1
 }
 
 test "zip with multiple ROMs fails loudly" {
@@ -73,22 +74,23 @@ test "zip with multiple ROMs fails loudly" {
     let archive = zip_build(names, payloads, false)
     let failed = try {
         load_cartridge_bytes("two.zip", move archive)?
-        true
+        0u32
     } catch {
-        LoadError.ZipMultiple => false,
-        LoadError.ZipEmpty => false,
-        LoadError.ZipInvalid => false,
-        LoadError.Unreadable => false,
-        LoadError.BadExtension => false,
-        LoadError.Cartridge => false,
-        CartridgeError.TooSmall => false,
-        CartridgeError.TooLarge => false,
-        CartridgeError.OddSize => false,
-        CartridgeError.BadHeader => false,
-        CartridgeError.UnsupportedHardware => false,
-        CartridgeError.InterleavedSmd => false,
+        LoadError.ZipMultiple => 1u32,
+        LoadError.ZipEmpty => 0u32,
+        LoadError.ZipInvalid => 0u32,
+        LoadError.Unreadable => 0u32,
+        LoadError.BadExtension => 0u32,
+        LoadError.Cartridge => 0u32,
+        CartridgeError.TooSmall => 0u32,
+        CartridgeError.TooLarge => 0u32,
+        CartridgeError.OddSize => 0u32,
+        CartridgeError.BadHeader => 0u32,
+        CartridgeError.UnsupportedHardware => 0u32,
+        CartridgeError.InterleavedSmd => 0u32,
+        CartridgeError.BadSavSize => 0u32,
     }
-    assert failed == false
+    assert failed == 1
 }
 
 test "interleaved smd image fails loudly" {
@@ -98,20 +100,41 @@ test "interleaved smd image fails loudly" {
     let _s = std.Vec.replace(mut smd, 512 + 0x100, 'S')?
     let failed = try {
         load_cartridge_bytes("game.smd", move smd)?
-        true
+        0u32
     } catch {
-        CartridgeError.InterleavedSmd => false,
-        LoadError.ZipEmpty => false,
-        LoadError.ZipMultiple => false,
-        LoadError.ZipInvalid => false,
-        LoadError.Unreadable => false,
-        LoadError.BadExtension => false,
-        LoadError.Cartridge => false,
-        CartridgeError.TooSmall => false,
-        CartridgeError.TooLarge => false,
-        CartridgeError.OddSize => false,
-        CartridgeError.BadHeader => false,
-        CartridgeError.UnsupportedHardware => false,
+        CartridgeError.InterleavedSmd => 1u32,
+        CartridgeError.BadSavSize => 0u32,
+        LoadError.ZipEmpty => 0u32,
+        LoadError.ZipMultiple => 0u32,
+        LoadError.ZipInvalid => 0u32,
+        LoadError.Unreadable => 0u32,
+        LoadError.BadExtension => 0u32,
+        LoadError.Cartridge => 0u32,
+        CartridgeError.TooSmall => 0u32,
+        CartridgeError.TooLarge => 0u32,
+        CartridgeError.OddSize => 0u32,
+        CartridgeError.BadHeader => 0u32,
+        CartridgeError.UnsupportedHardware => 0u32,
     }
-    assert failed == false
+    assert failed == 1
+}
+
+test "zip with mismatched local header name fails loudly" {
+    let rom = synthetic_rom()?
+    let names = ["game.md"]
+    let payloads = [rom]
+    let mut_archive = zip_build(names, payloads, false)
+    let _old = std.Vec.replace(mut mut_archive, 30, 'X')?
+    let code = try {
+        let _extracted = zip_extract_rom(mut_archive.view_of())?
+        0u32
+    } catch {
+        ZipError.Malformed => 1u32,
+        ZipError.Truncated => 0u32,
+        ZipError.Unsupported => 0u32,
+        ZipError.CrcMismatch => 0u32,
+        ZipError.TooLarge => 0u32,
+        std.Malformed { .. } => 0u32,
+    }
+    assert code == 1
 }

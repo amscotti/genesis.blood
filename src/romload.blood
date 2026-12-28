@@ -66,23 +66,23 @@ priv fn load_cartridge_bytes(path: str, move bytes: Vec<u8>) -> Cartridge fails 
     cart
 }
 
-/// Load a cartridge from a host path and restore a matching `.sav` when present.
-priv fn load_cartridge_path(path: str) -> Cartridge needs { std.sys.Fs } fails { LoadError, CartridgeError, std.sys.IoError } {
-    let bytes = try {
-        std.sys.Fs.read(path)?
-    } catch {
-        std.sys.IoError { .. } => {
-            fail LoadError.Unreadable
-        },
+
+/// Unified cartridge-load failure for frontend catch blocks: one enum to
+/// match, one message function. The inner loader keeps the precise
+/// LoadError/CartridgeError/IoError rows.
+@derive(Eq, Show)
+priv enum LoadFailure {
+    Load(LoadError)
+    Cart(CartridgeError)
+    Io { path: str }
+}
+
+priv fn load_failure_message(err: LoadFailure) -> str {
+    match err {
+        LoadFailure.Load(e) => load_error_message(e),
+        LoadFailure.Cart(e) => cartridge_error_message(e),
+        LoadFailure.Io { path } => "ROM file cannot be read: $path",
     }
-    let cart = load_cartridge_bytes(path, move bytes)?
-    let expected = cart_battery_bytes(cart).len()
-    if expected > 0 {
-        if load_sav_if_present(cart.save_path, expected)? is Option.Some(saved) {
-            cart_load_battery(mut cart, move saved)
-        }
-    }
-    cart
 }
 
 priv fn load_error_message(err: LoadError) -> str {

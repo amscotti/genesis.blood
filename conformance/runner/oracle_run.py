@@ -33,6 +33,8 @@ def run_oracle(
     out_dir.mkdir(parents=True, exist_ok=True)
     rgb = out_dir / "frame.rgb"
     wav = out_dir / "audio.wav"
+    rgb.unlink(missing_ok=True)
+    wav.unlink(missing_ok=True)
     save_dir = out_dir / "save"
     system_dir = out_dir / "system"
     cmd = [

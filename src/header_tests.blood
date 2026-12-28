@@ -23,13 +23,13 @@ test "rejects a ROM that is too small for a header" {
     let rom = Vec.filled(16, 0u8)
     let parsed = try {
         parse_header(rom.view_of())?
-        true
+        0u32
     } catch {
-        HeaderError.TooSmall => false,
-        HeaderError.BadConsole => false,
-        std.Malformed { .. } => false,
+        HeaderError.TooSmall => 1u32,
+        HeaderError.BadConsole => 0u32,
+        std.Malformed { .. } => 0u32,
     }
-    assert parsed == false
+    assert parsed == 1
 }
 
 test "rejects a ROM whose console field is not SEGA" {
@@ -37,13 +37,13 @@ test "rejects a ROM whose console field is not SEGA" {
     let _prev = std.Vec.replace(mut rom, HEADER_OFFSET, 'X')?
     let parsed = try {
         parse_header(rom.view_of())?
-        true
+        0u32
     } catch {
-        HeaderError.TooSmall => false,
-        HeaderError.BadConsole => false,
-        std.Malformed { .. } => false,
+        HeaderError.TooSmall => 0u32,
+        HeaderError.BadConsole => 1u32,
+        std.Malformed { .. } => 0u32,
     }
-    assert parsed == false
+    assert parsed == 1
 }
 
 test "parses SRAM byte-lane mode and battery flag from a synthetic header" {

@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
-# Install Blood 0.0.23 from the verified GitHub release archives.
+# Install Blood 0.0.25 from the verified GitHub release archives.
 set -euo pipefail
 
-VERSION="0.0.23"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+VERSION="${BLOOD_VERSION:-$(awk -F'"' '/toolchain:/ { print $2; exit }' "${ROOT}/package.blood")}"
 RELEASE_BASE="https://github.com/anomalyco/blood/releases/download/v${VERSION}"
 PREFIX="${BLOOD_INSTALL_DIR:-${HOME}/.local/share/blood/${VERSION}}"
+PINNED_KNOWN="0.0.25"
+
+if [[ "${VERSION}" != "${PINNED_KNOWN}" ]]; then
+  echo "install-blood.sh: no pinned SHA-256 hashes for Blood ${VERSION} (this script pins ${PINNED_KNOWN}); update the pinned= values in tools/install-blood.sh from the release SHA256SUMS.txt" >&2
+  exit 1
+fi
 
 os="$(uname -s)"
 arch="$(uname -m)"
@@ -12,15 +19,15 @@ arch="$(uname -m)"
 case "${os}-${arch}" in
   Linux-x86_64)
     archive="blood-${VERSION}-linux-x86_64.tar.gz"
-    pinned="22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+    pinned="0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
     ;;
   Linux-aarch64|Linux-arm64)
     archive="blood-${VERSION}-linux-arm64.tar.gz"
-    pinned="d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e"
+    pinned="68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249"
     ;;
   Darwin-arm64)
     archive="blood-${VERSION}-macos-arm64.tar.gz"
-    pinned="f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355"
+    pinned="d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566"
     ;;
   *)
     echo "install-blood.sh: unsupported platform ${os}-${arch}" >&2

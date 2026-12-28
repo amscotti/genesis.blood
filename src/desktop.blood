@@ -17,7 +17,7 @@ priv fn sdl_path_from_copy(kind: i32) -> str needs { HostSdl } {
     bytes_from_cstr_buf(mut_buf, n)
 }
 
-priv fn desktop_load(path: str, region_name: str, six_override: i32) -> LiveMachine needs { std.sys.Fs } fails { LoadError, CartridgeError, std.sys.IoError } {
+priv fn desktop_load(path: str, region_name: str, six_override: i32) -> LiveMachine needs { std.sys.Fs } fails { LoadFailure } {
     let cart = load_cartridge_path(path)?
     let region_sel = region_from_name(region_name, cart)
     live_boot(move cart, region_sel, six_override, path)
@@ -33,6 +33,12 @@ priv fn frame_period_ns(pal: bool) -> u64 {
 
 /// Run the SDL3 desktop front end. When `verify_frames` is nonzero, present that
 /// many frames, write the presented RGB888 framebuffer, and return.
+priv fn desktop_persist(mut machine: LiveMachine) needs { std.sys.Fs, std.sys.Stdio } {
+    if !persist_battery_quiet(mut machine) {
+        std.sys.Stdio.eprintln("genesis: battery save could not be written")
+    }
+}
+
 priv fn desktop_apply_press(mut machine: LiveMachine, frame: u32, press0_frame: u32, press0_mask: u16, press1_frame: u32, press1_mask: u16) {
     if press0_frame != 0 && frame >= press0_frame {
         pad_apply_libretro(mut machine.bus.pad0, press0_mask)
@@ -42,8 +48,8 @@ priv fn desktop_apply_press(mut machine: LiveMachine, frame: u32, press0_frame: 
     }
 }
 
-priv fn desktop_run(path: str, region_name: str, controls_path: str, verify_frames: u32, present_path: str, rgb_path: str, window_path: str, six_override: i32, press0_frame: u32, press0_mask: u16, press1_frame: u32, press1_mask: u16) -> u8 needs { std.sys.Host, HostSdl, HostIo } {
-    let controls = controls_load(controls_path)
+priv fn desktop_run(path: str, region_name: str, controls_path: str, verify_frames: u32, present_path: str, rgb_path: str, window_path: str, six_override: i32, press0_frame: u32, press0_mask: u16, press1_frame: u32, press1_mask: u16, spans0: Vec<InputSpan>, spans1: Vec<InputSpan>) -> u8 needs { std.sys.Host, HostSdl, HostIo } {
+    let controls = if verify_frames != 0 { controls_default() } else { controls_load(controls_path) }
     let six = if six_override == 0 || six_override == 1 {
         six_override
     } else if controls.pad_six {
@@ -54,59 +60,21 @@ priv fn desktop_run(path: str, region_name: str, controls_path: str, verify_fram
     let mut_machine = try {
         desktop_load(path, region_name, six)?
     } catch {
-        LoadError.Unreadable => {
-            std.sys.Stdio.eprintln("genesis: ROM file cannot be read: $path")
+        LoadFailure.Load(e) => {
+            std.sys.Stdio.eprintln("genesis: ${load_error_message(e)}")
             return 1
         },
-        LoadError.BadExtension => {
-            std.sys.Stdio.eprintln("genesis: ROM must be a .md, .bin, .gen, or .zip file")
+        LoadFailure.Cart(e) => {
+            std.sys.Stdio.eprintln("genesis: ${cartridge_error_message(e)}")
             return 1
         },
-        LoadError.ZipEmpty => {
-            std.sys.Stdio.eprintln("genesis: ZIP archive contains no supported .md, .bin, or .gen ROM")
-            return 1
-        },
-        LoadError.ZipMultiple => {
-            std.sys.Stdio.eprintln("genesis: ZIP archive must contain exactly one supported ROM image")
-            return 1
-        },
-        LoadError.ZipInvalid => {
-            std.sys.Stdio.eprintln("genesis: ZIP archive is truncated, corrupt, or uses an unsupported compression method")
-            return 1
-        },
-        LoadError.Cartridge => {
-            std.sys.Stdio.eprintln("genesis: cartridge image is invalid")
-            return 1
-        },
-        CartridgeError.TooSmall => {
-            std.sys.Stdio.eprintln("genesis: cartridge image is too small")
-            return 1
-        },
-        CartridgeError.TooLarge => {
-            std.sys.Stdio.eprintln("genesis: cartridge image is too large")
-            return 1
-        },
-        CartridgeError.OddSize => {
-            std.sys.Stdio.eprintln("genesis: cartridge image has an odd size")
-            return 1
-        },
-        CartridgeError.BadHeader => {
-            std.sys.Stdio.eprintln("genesis: cartridge header is invalid")
-            return 1
-        },
-        CartridgeError.UnsupportedHardware => {
-            std.sys.Stdio.eprintln("genesis: unsupported cartridge hardware")
-            return 1
-        },
-        CartridgeError.InterleavedSmd => {
-            std.sys.Stdio.eprintln("genesis: interleaved .smd images are not supported")
-            return 1
-        },
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("genesis: ROM file cannot be read: $path")
+        LoadFailure.Io { path: io_path } => {
+            std.sys.Stdio.eprintln("genesis: ROM file cannot be read: $io_path")
             return 1
         },
     }
+    mut_machine.spans0 = spans0.clone()
+    mut_machine.spans1 = spans1.clone()
     if HostSdl.init() != 0 {
         std.sys.Stdio.eprintln("genesis: SDL3 init failed: ${sdl_error_text()}")
         return 1
@@ -124,14 +92,22 @@ priv fn desktop_run(path: str, region_name: str, controls_path: str, verify_fram
         return 1
     }
     HostSdl.audio_set_limit(44_100)
-    let mut_scale = ScaleMode.Integer
-    let mut_dar = true
-    HostSdl.set_scale(scale_mode_code(mut_scale), 1)
+    let mut_settings = if verify_frames != 0 { settings_default() } else { settings_load(settings_path()) }
+    mut_settings.last_rom = absolute_path(path)
+    if verify_frames == 0 { settings_save_quiet(settings_path(), mut_settings) }
+    let mut_scale = if mut_settings.scale_name == "aspect" { ScaleMode.Aspect } else if mut_settings.scale_name == "square" { ScaleMode.Square } else { ScaleMode.Integer }
+    let mut_dar = mut_settings.dar
+    HostSdl.set_scale(scale_mode_code(mut_scale), if mut_dar { 1 } else { 0 })
+    if mut_settings.fullscreen {
+        let _fs = HostSdl.set_fullscreen(1)
+    }
     let mut_buttons0 = 0u16
     let mut_buttons1 = 0u16
     let mut_running = true
     let mut_presented = 0u32
+    let mut_deadline_ns = 0u64
     let verify = verify_frames != 0
+    HostSdl.set_readback(if verify { 1 } else { 0 })
     loop {
         if !(mut_running) {
             break
@@ -143,7 +119,10 @@ priv fn desktop_run(path: str, region_name: str, controls_path: str, verify_fram
             }
             let kind = packed & 0xFF
             let code = (packed >> 8) & 0xFFFF
-            if kind == 1 {
+            if kind == 9 {
+                mut_buttons0 = 0
+                mut_buttons1 = 0
+            } else if kind == 1 {
                 mut_running = false
             } else if kind == 2 {
                 if code == controls.hot_quit {
@@ -151,9 +130,13 @@ priv fn desktop_run(path: str, region_name: str, controls_path: str, verify_fram
                 } else if code == controls.hot_fullscreen {
                     let next = if HostSdl.fullscreen() == 0 { 1 } else { 0 }
                     let _fs = HostSdl.set_fullscreen(next)
+                    mut_settings.fullscreen = next == 1
+                    if verify_frames == 0 { settings_save_quiet(settings_path(), mut_settings) }
                 } else if code == controls.hot_scale {
                     mut_scale = if mut_scale is ScaleMode.Integer { ScaleMode.Aspect } else { ScaleMode.Integer }
                     HostSdl.set_scale(scale_mode_code(mut_scale), if mut_dar { 1 } else { 0 })
+                    mut_settings.scale_name = if mut_scale is ScaleMode.Integer { "integer" } else { "aspect" }
+                    if verify_frames == 0 { settings_save_quiet(settings_path(), mut_settings) }
                 } else if code == controls.hot_aspect {
                     mut_dar = !(mut_dar)
                     if mut_dar {
@@ -162,47 +145,20 @@ priv fn desktop_run(path: str, region_name: str, controls_path: str, verify_fram
                         mut_scale = ScaleMode.Square
                     }
                     HostSdl.set_scale(scale_mode_code(mut_scale), if mut_dar { 1 } else { 0 })
+                    mut_settings.dar = mut_dar
+                    mut_settings.scale_name = if mut_scale is ScaleMode.Integer { "integer" } else if mut_scale is ScaleMode.Aspect { "aspect" } else { "square" }
+                    if verify_frames == 0 { settings_save_quiet(settings_path(), mut_settings) }
                 } else if code == controls.hot_open {
                     let _dlg = HostSdl.open_dialog()
+                } else if code == controls.hot_rewind {
+                    desktop_persist(mut mut_machine)
+                    let _rewound = live_rewind(mut mut_machine, 120)
                 } else if code == controls.hot_reset {
                     try {
                         live_reset(mut mut_machine)?
                     } catch {
-                        LoadError.Unreadable => {
-                            std.sys.Stdio.eprintln("genesis: reset failed because the ROM cannot be read")
-                        },
-                        LoadError.BadExtension => {
-                            std.sys.Stdio.eprintln("genesis: reset failed because the ROM extension is unsupported")
-                        },
-                        LoadError.ZipEmpty => {
-                            std.sys.Stdio.eprintln("genesis: reset failed because the ZIP archive is empty")
-                        },
-                        LoadError.ZipMultiple => {
-                            std.sys.Stdio.eprintln("genesis: reset failed because the ZIP archive has multiple ROMs")
-                        },
-                        LoadError.ZipInvalid => {
-                            std.sys.Stdio.eprintln("genesis: reset failed because the ZIP archive is invalid")
-                        },
-                        LoadError.Cartridge => {
-                            std.sys.Stdio.eprintln("genesis: reset failed because the cartridge image is invalid")
-                        },
-                        CartridgeError.TooSmall => {
-                            std.sys.Stdio.eprintln("genesis: reset failed because the cartridge image is too small")
-                        },
-                        CartridgeError.TooLarge => {
-                            std.sys.Stdio.eprintln("genesis: reset failed because the cartridge image is too large")
-                        },
-                        CartridgeError.OddSize => {
-                            std.sys.Stdio.eprintln("genesis: reset failed because the cartridge image has an odd size")
-                        },
-                        CartridgeError.BadHeader => {
-                            std.sys.Stdio.eprintln("genesis: reset failed because the cartridge header is invalid")
-                        },
-                        CartridgeError.UnsupportedHardware => {
-                            std.sys.Stdio.eprintln("genesis: reset failed because the cartridge hardware is unsupported")
-                        },
-                        CartridgeError.InterleavedSmd => {
-                            std.sys.Stdio.eprintln("genesis: reset failed because interleaved .smd images are not supported")
+                                                PersistError.AbortedBeforeRename => {
+                            std.sys.Stdio.eprintln("genesis: reset failed because the battery save could not be written")
                         },
                         std.sys.IoError { .. } => {
                             std.sys.Stdio.eprintln("genesis: reset failed because the ROM cannot be read")
@@ -216,47 +172,22 @@ priv fn desktop_run(path: str, region_name: str, controls_path: str, verify_fram
             } else if kind == 4 || kind == 8 {
                 let dropped = sdl_path_from_copy(kind)
                 if !(dropped.is_empty()) {
+                    desktop_persist(mut mut_machine)
                     try {
                         mut_machine = desktop_load(dropped, region_name, six)?
+                        mut_machine.spans0 = spans0.clone()
+                        mut_machine.spans1 = spans1.clone()
+                        mut_settings.last_rom = absolute_path(dropped)
+                        if verify_frames == 0 { settings_save_quiet(settings_path(), mut_settings) }
                     } catch {
-                        LoadError.Unreadable => {
-                            std.sys.Stdio.eprintln("genesis: ROM file cannot be read: $dropped")
+                        LoadFailure.Load(e) => {
+                            std.sys.Stdio.eprintln("genesis: ${load_error_message(e)}")
                         },
-                        LoadError.BadExtension => {
-                            std.sys.Stdio.eprintln("genesis: ROM must be a .md, .bin, .gen, or .zip file")
+                        LoadFailure.Cart(e) => {
+                            std.sys.Stdio.eprintln("genesis: ${cartridge_error_message(e)}")
                         },
-                        LoadError.ZipEmpty => {
-                            std.sys.Stdio.eprintln("genesis: ZIP archive contains no supported ROM")
-                        },
-                        LoadError.ZipMultiple => {
-                            std.sys.Stdio.eprintln("genesis: ZIP archive must contain exactly one ROM")
-                        },
-                        LoadError.ZipInvalid => {
-                            std.sys.Stdio.eprintln("genesis: ZIP archive is invalid")
-                        },
-                        LoadError.Cartridge => {
-                            std.sys.Stdio.eprintln("genesis: cartridge image is invalid")
-                        },
-                        CartridgeError.TooSmall => {
-                            std.sys.Stdio.eprintln("genesis: cartridge image is too small")
-                        },
-                        CartridgeError.TooLarge => {
-                            std.sys.Stdio.eprintln("genesis: cartridge image is too large")
-                        },
-                        CartridgeError.OddSize => {
-                            std.sys.Stdio.eprintln("genesis: cartridge image has an odd size")
-                        },
-                        CartridgeError.BadHeader => {
-                            std.sys.Stdio.eprintln("genesis: cartridge header is invalid")
-                        },
-                        CartridgeError.UnsupportedHardware => {
-                            std.sys.Stdio.eprintln("genesis: unsupported cartridge hardware")
-                        },
-                        CartridgeError.InterleavedSmd => {
-                            std.sys.Stdio.eprintln("genesis: interleaved .smd images are not supported")
-                        },
-                        std.sys.IoError { .. } => {
-                            std.sys.Stdio.eprintln("genesis: ROM file cannot be read: $dropped")
+                        LoadFailure.Io { path: io_path } => {
+                            std.sys.Stdio.eprintln("genesis: ROM file cannot be read: $io_path")
                         },
                     }
                 }
@@ -268,6 +199,9 @@ priv fn desktop_run(path: str, region_name: str, controls_path: str, verify_fram
         live_set_buttons(mut mut_machine, 1, pad1)
         desktop_apply_press(mut mut_machine, mut_machine.frame + 1, press0_frame, press0_mask, press1_frame, press1_mask)
         live_step_frame(mut mut_machine)
+        if (mut_machine.frame % 120) == 0 {
+            desktop_persist(mut mut_machine)
+        }
         let rgb = live_rgb(mut_machine)
         let w = live_width(mut_machine)
         let h = live_height(mut_machine)
@@ -278,9 +212,9 @@ priv fn desktop_run(path: str, region_name: str, controls_path: str, verify_fram
         }
         let pcm = live_drain_pcm(mut mut_machine)
         let pcm_b = pcm_bytes(pcm)
-        let _queued = HostSdl.audio_queue(pcm_b.view_of())
-        if HostSdl.audio_queued() > HostSdl.audio_limit() {
-            HostSdl.audio_set_limit(HostSdl.audio_limit())
+        let queued = HostSdl.audio_queue(pcm_b.view_of())
+        if queued < 0 {
+            std.sys.Stdio.eprintln("genesis: SDL3 audio queue failed: ${sdl_error_text()}")
         }
         mut_presented += 1
         if verify && mut_presented >= verify_frames {
@@ -325,16 +259,32 @@ priv fn desktop_run(path: str, region_name: str, controls_path: str, verify_fram
                     return 1
                 },
             }
+            desktop_persist(mut mut_machine)
+            if verify_frames == 0 { settings_save_quiet(settings_path(), mut_settings) }
             HostSdl.quit()
             return 0
         }
         if !(verify) {
-            HostIo.sleep_ns(frame_period_ns(mut_machine.pal))
-        }
-        if !(verify) && HostSdl.audio_queued() > (HostSdl.audio_limit() / 2) {
-            HostIo.sleep_ns(1_000_000)
+            let period = frame_period_ns(mut_machine.pal)
+            let now = HostIo.now_ns()
+            if mut_deadline_ns == 0 {
+                mut_deadline_ns = now + period
+            }
+            if now < mut_deadline_ns {
+                HostIo.sleep_ns(mut_deadline_ns - now)
+            }
+            mut_deadline_ns = mut_deadline_ns + period
+            let now2 = HostIo.now_ns()
+            if mut_deadline_ns < now2 {
+                mut_deadline_ns = now2 + period
+            }
+            if HostSdl.audio_queued() > (HostSdl.audio_limit() / 2) {
+                HostIo.sleep_ns(1_000_000)
+            }
         }
     }
+    desktop_persist(mut mut_machine)
+    if verify_frames == 0 { settings_save_quiet(settings_path(), mut_settings) }
     HostSdl.quit()
     0
 }

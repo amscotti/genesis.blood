@@ -25,7 +25,7 @@ test "PNG encoder writes a signature IHDR and IEND for a 2x1 RGB image" {
     rgb.push(0xFF)
     rgb.push(0)
     let png = png_encode_rgb(rgb, 2, 1)
-    assert png.len() > 24
+    assert png.len() > 45
     assert png[0] == 0x89
     assert png[1] == 0x50
     assert png[2] == 0x4E
@@ -34,6 +34,43 @@ test "PNG encoder writes a signature IHDR and IEND for a 2x1 RGB image" {
     assert png[13] == 0x48
     assert png[14] == 0x44
     assert png[15] == 0x52
+    assert png[19] == 2
+    assert png[23] == 1
+    assert png[24] == 8
+    assert png[25] == 2
+    let ihdr_crc = png[29].to_u32() << 24 | png[30].to_u32() << 16 | png[31].to_u32() << 8 | png[32].to_u32()
+    assert crc32_bytes(png.slice(12, 29)) == ihdr_crc
+    let n = png.len()
+    assert png[n - 8] == 0x49
+    assert png[n - 7] == 0x45
+    assert png[n - 6] == 0x4E
+    assert png[n - 5] == 0x44
+    assert png[n - 4] == 0xAE
+    assert png[n - 3] == 0x42
+    assert png[n - 2] == 0x60
+    assert png[n - 1] == 0x82
+    let idat_len = png[33].to_u64() << 24 | png[34].to_u64() << 16 | png[35].to_u64() << 8 | png[36].to_u64()
+    assert png[37] == 0x49
+    assert png[38] == 0x44
+    assert png[39] == 0x41
+    assert png[40] == 0x54
+    let idat = png.slice(41, 41 + idat_len)
+    let idat_crc = png[41 + idat_len].to_u32() << 24 | png[42 + idat_len].to_u32() << 16 | png[43 + idat_len].to_u32() << 8 | png[44 + idat_len].to_u32()
+    let crc_src = Vec.with_capacity<u8>(4 + idat_len)
+    crc_src.push(0x49)
+    crc_src.push(0x44)
+    crc_src.push(0x41)
+    crc_src.push(0x54)
+    for b in idat {
+        crc_src.push(b)
+    }
+    assert crc32_bytes(crc_src) == idat_crc
+    let raw = std.compress.deflate.inflate_zlib(idat.view_of(), std.compress.deflate.Options { max_out: 64 })?
+    assert raw.len() == 7
+    assert raw[0] == 0
+    assert raw[1] == 0xFF
+    assert raw[4] == 0
+    assert raw[5] == 0xFF
 }
 
 test "controls.json remaps keyboard and gamepad buttons" {
@@ -68,7 +105,7 @@ test "debugger peek and poke touch work RAM without a VDP side effect" {
 
 test "MCP tools/list names every genesis tool" {
     provide { std.sys.Host } {
-        let mut_session = mcp_session_new()
+        let mut_session = mcp_session_new([], [])
         let listed = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
         assert listed.contains("genesis_load")
         assert listed.contains("genesis_reset")
@@ -79,12 +116,15 @@ test "MCP tools/list names every genesis tool" {
         assert listed.contains("genesis_screenshot")
         assert listed.contains("genesis_audio_capture")
         assert listed.contains("genesis_state")
+        assert listed.contains("genesis_status")
+        assert listed.contains("genesis_debug_state")
+        assert listed.contains("genesis_rewind")
     }
 }
 
 test "MCP initialize reports the genesis server" {
     provide { std.sys.Host } {
-        let mut_session = mcp_session_new()
+        let mut_session = mcp_session_new([], [])
         let reply = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
         assert reply.contains("genesis")
         assert reply.contains("2024-11-05")
@@ -162,12 +202,15 @@ test "SDL3 presents a checkerboard, reads back the window, and keeps the audio q
 test "MCP load, step, screenshot, memory, input, audio, state, and reset drive a live machine" {
     provide { std.sys.Host } {
         let rom = phase6_rom()?
-        std.sys.Fs.write("/tmp/phase7-mcp.bin", rom)?
-        let mut_session = mcp_session_new()
+        let dir = std.r#test.TempDir.with_prefix("genesis-phase7-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let rom_path = std.path.join(dir.path(), "phase7-mcp.bin")
+        std.sys.Fs.write(rom_path, rom)?
+        let mut_session = mcp_session_new([], [])
         let missing = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_load\",\"arguments\":{\"path\":\"/no/such.rom\"}}}")
         assert missing.contains("isError\":true")
-        let loaded = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_load\",\"arguments\":{\"path\":\"/tmp/phase7-mcp.bin\",\"region\":\"ntsc-u\"}}}")
-        assert loaded.contains("loaded /tmp/phase7-mcp.bin")
+        let loaded = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_load\",\"arguments\":{\"path\":\"$rom_path\",\"region\":\"ntsc-u\"}}}")
+        assert loaded.contains("loaded $rom_path")
         let stepped = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_step\",\"arguments\":{\"frames\":2}}}")
         assert stepped.contains("frame=2")
         let shot = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_screenshot\",\"arguments\":{}}}")
@@ -185,7 +228,10 @@ test "MCP load, step, screenshot, memory, input, audio, state, and reset drive a
         assert saved.contains("isError\":false")
         let reset = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_reset\",\"arguments\":{}}}")
         assert reset.contains("reset")
+        let status_after_reset = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_status\",\"arguments\":{}}}")
+        assert status_after_reset.contains("loaded=true")
+        assert status_after_reset.contains("frame=0")
         let after = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_step\",\"arguments\":{\"frames\":1}}}")
-        assert after.contains("frame=")
+        assert after.contains("frame=1")
     }
 }

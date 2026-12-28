@@ -225,6 +225,84 @@ test "save-state continuation matches an uninterrupted run of frames and audio" 
     assert pcm_eq(uninterrupted.pcm, resumed.pcm)
 }
 
+priv fn phase6_counting_rom() -> Vec<u8> fails { std.NotFound } {
+    let rom = synthetic_rom_sized(0x400)?
+    let _ssp = write_u32_be(mut rom, 0, 0x00FFFE00)?
+    let _pc = write_u32_be(mut rom, 4, 0x00000200)?
+    let _a = write_u16_be(mut rom, 0x200, 0x41F9)?
+    let _b = write_u16_be(mut rom, 0x202, 0x00FF)?
+    let _c = write_u16_be(mut rom, 0x204, 0x0000)?
+    let _d = write_u16_be(mut rom, 0x206, 0x1010)?
+    let _e = write_u16_be(mut rom, 0x208, 0x5240)?
+    let _f = write_u16_be(mut rom, 0x20A, 0x1080)?
+    let _g = write_u16_be(mut rom, 0x20C, 0x60F8)?
+    rom
+}
+
+test "save state rejects flipped bytes, truncation, and same-size foreign ROMs" {
+    let rom = phase6_rom()?
+    let mut_opts = headless_opts_default()
+    mut_opts.save = true
+    mut_opts.save_at = 2
+    let saved = genesis_run_headless_opts(cartridge_from_rom(rom.clone())?, RegionSelect.NtscU, 2, 2, mut_opts)?
+    let mut_flipped = saved.state.clone()
+    let orig: u8 = mut_flipped[100]
+    let _r = std.Vec.replace(mut mut_flipped, 100, orig ^ 0xFF)?
+    let mut_bus = bus_genesis(cartridge_from_rom(rom.clone())?, false, false, -1)
+    let flipped_result = try {
+        let _loaded = state_load(move mut_flipped, move mut_bus)?
+        false
+    } catch {
+        StateError.Corrupt => true,
+        StateError.Truncated => false,
+        StateError.BadMagic => false,
+        StateError.UnknownVersion => false,
+        StateError.RomMismatch => false,
+    }
+    assert flipped_result
+    let short = saved.state.slice(0, 8)
+    let mut_bus2 = bus_genesis(cartridge_from_rom(rom.clone())?, false, false, -1)
+    let short_result = try {
+        let _loaded = state_load(move short, move mut_bus2)?
+        false
+    } catch {
+        StateError.Truncated => true,
+        StateError.BadMagic => false,
+        StateError.UnknownVersion => false,
+        StateError.RomMismatch => false,
+        StateError.Corrupt => false,
+    }
+    assert short_result
+    let mut_foreign = rom.clone()
+    let _fx = write_u16_be(mut mut_foreign, 0x180, 0x4242)?
+    let mut_bus3 = bus_genesis(cartridge_from_rom(mut_foreign)?, false, false, -1)
+    let foreign_result = try {
+        let _loaded = state_load(move saved.state.clone(), move mut_bus3)?
+        false
+    } catch {
+        StateError.RomMismatch => true,
+        StateError.Truncated => false,
+        StateError.BadMagic => false,
+        StateError.UnknownVersion => false,
+        StateError.Corrupt => false,
+    }
+    assert foreign_result
+}
+
+test "save-state continuation preserves WRAM mutated after boot" {
+    let rom = phase6_counting_rom()?
+    let uninterrupted = genesis_run_headless(cartridge_from_rom(rom.clone())?, RegionSelect.NtscU, 6, 6)?
+    assert uninterrupted.wram[0] != 0
+    let mut_save = headless_opts_default()
+    mut_save.save = true
+    mut_save.save_at = 3
+    let saved = genesis_run_headless_opts(cartridge_from_rom(rom.clone())?, RegionSelect.NtscU, 3, 3, mut_save)?
+    let mut_load = headless_opts_default()
+    mut_load.load_bytes = saved.state
+    let resumed = genesis_run_headless_opts(cartridge_from_rom(rom)?, RegionSelect.NtscU, 6, 6, mut_load)?
+    assert bytes_eq(uninterrupted.wram, resumed.wram)
+}
+
 test "rewind restores an earlier frame and stays inside the configured bound" {
     let rom = phase6_rom()?
     let at_four = genesis_run_headless(cartridge_from_rom(rom.clone())?, RegionSelect.NtscU, 4, 4)?

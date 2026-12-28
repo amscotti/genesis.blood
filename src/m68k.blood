@@ -722,6 +722,7 @@ priv fn m68k_reset(mut cpu: M68k, mut bus: M68kBus) -> u32 {
     cpu.nmi_edge = false
     m68k_set_sr(mut cpu, (cpu.sr | SR_S | SR_IPL) & ~SR_T)
     cpu.cycles += 14
+    let mut_reset_pc = 0u32
     let reset_ok = try {
         let ssp_hi = m68k_read_program_word(mut cpu, mut bus, 0)?
         let ssp_lo = m68k_read_program_word(mut cpu, mut bus, 2)?
@@ -729,11 +730,20 @@ priv fn m68k_reset(mut cpu: M68k, mut bus: M68kBus) -> u32 {
         let pc_hi = m68k_read_program_word(mut cpu, mut bus, 4)?
         let pc_lo = m68k_read_program_word(mut cpu, mut bus, 6)?
         let pc = (pc_hi.to_u32() << 16) | pc_lo.to_u32()
+        mut_reset_pc = pc
         cpu.fault_pc = pc
         m68k_jump_idle(mut cpu, mut bus, pc)?
         true
     } catch {
-        GroupZero { .. } => false,
+        GroupZero { .. } => {
+            if (mut_reset_pc & 1) != 0 {
+                cpu.fault_pc = mut_reset_pc
+                m68k_group_zero(mut cpu, mut bus, GroupZero { vector: VEC_ADDR, address: mut_reset_pc, write: false, program: true })
+                !(cpu.halted)
+            } else {
+                false
+            }
+        },
     }
     if !(reset_ok) {
         cpu.halted = true

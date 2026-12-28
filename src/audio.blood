@@ -46,11 +46,16 @@ priv fn audio_reset(mut audio: AudioChip) {
 }
 
 priv fn audio_highpass(sum: i32, sample: i32, prev: i32) -> (i32, i32) {
-    let mut_sum = sum
-    let out = mut_sum >> 15
-    mut_sum = mut_sum + ((sample - prev) << 15)
-    mut_sum = mut_sum - (out << 6)
-    (out, mut_sum)
+    let out = sum >> 15
+    let wide = sum.to_i64() + (((sample.to_i64() - prev.to_i64()) << 15) - (out.to_i64() << 6))
+    let clamped = if wide > 2147483647 {
+        2147483647i32
+    } else if wide < -2147483648 {
+        -2147483648i32
+    } else {
+        wide.to_i32()
+    }
+    (out, clamped)
 }
 
 priv fn audio_clip16(v: i32) -> i16 {
@@ -97,7 +102,7 @@ priv fn audio_emit_until(mut audio: AudioChip, pal: bool, until: u32, prev_l: i3
 
 priv fn audio_run_until(mut audio: AudioChip, cycles: u32, mut ym: Ym2612, mut psg: Psg) {
     if cycles <= audio.fm_cycles_count {
-        psg_run_until(mut psg, cycles)
+        let _avg = psg_run_until(mut psg, cycles)
         return
     }
     loop {
@@ -106,8 +111,9 @@ priv fn audio_run_until(mut audio: AudioChip, cycles: u32, mut ym: Ym2612, mut p
         }
         let sample = ym2612_sample(mut ym)
         let t = audio.fm_cycles_count
-        psg_run_until(mut psg, t)
-        let psg_lr = psg_level(psg)
+        let step_end = if t + FM_CYCLES_RATIO < cycles { t + FM_CYCLES_RATIO } else { cycles }
+        let _avg = psg_run_until(mut psg, step_end)
+        let psg_lr = psg_take_average(mut psg)
         let cur_l = sample.left + psg_lr.0
         let cur_r = sample.right + psg_lr.1
         let until = t + FM_CYCLES_RATIO
@@ -117,7 +123,7 @@ priv fn audio_run_until(mut audio: AudioChip, cycles: u32, mut ym: Ym2612, mut p
         audio.fm_cycles_count = audio.fm_cycles_count + FM_CYCLES_RATIO
         ym_timer_b(mut ym, 1)
     }
-    psg_run_until(mut psg, cycles)
+    let _avg = psg_run_until(mut psg, cycles)
 }
 
 priv fn audio_end_frame(mut audio: AudioChip, cycles: u32, mut ym: Ym2612, mut psg: Psg) {
@@ -137,15 +143,11 @@ priv fn audio_end_frame(mut audio: AudioChip, cycles: u32, mut ym: Ym2612, mut p
 }
 
 priv fn wav_u16(mut out: Vec<u8>, value: u16) {
-    out.push((value & 0xFF).to_u8())
-    out.push((value >> 8).to_u8())
+    put_u16_le(mut out, value)
 }
 
 priv fn wav_u32(mut out: Vec<u8>, value: u32) {
-    out.push((value & 0xFF).to_u8())
-    out.push(((value >> 8) & 0xFF).to_u8())
-    out.push(((value >> 16) & 0xFF).to_u8())
-    out.push(((value >> 24) & 0xFF).to_u8())
+    put_u32_le(mut out, value)
 }
 
 priv fn audio_wav_bytes(pcm: Vec<i16>) -> Vec<u8> {

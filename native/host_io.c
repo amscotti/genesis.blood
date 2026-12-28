@@ -46,6 +46,14 @@ void blood_host_sleep_ns(uint64_t ns) {
     }
 }
 
+uint64_t blood_host_now_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
 uint64_t blood_host_rss_kb(void) {
     FILE *f = fopen("/proc/self/statm", "r");
     if (f == NULL) {

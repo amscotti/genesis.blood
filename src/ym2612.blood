@@ -597,7 +597,7 @@ priv fn ym_update_ssg(mut ym: Ym2612) {
 }
 
 priv fn ym_dt_of(ym: Ym2612, dt: u8, kc: u8) -> i32 {
-    ym.dt_tab[(dt.to_u64() * 32) + kc.to_u64()]
+    ym.dt_tab[(dt.to_u64() * 32) + (kc & 31).to_u64()]
 }
 
 priv fn ym_update_phase_lfo_slot(mut ym: Ym2612, s: u64, pm: u32, kc: u8, fc_in: u32) {
@@ -673,7 +673,7 @@ priv fn ym_op_calc(phase: u32, env: u32, pm: u32, opmask: u32) -> i32 {
 }
 
 priv fn ym_op_calc1(phase: u32, env: u32, pm: u32, opmask: u32) -> i32 {
-    let p = (env << 3) + YM_SIN_TAB[(((phase >> YM_SIN_BITS) + pm) & YM_SIN_MASK).to_u64()]
+    let p = (env << 3) + YM_SIN_TAB[(((phase >> YM_SIN_BITS) + (pm & YM_SIN_MASK)) & YM_SIN_MASK).to_u64()]
     if p >= YM_TL_TAB_LEN {
         0
     } else {

@@ -71,6 +71,7 @@ priv struct Z80 {
     data: u8
     tstates: u64
     suite: bool
+    prefix_depth: u32
 }
 
 /// Host bus for the Z80. Suite mode is 64 KiB of RAM with logged T-states.
@@ -95,6 +96,7 @@ priv struct Z80Bus {
     genesis_ym: Ym2612
     genesis_psg: Psg
     genesis_audio: AudioChip
+    genesis_vdp: Vdp
 }
 
 priv fn z80_new() -> Z80 {
@@ -132,6 +134,7 @@ priv fn z80_new() -> Z80 {
         data: 0
         tstates: 0
         suite: false
+        prefix_depth: 0
     }
 }
 
@@ -157,6 +160,7 @@ priv fn z80_bus_suite(logging: bool) -> Z80Bus {
         genesis_ym: ym2612_new()
         genesis_psg: psg_new()
         genesis_audio: audio_new()
+        genesis_vdp: vdp_new(false)
     }
 }
 

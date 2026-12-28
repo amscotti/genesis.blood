@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# genesis.blood workflow driver. Blood 0.0.23 has no separate formatter;
+# genesis.blood workflow driver. Blood 0.0.25 has no separate formatter;
 # `format` runs `blood lint --fix`.
 set -euo pipefail
 
@@ -7,13 +7,15 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "${ROOT}"
 
 BLOOD_BIN=""
+# Single source of truth for the pinned toolchain: package.blood.
+BLOOD_PINNED="${BLOOD_PINNED:-$(awk -F'"' '/toolchain:/ { print $2; exit }' "${ROOT}/package.blood")}"
 
 blood_version_ok() {
   local bin="$1"
   [[ -x "${bin}" ]] || return 1
   local ver
   ver="$("${bin}" version 2>/dev/null || true)"
-  [[ "${ver}" == blood\ 0.0.23* ]]
+  [[ "${ver}" == blood\ ${BLOOD_PINNED}* ]]
 }
 
 ensure_blood() {
@@ -25,17 +27,28 @@ ensure_blood() {
     BLOOD_BIN="$(command -v blood)"
     return
   fi
-  local prefix="${BLOOD_INSTALL_DIR:-${HOME}/.local/share/blood/0.0.23}"
+  local prefix="${BLOOD_INSTALL_DIR:-${HOME}/.local/share/blood/${BLOOD_PINNED}}"
   if blood_version_ok "${prefix}/blood"; then
     BLOOD_BIN="${prefix}/blood"
     return
   fi
-  echo "dev: installing Blood 0.0.23" >&2
+  echo "dev: installing Blood ${BLOOD_PINNED}" >&2
   BLOOD_BIN="$("${ROOT}/tools/install-blood.sh")"
 }
 
+copy_sdl_lib() {
+  case "$(uname -s)" in
+    Darwin)
+      cp -a "${ROOT}/third_party/sdl3/lib/libSDL3"*.dylib "${ROOT}/build/"
+      ;;
+    *)
+      cp -a "${ROOT}/third_party/sdl3/lib/libSDL3.so"* "${ROOT}/build/"
+      ;;
+  esac
+}
+
 ensure_sdl() {
-  if [[ -f "${ROOT}/third_party/sdl3/include/SDL3/SDL.h" ]] && { [[ -f "${ROOT}/third_party/sdl3/lib/libSDL3.so" ]] || [[ -f "${ROOT}/third_party/sdl3/lib/libSDL3.a" ]]; }; then
+  if [[ -f "${ROOT}/third_party/sdl3/include/SDL3/SDL.h" ]] && { [[ -f "${ROOT}/third_party/sdl3/lib/libSDL3.so" || -f "${ROOT}/third_party/sdl3/lib/libSDL3.dylib" || -f "${ROOT}/third_party/sdl3/lib/libSDL3.a" ]]; }; then
     if [[ -f "${ROOT}/third_party/sdl3/VERSION" ]] && [[ "$(cat "${ROOT}/third_party/sdl3/VERSION")" == "3.4.22" ]]; then
       :
     else
@@ -86,18 +99,92 @@ case "${cmd}" in
   build)
     mkdir -p "${ROOT}/build"
     blood_cmd build genesis.main -o "${ROOT}/build/genesis" "$@"
-    cp -a "${ROOT}/third_party/sdl3/lib/libSDL3.so"* "${ROOT}/build/"
+    copy_sdl_lib
     ;;
   test)
     ensure_display
     blood_cmd test "$@"
+    if [[ $# -eq 0 ]]; then
+      mkdir -p "${ROOT}/build"
+      blood_cmd build genesis.main -o "${ROOT}/build/genesis"
+      copy_sdl_lib
+      bash "${ROOT}/tests/invalid_input.sh"
+      bash "${ROOT}/tests/ship.sh"
+    fi
     ;;
   lint)
     blood_cmd lint "$@"
+    # Architecture boundary gate: host access only in the host layer files.
+    for f in "${ROOT}"/src/*.blood; do
+      case "${f}" in
+        *main.blood|*desktop.blood|*mcp.blood|*host.blood|*save.blood|*settings.blood|*controls.blood|*hostpaths.blood|*_tests.blood) ;;
+        *)
+          if grep -qE 'std\.sys\.(Fs|Stdio|Env)|HostSdl|HostIo|extern service' "${f}"; then
+            echo "lint: host access outside the host layer: ${f}" >&2
+            exit 1
+          fi
+          ;;
+      esac
+    done
     ;;
   format)
     blood_cmd lint --fix "$@"
     blood_cmd lint
+    ;;
+  bench)
+    mkdir -p "${ROOT}/build"
+    blood_cmd build genesis.main -o "${ROOT}/build/genesis"
+    copy_sdl_lib
+    bench_frames="${1:-10000}"
+    case "${bench_frames}" in
+      ''|*[!0-9]*) echo "bench: frames must be a positive integer" >&2; exit 2 ;;
+    esac
+    if [[ "${bench_frames}" -eq 0 ]]; then
+      echo "bench: frames must be a positive integer" >&2
+      exit 2
+    fi
+    bench_dir="$(mktemp -d)"
+    trap 'rm -rf "${bench_dir}"' EXIT
+    python3 - "${bench_dir}/bench.md" <<'PY'
+import pathlib, struct, sys
+data = bytearray(0x400)
+def put(at, blob): data[at:at+len(blob)] = blob
+def p32(at, v): put(at, struct.pack('>I', v))
+def p16(at, v): put(at, struct.pack('>H', v))
+p32(0, 0x00FFFE00); p32(4, 0x200)
+put(0x100, b"SEGA MEGA DRIVE ")
+put(0x120, b"GENESIS BLOOD BENCH".ljust(48, b' '))
+put(0x150, b"GENESIS BLOOD BENCH".ljust(48, b' '))
+p16(398, 0x1234)
+p32(420, 0x3FF); p32(424, 0x00FF0000); p32(428, 0x00FFFFFF)
+put(496, b"JUE".ljust(16, b'\0'))
+put(0x200, b'\x60\xfe')
+pathlib.Path(sys.argv[1]).write_bytes(bytes(data))
+PY
+    bench_start="$(python3 -c 'import time; print(time.time())')"
+    bench_out="$("${ROOT}/build/genesis" --headless --frames "${bench_frames}" --checkpoint "${bench_frames}" --rgb "${bench_dir}/a.rgb" "${bench_dir}/bench.md")"
+    bench_end="$(python3 -c 'import time; print(time.time())')"
+    "${ROOT}/build/genesis" --headless --frames "${bench_frames}" --checkpoint "${bench_frames}" --rgb "${bench_dir}/b.rgb" "${bench_dir}/bench.md" >/dev/null
+    python3 - "${bench_frames}" "${bench_start}" "${bench_end}" <<PY
+import sys
+frames = int(sys.argv[1]); elapsed = float(sys.argv[3]) - float(sys.argv[2])
+print(f"bench: {frames} frames in {elapsed:.2f}s = {frames / elapsed:.0f} fps")
+PY
+    echo "${bench_out}" | grep -E '^(frame_crc32|wram_crc32)='
+    if cmp -s "${bench_dir}/a.rgb" "${bench_dir}/b.rgb"; then
+      echo "bench: deterministic (identical framebuffers)"
+    else
+      echo "bench: NONDETERMINISTIC framebuffer" >&2
+      rm -rf "${bench_dir}"
+      exit 1
+    fi
+    rm -rf "${bench_dir}"
+    ;;
+  package)
+    mkdir -p "${ROOT}/build"
+    blood_cmd build genesis.main -o "${ROOT}/build/genesis"
+    copy_sdl_lib
+    bash "${ROOT}/tools/package-release.sh" "$@"
     ;;
   oracle)
     bash "${ROOT}/conformance/oracle/build.sh"
@@ -108,7 +195,7 @@ case "${cmd}" in
     python3 "${ROOT}/conformance/runner/fetch.py"
     mkdir -p "${ROOT}/build"
     blood_cmd build genesis.main -o "${ROOT}/build/genesis"
-    cp -a "${ROOT}/third_party/sdl3/lib/libSDL3.so"* "${ROOT}/build/"
+    copy_sdl_lib
     python3 "${ROOT}/conformance/runner/conform.py" "$@"
     ;;
   screenshots)
@@ -116,7 +203,7 @@ case "${cmd}" in
     python3 "${ROOT}/conformance/runner/fetch.py"
     mkdir -p "${ROOT}/build"
     blood_cmd build genesis.main -o "${ROOT}/build/genesis"
-    cp -a "${ROOT}/third_party/sdl3/lib/libSDL3.so"* "${ROOT}/build/"
+    copy_sdl_lib
     python3 "${ROOT}/conformance/runner/screenshots.py" "$@"
     ;;
   ""|-h|--help)
@@ -124,9 +211,11 @@ case "${cmd}" in
 usage: ./dev <command>
   check        blood check
   build        build the genesis binary
-  test         blood test
+  test         blood test (+ CLI/MCP integration suites when no filter given)
   lint         blood lint
   format       blood lint --fix, then blood lint
+  bench        headless speed + determinism over a synthetic ROM (default 10000 frames)
+  package      build a release archive with bundled SDL3 (tools/package-release.sh)
   oracle       build the pinned Genesis Plus GX oracle and fetch suites
   conform      run the conformance scoreboard
   screenshots  write 3x-upscaled side-by-side comparison PNGs
@@ -134,6 +223,6 @@ EOF
     ;;
   *)
     echo "dev: unknown command '${cmd}'" >&2
-    exit 1
+    exit 2
     ;;
 esac

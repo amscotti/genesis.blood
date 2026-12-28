@@ -110,44 +110,107 @@ test "rejects unsupported 32X Pico and SVP cartridges" {
     write_bytes(mut cart32, HEADER_OFFSET, pad_field("SEGA 32X", 16))?
     let bad32 = try {
         cartridge_from_rom(move cart32)?
-        true
+        0u32
     } catch {
-        CartridgeError.TooSmall => false,
-        CartridgeError.TooLarge => false,
-        CartridgeError.OddSize => false,
-        CartridgeError.BadHeader => false,
-        CartridgeError.UnsupportedHardware => false,
-        CartridgeError.InterleavedSmd => false,
+        CartridgeError.TooSmall => 0u32,
+        CartridgeError.TooLarge => 0u32,
+        CartridgeError.OddSize => 0u32,
+        CartridgeError.BadHeader => 0u32,
+        CartridgeError.UnsupportedHardware => 1u32,
+        CartridgeError.InterleavedSmd => 0u32,
+        CartridgeError.BadSavSize => 0u32,
     }
-    assert bad32 == false
+    assert bad32 == 1
 
     let pico = synthetic_rom()?
     write_bytes(mut pico, HEADER_OFFSET, pad_field("SEGA PICO", 16))?
     let bad_pico = try {
         cartridge_from_rom(move pico)?
-        true
+        0u32
     } catch {
-        CartridgeError.UnsupportedHardware => false,
-        CartridgeError.TooSmall => false,
-        CartridgeError.TooLarge => false,
-        CartridgeError.OddSize => false,
-        CartridgeError.BadHeader => false,
-        CartridgeError.InterleavedSmd => false,
+        CartridgeError.UnsupportedHardware => 1u32,
+        CartridgeError.TooSmall => 0u32,
+        CartridgeError.TooLarge => 0u32,
+        CartridgeError.OddSize => 0u32,
+        CartridgeError.BadHeader => 0u32,
+        CartridgeError.InterleavedSmd => 0u32,
+        CartridgeError.BadSavSize => 0u32,
     }
-    assert bad_pico == false
+    assert bad_pico == 1
 
     let svp = synthetic_rom()?
     write_bytes(mut svp, 288, pad_field("VIRTUA RACING", 48))?
     let bad_svp = try {
         cartridge_from_rom(move svp)?
-        true
+        0u32
     } catch {
-        CartridgeError.UnsupportedHardware => false,
-        CartridgeError.TooSmall => false,
-        CartridgeError.TooLarge => false,
-        CartridgeError.OddSize => false,
-        CartridgeError.BadHeader => false,
-        CartridgeError.InterleavedSmd => false,
+        CartridgeError.UnsupportedHardware => 1u32,
+        CartridgeError.TooSmall => 0u32,
+        CartridgeError.TooLarge => 0u32,
+        CartridgeError.OddSize => 0u32,
+        CartridgeError.BadHeader => 0u32,
+        CartridgeError.InterleavedSmd => 0u32,
+        CartridgeError.BadSavSize => 0u32,
     }
-    assert bad_svp == false
+    assert bad_svp == 1
+}
+
+test "reversed ROM and SRAM header bounds fail loudly" {
+    let rom_rev = synthetic_rom_sized(1024)?
+    let _a = write_u32_be(mut rom_rev, 416, 0x100)?
+    let _b = write_u32_be(mut rom_rev, 420, 0x10)?
+    let code_rev = try {
+        let _cart = cartridge_from_rom(rom_rev)?
+        0u32
+    } catch {
+        CartridgeError.BadHeader => 1u32,
+        CartridgeError.TooSmall => 0u32,
+        CartridgeError.TooLarge => 0u32,
+        CartridgeError.OddSize => 0u32,
+        CartridgeError.UnsupportedHardware => 0u32,
+        CartridgeError.InterleavedSmd => 0u32,
+        CartridgeError.BadSavSize => 0u32,
+    }
+    assert code_rev == 1
+    let rom_sram_rev = synthetic_rom_sized(0x200000)?
+    write_sram_header(mut rom_sram_rev, 0xF8, 0x20, 0x2000FF, 0x200001)?
+    let code_sram_rev = try {
+        let _cart = cartridge_from_rom(rom_sram_rev)?
+        0u32
+    } catch {
+        CartridgeError.BadHeader => 1u32,
+        CartridgeError.TooSmall => 0u32,
+        CartridgeError.TooLarge => 0u32,
+        CartridgeError.OddSize => 0u32,
+        CartridgeError.UnsupportedHardware => 0u32,
+        CartridgeError.InterleavedSmd => 0u32,
+        CartridgeError.BadSavSize => 0u32,
+    }
+    assert code_sram_rev == 1
+    let rom_eeprom_rev = synthetic_rom_sized(0x200000)?
+    write_sram_header(mut rom_eeprom_rev, 0xE8, 0x40, 0x2000FF, 0x200001)?
+    let cart_eeprom_rev = cartridge_from_rom(rom_eeprom_rev)?
+    assert cart_eeprom_rev.eeprom is Option.Some(_)
+}
+
+test "power cycle preserves EEPROM contents but resets protocol and runtime state" {
+    let rom = synthetic_rom_sized(0x200000)?
+    write_sram_header(mut rom, 0xE8, 0x40, 0x200001, 0x200001)?
+    let mut_cart = cartridge_from_rom(move rom)?
+    let control = 5u8 << 1
+    cart_eeprom_start(mut mut_cart)
+    assert cart_eeprom_write_byte(mut mut_cart, control)
+    assert cart_eeprom_write_byte(mut mut_cart, 0x5A)
+    cart_eeprom_stop(mut mut_cart)
+    mut_cart.banks[0] = 9
+    mut_cart.sram_locked = true
+    mut_cart.sram_dirty = true
+    cart_power_cycle(mut mut_cart)
+    assert mut_cart.banks[0] == 0
+    assert !(mut_cart.sram_locked)
+    assert !(mut_cart.sram_dirty)
+    cart_eeprom_start(mut mut_cart)
+    assert cart_eeprom_write_byte(mut mut_cart, control | 1)
+    assert cart_eeprom_read_byte(mut mut_cart, false) == 0x5A
+    cart_eeprom_stop(mut mut_cart)
 }

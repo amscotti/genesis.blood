@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import binascii
 import struct
 import zlib
 from pathlib import Path
@@ -116,6 +117,9 @@ def read_png_rgb(path: Path) -> tuple[int, int, bytes]:
         length = struct.unpack(">I", data[pos : pos + 4])[0]
         tag = data[pos + 4 : pos + 8]
         chunk = data[pos + 8 : pos + 8 + length]
+        stored_crc = struct.unpack(">I", data[pos + 8 + length : pos + 12 + length])[0]
+        if binascii.crc32(tag + chunk) & 0xFFFFFFFF != stored_crc:
+            raise ValueError(f"PNG chunk {tag!r} CRC mismatch")
         pos += 12 + length
         if tag == b"IHDR":
             width, height, bit_depth, color, *_ = struct.unpack(">IIBBBBB", chunk)

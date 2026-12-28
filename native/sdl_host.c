@@ -15,7 +15,8 @@ enum {
     BLOOD_EV_RESIZE = 5,
     BLOOD_EV_PAD_DOWN = 6,
     BLOOD_EV_PAD_UP = 7,
-    BLOOD_EV_DIALOG = 8
+    BLOOD_EV_DIALOG = 8,
+    BLOOD_EV_FOCUS_LOST = 9
 };
 
 enum {
@@ -44,6 +45,21 @@ static int g_window_rgb_n = 0;
 static char g_drop_path[4096];
 static char g_dialog_path[4096];
 static int g_dialog_ready = 0;
+static int g_dialog_busy = 0;
+static SDL_Mutex *g_dialog_mutex = NULL;
+static int g_want_readback = 1;
+
+static void dialog_lock(void) {
+    if (g_dialog_mutex != NULL) {
+        SDL_LockMutex(g_dialog_mutex);
+    }
+}
+
+static void dialog_unlock(void) {
+    if (g_dialog_mutex != NULL) {
+        SDL_UnlockMutex(g_dialog_mutex);
+    }
+}
 static int g_audio_limit = 44100 * 2 * 2 / 4; /* 250 ms of stereo s16 */
 static char g_error[256];
 
@@ -98,8 +114,27 @@ static void open_pads(void) {
     SDL_free(ids);
 }
 
+void blood_sdl_set_readback(int32_t on) {
+    g_want_readback = on != 0;
+    if (!g_want_readback) {
+        free(g_present_rgb);
+        g_present_rgb = NULL;
+        g_present_w = 0;
+        g_present_h = 0;
+        free(g_window_rgb);
+        g_window_rgb = NULL;
+        g_window_rgb_w = 0;
+        g_window_rgb_h = 0;
+        g_window_rgb_n = 0;
+    }
+}
+
 int32_t blood_sdl_init(void) {
     g_error[0] = 0;
+    SDL_SetAppMetadata("genesis.blood", "0.0.0", "com.genesis.blood");
+    if (g_dialog_mutex == NULL) {
+        g_dialog_mutex = SDL_CreateMutex();
+    }
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) {
         set_error(SDL_GetError());
         return -1;
@@ -163,6 +198,25 @@ int32_t blood_sdl_open(int32_t width, int32_t height, const uint8_t *title, size
     if (height < 120) {
         height = 480;
     }
+    if (g_window != NULL) {
+        if (g_texture != NULL) {
+            SDL_DestroyTexture(g_texture);
+            g_texture = NULL;
+            g_tex_w = 0;
+            g_tex_h = 0;
+        }
+        if (g_renderer != NULL) {
+            SDL_DestroyRenderer(g_renderer);
+            g_renderer = NULL;
+        }
+        SDL_DestroyWindow(g_window);
+        g_window = NULL;
+        g_fullscreen = 0;
+    }
+    if (g_audio != NULL) {
+        SDL_DestroyAudioStream(g_audio);
+        g_audio = NULL;
+    }
     g_window = SDL_CreateWindow(name, width, height, SDL_WINDOW_RESIZABLE);
     if (g_window == NULL) {
         set_error(SDL_GetError());
@@ -174,6 +228,8 @@ int32_t blood_sdl_open(int32_t width, int32_t height, const uint8_t *title, size
     }
     if (g_renderer == NULL) {
         set_error(SDL_GetError());
+        SDL_DestroyWindow(g_window);
+        g_window = NULL;
         return -1;
     }
     SDL_SetRenderDrawColor(g_renderer, 0, 0, 0, 255);
@@ -200,6 +256,7 @@ int32_t blood_sdl_set_fullscreen(int32_t on) {
     }
     if (!SDL_SyncWindow(g_window)) {
         set_error(SDL_GetError());
+        g_fullscreen = (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN) != 0;
         return -1;
     }
     g_fullscreen = on != 0;
@@ -301,7 +358,7 @@ int32_t blood_sdl_present(const uint8_t *rgb, size_t nbytes, int32_t width, int3
     SDL_SetRenderDrawColor(g_renderer, 0, 0, 0, 255);
     SDL_RenderClear(g_renderer);
     SDL_RenderTexture(g_renderer, g_texture, NULL, &dst);
-    {
+    if (g_want_readback) {
         SDL_Surface *surf = SDL_RenderReadPixels(g_renderer, NULL);
         if (surf == NULL) {
             set_error(SDL_GetError());
@@ -513,6 +570,14 @@ int32_t blood_sdl_poll(void) {
         case SDL_EVENT_WINDOW_RESIZED:
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
             return BLOOD_EV_RESIZE;
+        case SDL_EVENT_WINDOW_FOCUS_LOST:
+            return BLOOD_EV_FOCUS_LOST;
+        case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+            g_fullscreen = 1;
+            continue;
+        case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+            g_fullscreen = 0;
+            continue;
         case SDL_EVENT_GAMEPAD_ADDED:
         case SDL_EVENT_GAMEPAD_REMOVED:
             open_pads();
@@ -534,8 +599,13 @@ int32_t blood_sdl_poll(void) {
             break;
         }
     }
-    if (g_dialog_ready) {
+    dialog_lock();
+    int ready = g_dialog_ready;
+    if (ready) {
         g_dialog_ready = 0;
+    }
+    dialog_unlock();
+    if (ready) {
         return BLOOD_EV_DIALOG;
     }
     return BLOOD_EV_NONE;
@@ -555,8 +625,10 @@ int32_t blood_sdl_copy_drop(uint8_t *out, size_t cap) {
 }
 
 int32_t blood_sdl_copy_dialog(uint8_t *out, size_t cap) {
+    dialog_lock();
     size_t n = strlen(g_dialog_path);
     if (cap == 0) {
+        dialog_unlock();
         return (int32_t)n;
     }
     if (n >= cap) {
@@ -564,17 +636,21 @@ int32_t blood_sdl_copy_dialog(uint8_t *out, size_t cap) {
     }
     memcpy(out, g_dialog_path, n);
     out[n] = 0;
+    dialog_unlock();
     return (int32_t)n;
 }
 
 static void SDLCALL dialog_cb(void *userdata, const char *const *filelist, int filter) {
     (void)userdata;
     (void)filter;
+    dialog_lock();
     g_dialog_path[0] = 0;
     if (filelist != NULL && filelist[0] != NULL) {
         snprintf(g_dialog_path, sizeof(g_dialog_path), "%s", filelist[0]);
     }
     g_dialog_ready = 1;
+    g_dialog_busy = 0;
+    dialog_unlock();
 }
 
 int32_t blood_sdl_open_dialog(void) {
@@ -582,8 +658,15 @@ int32_t blood_sdl_open_dialog(void) {
         {"Mega Drive ROMs", "md;bin;gen;zip"},
         {"All files", "*"},
     };
+    dialog_lock();
+    if (g_dialog_busy) {
+        dialog_unlock();
+        return -1;
+    }
+    g_dialog_busy = 1;
     g_dialog_ready = 0;
     g_dialog_path[0] = 0;
+    dialog_unlock();
     SDL_ShowOpenFileDialog(dialog_cb, NULL, g_window, filters, 2, NULL, false);
     return 0;
 }

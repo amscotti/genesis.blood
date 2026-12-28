@@ -106,6 +106,9 @@ def mcp_capture_rgb(case: dict) -> tuple[int, int, bytes, Path]:
             "genesis_screenshot",
             "genesis_audio_capture",
             "genesis_state",
+            "genesis_status",
+            "genesis_debug_state",
+            "genesis_rewind",
         }
         missing = required - names
         if missing:

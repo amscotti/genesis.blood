@@ -1,0 +1,60 @@
+namespace genesis
+
+/// Shared std.json.Cursor fallbacks. Centralized so a Cursor API change in a
+/// future Blood release touches exactly one file (controls/settings/MCP all
+/// funnel through these).
+priv fn json_str_or(cur: std.json.Cursor, key: str, fallback: str) -> str {
+    try {
+        cur.str_or(key, fallback)?
+    } catch {
+        std.json.Bad { .. } => fallback,
+    }
+}
+
+priv fn json_u64_or(cur: std.json.Cursor, key: str, fallback: u64) -> u64 {
+    try {
+        cur.u64_or(key, fallback)?
+    } catch {
+        std.json.Bad { .. } => fallback,
+    }
+}
+
+priv fn arg_str(args: std.json.Cursor, key: str, fallback: str) -> str {
+    json_str_or(args, key, fallback)
+}
+
+/// Returns (present, value): present with no value means the argument was
+/// supplied but is not an unsigned integer.
+priv fn arg_u64_state(args: std.json.Cursor, key: str) -> (bool, Option<u64>) {
+    let found: Option<std.json.Cursor> = try {
+        args.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+    if found is Option.Some(cur) {
+        let value: Option<u64> = try {
+            Option.Some(cur.as_u64()?)
+        } catch {
+            std.json.Bad { .. } => Option.None,
+        }
+        return (true, value)
+    }
+    (false, Option.None)
+}
+
+priv fn json_field_or_self(cur: std.json.Cursor, key: str) -> std.json.Cursor {
+    try {
+        cur.field(key)?
+    } catch {
+        std.json.Bad { .. } => cur,
+    }
+}
+
+priv fn json_valid(text: str) -> bool {
+    try {
+        let _value = std.json.decode<std.json.Value>(text)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}

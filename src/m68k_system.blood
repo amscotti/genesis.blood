@@ -23,6 +23,7 @@ priv fn m68k_op_line_f(mut cpu: M68k, mut bus: M68kBus, _opcode: u16) -> () fail
 
 priv fn m68k_op_trap(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
     m68k_exception(mut cpu, mut bus, VEC_TRAP0 + (opcode & 0xF).to_u8(), u32_sub(cpu.pc, 2), 4, Option.None, true)?
+    cpu.untraced = true
 }
 
 priv fn m68k_op_trapv(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
@@ -34,6 +35,7 @@ priv fn m68k_op_trapv(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails 
     m68k_prefetch(mut cpu, mut bus)?
     cpu.opcode = opcode
     m68k_exception(mut cpu, mut bus, VEC_TRAPV, u32_sub(cpu.pc, 4), 0, Option.Some(saved), true)?
+    cpu.untraced = true
 }
 
 priv fn m68k_op_chk(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
@@ -46,9 +48,11 @@ priv fn m68k_op_chk(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { 
     cpu.sr = if value < 0 { ccr1 | SR_N } else { ccr1 }
     if value > bound {
         m68k_exception(mut cpu, mut bus, VEC_CHK, u32_sub(cpu.pc, 2), 8, Option.None, true)?
+        cpu.untraced = true
     } else if value < 0 {
         let idle: u32 = if ((bound - value) & 0x8000) != 0 { 8 } else { 10 }
         m68k_exception(mut cpu, mut bus, VEC_CHK, u32_sub(cpu.pc, 2), idle, Option.None, true)?
+        cpu.untraced = true
     } else {
         cpu.cycles += 6
         m68k_prefetch(mut cpu, mut bus)?
@@ -187,5 +191,6 @@ priv fn m68k_op_reset(mut cpu: M68k, mut bus: M68kBus, _opcode: u16) -> () fails
     }
     cpu.cycles += 128
     m68k_prefetch(mut cpu, mut bus)?
+    cpu.refresh_skip = true
     cpu.ipl_clock = 2
 }

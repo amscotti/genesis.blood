@@ -3,3 +3,30 @@ namespace genesis
 test "version line names the genesis binary" {
     assert version_line() == "genesis 0.0.0\n"
 }
+
+test "parse_u32 rejects values above the u32 range instead of wrapping" {
+    let max_ok = parse_u32("4294967295")
+    assert max_ok is Option.Some(_)
+    if max_ok is Option.Some(v) {
+        assert v == 4294967295u32
+    }
+    assert parse_u32("4294967296") is Option.None
+    assert parse_u32("4294967297") is Option.None
+    let zero = parse_u32("0")
+    assert zero is Option.Some(_)
+    if zero is Option.Some(z) {
+        assert z == 0u32
+    }
+}
+
+test "--region= token value is stripped and validated" {
+    let pal = region_eq_value("--region=pal")
+    assert pal is Option.Some(_)
+    if pal is Option.Some(v) {
+        assert v == "pal"
+    }
+    assert region_eq_value("--region") is Option.None
+    assert region_ok("pal")
+    assert !(region_ok("--region=pal"))
+    assert !(region_ok("bogus"))
+}

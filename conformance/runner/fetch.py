@@ -62,6 +62,15 @@ def host_arch() -> str:
 
 
 def ensure_m68k_toolchain(source: dict[str, str]) -> Path:
+    if platform.system() == "Darwin":
+        gcc = shutil.which("m68k-elf-gcc")
+        if gcc:
+            print(f"fetch: using system m68k-elf-gcc at {gcc}")
+            return Path(gcc).parent
+        raise SystemExit(
+            "fetch: av-test-roms need a Linux m68k-elf toolchain (pinned archives are Linux-only) "
+            "or m68k-elf-gcc on PATH; none found on this macOS host"
+        )
     arch = host_arch()
     archive_name = source[f"linux_{arch}_archive"]
     archive_sha = source[f"linux_{arch}_sha256"]

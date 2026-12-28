@@ -12,17 +12,17 @@ priv enum ZipError {
 priv const ZIP_MAX_ROM: u64 = 33_554_432
 
 priv fn zip_u16_le(data: [u8], at: u64) -> u16 fails { ZipError } {
-    if at + 2 > data.len() {
-        fail ZipError.Truncated
+    if load_u16_le(data, at) is Option.Some(v) {
+        return v
     }
-    data[at].to_u16() | (data[at + 1].to_u16() << 8)
+    fail ZipError.Truncated
 }
 
 priv fn zip_u32_le(data: [u8], at: u64) -> u32 fails { ZipError } {
-    if at + 4 > data.len() {
-        fail ZipError.Truncated
+    if load_u32_le(data, at) is Option.Some(v) {
+        return v
     }
-    data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16) | (data[at + 3].to_u32() << 24)
+    fail ZipError.Truncated
 }
 
 priv fn zip_name_at(data: [u8], at: u64, len: u64) -> str fails { ZipError, std.Malformed } {
@@ -113,6 +113,9 @@ priv fn zip_extract_rom(data: [u8]) -> ZipRom fails { ZipError, std.Malformed } 
         if !(zip_supported_rom_name(name)) {
             continue
         }
+        if found >= 1 {
+            fail ZipError.Unsupported
+        }
         if (flags & 1) != 0 {
             fail ZipError.Unsupported
         }
@@ -128,6 +131,10 @@ priv fn zip_extract_rom(data: [u8]) -> ZipRom fails { ZipError, std.Malformed } 
         }
         let local_name_len = zip_u16_le(data, local + 26)?
         let local_extra_len = zip_u16_le(data, local + 28)?
+        let local_name = zip_name_at(data, local + 30, local_name_len.to_u64())?
+        if local_name != name {
+            fail ZipError.Malformed
+        }
         let payload_at = local + 30 + local_name_len.to_u64() + local_extra_len.to_u64()
         if payload_at + comp_size.to_u64() > data.len() {
             fail ZipError.Truncated
@@ -188,15 +195,11 @@ priv fn zip_extract_rom(data: [u8]) -> ZipRom fails { ZipError, std.Malformed } 
 }
 
 priv fn zip_push_u16_le(mut out: Vec<u8>, value: u16) {
-    out.push(value.to_u8())
-    out.push((value >> 8).to_u8())
+    put_u16_le(mut out, value)
 }
 
 priv fn zip_push_u32_le(mut out: Vec<u8>, value: u32) {
-    out.push(value.to_u8())
-    out.push((value >> 8).to_u8())
-    out.push((value >> 16).to_u8())
-    out.push((value >> 24).to_u8())
+    put_u32_le(mut out, value)
 }
 
 priv fn zip_push_name(mut out: Vec<u8>, name: str) {

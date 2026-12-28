@@ -20,6 +20,7 @@ priv enum CartridgeError {
     BadHeader
     UnsupportedHardware
     InterleavedSmd
+    BadSavSize
 }
 
 /// Cartridge image, mapper state, and optional battery RAM.
@@ -37,6 +38,7 @@ priv struct Cartridge {
     pub banks: [u8; 8]
     pub eeprom: Option<Eeprom>
     pub save_path: str
+    pub rom_crc: u32
 }
 
 priv fn contains_ascii_ignore_case(hay: str, needle: str) -> bool {
@@ -182,6 +184,7 @@ priv fn cartridge_blank() -> Cartridge {
         banks: default_banks()
         eeprom: Option<Eeprom>.None
         save_path: ""
+        rom_crc: 0
     }
 }
 
@@ -210,11 +213,21 @@ priv fn cartridge_from_rom(move rom: Vec<u8>) -> Cartridge fails { CartridgeErro
         },
     }
     reject_unsupported(header)?
+    if header.rom_end < header.rom_start {
+        fail CartridgeError.BadHeader
+    }
+    if header.extra_present && !(header.eeprom_present) && header.sram_start > 0 && header.sram_end < header.sram_start {
+        fail CartridgeError.BadHeader
+    }
+    let rom_crc = std.hash.crc32(rom.view_of())
     let mapper = choose_mapper(rom.len(), header)?
     let sram_len = if header.extra_present && !(header.eeprom_present) {
         sram_byte_count(header.sram_lanes, header.sram_start, header.sram_end)
     } else {
         0
+    }
+    if sram_len > 16_777_216 {
+        fail CartridgeError.TooLarge
     }
     let sram_enabled = mapper is MapperKind.Flat && sram_len > 0
     let eeprom = if header.eeprom_present {
@@ -239,6 +252,7 @@ priv fn cartridge_from_rom(move rom: Vec<u8>) -> Cartridge fails { CartridgeErro
         banks: default_banks()
         eeprom
         save_path: ""
+        rom_crc
     }
 }
 
@@ -421,6 +435,16 @@ priv fn cart_battery_dirty(cart: Cartridge) -> bool {
     cart.sram_dirty
 }
 
+priv fn cart_mark_battery_clean(mut cart: Cartridge) {
+    if cart.eeprom is Option.Some(eeprom) {
+        let chip = eeprom.clone()
+        chip.dirty = false
+        cart.eeprom = Option.Some(chip)
+    } else {
+        cart.sram_dirty = false
+    }
+}
+
 priv fn cart_load_battery(mut cart: Cartridge, move bytes: Vec<u8>) {
     if cart.eeprom is Option.Some(eeprom) {
         let chip = eeprom.clone()
@@ -437,6 +461,36 @@ priv fn cart_load_battery(mut cart: Cartridge, move bytes: Vec<u8>) {
     }
 }
 
+/// Re-apply fresh-boot cartridge runtime defaults while preserving battery
+/// data (SRAM/EEPROM contents), for in-memory power-cycle resets.
+priv fn cart_power_cycle(mut cart: Cartridge) {
+    cart.banks = default_banks()
+    cart.sram_locked = false
+    cart.sram_dirty = false
+    cart.sram_enabled = cart.mapper is MapperKind.Flat && cart.sram.len() > 0
+    if cart.eeprom is Option.Some(chip) {
+        let mut_fresh = eeprom_new(chip.kind)
+        mut_fresh.data = chip.data.clone()
+        cart.eeprom = Option.Some(mut_fresh)
+    }
+}
+
+priv fn cart_info_text(cart: Cartridge) -> str {
+    let mapper_name = match cart.mapper {
+        MapperKind.Flat => "flat",
+        MapperKind.SramBank => "sram-bank",
+        MapperKind.Ssf2 => "ssf2",
+    }
+    let region_name = match region_from_header(cart.header) {
+        RegionKind.NtscJ => "ntsc-j",
+        RegionKind.NtscU => "ntsc-u",
+        RegionKind.Pal => "pal",
+    }
+    let title = cart.header.domestic_title.trim()
+    let eeprom_text = if cart.eeprom is Option.Some(_) { "eeprom=yes" } else { "eeprom=no" }
+    "title=\"$title\" product=\"${cart.header.product_code.trim()}\" region=$region_name rom_bytes=${cart.rom.len()} mapper=$mapper_name sram_bytes=${cart.sram.len()} $eeprom_text rom_crc=${cart.rom_crc}"
+}
+
 priv fn cartridge_error_message(err: CartridgeError) -> str {
     match err {
         CartridgeError.TooSmall => "cartridge ROM is too small for a Mega Drive header",
@@ -445,5 +499,6 @@ priv fn cartridge_error_message(err: CartridgeError) -> str {
         CartridgeError.BadHeader => "cartridge header is missing a SEGA console signature",
         CartridgeError.UnsupportedHardware => "cartridge uses unsupported hardware (Sega CD, 32X, SVP, or Pico)",
         CartridgeError.InterleavedSmd => "interleaved .smd images are not supported; convert to .md, .bin, or .gen",
+        CartridgeError.BadSavSize => "battery save file size does not match the cartridge",
     }
 }

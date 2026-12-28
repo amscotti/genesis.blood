@@ -9,6 +9,9 @@ priv struct LiveMachine {
     pal: bool
     japan: bool
     cart_path: str
+    ring: RewindRing
+    spans0: Vec<InputSpan>
+    spans1: Vec<InputSpan>
 }
 
 priv fn live_boot(move cart: Cartridge, region_sel: RegionSelect, six_override: i32, path: str) -> LiveMachine {
@@ -33,15 +36,10 @@ priv fn live_boot(move cart: Cartridge, region_sel: RegionSelect, six_override: 
         pal
         japan
         cart_path: path.clone()
+        ring: rewind_new(120, 33_554_432)
+        spans0: []
+        spans1: []
     }
-}
-
-priv fn live_reset(mut machine: LiveMachine) needs { std.sys.Fs } fails { LoadError, CartridgeError, std.sys.IoError } {
-    let cart = load_cartridge_path(machine.cart_path)?
-    let booted = live_boot(move cart, machine.region_sel, machine.six_override, machine.cart_path)
-    machine.cpu = booted.cpu
-    machine.bus = booted.bus
-    machine.frame = 0
 }
 
 priv fn live_set_buttons(mut machine: LiveMachine, port: u8, buttons: u16) {
@@ -52,9 +50,125 @@ priv fn live_set_buttons(mut machine: LiveMachine, port: u8, buttons: u16) {
     }
 }
 
+priv fn live_span_mask(spans: Vec<InputSpan>, frame: u32) -> u16 {
+    let mut_mask = 0u16
+    for span in spans {
+        if frame >= span.start && frame <= span.end {
+            mut_mask = mut_mask | span.mask
+        }
+    }
+    mut_mask
+}
+
+priv fn live_apply_spans(mut machine: LiveMachine) {
+    let next_frame = machine.frame + 1
+    let mask0 = live_span_mask(machine.spans0, next_frame)
+    if mask0 != 0 {
+        let bits = pad_from_libretro(mask0)
+        machine.bus.pad0.buttons = machine.bus.pad0.buttons | (if machine.bus.pad0.six { bits } else { bits & 0x00FF })
+    }
+    let mask1 = live_span_mask(machine.spans1, next_frame)
+    if mask1 != 0 {
+        let bits = pad_from_libretro(mask1)
+        machine.bus.pad1.buttons = machine.bus.pad1.buttons | (if machine.bus.pad1.six { bits } else { bits & 0x00FF })
+    }
+}
+
 priv fn live_step_frame(mut machine: LiveMachine) {
+    live_apply_spans(mut machine)
     genesis_frame(mut machine.bus, mut machine.cpu)
     machine.frame += 1
+    if (machine.frame % 2) == 0 {
+        rewind_push(mut machine.ring, state_save(machine.cpu, machine.bus, machine.region_sel, machine.frame))
+    }
+}
+
+/// Restore the machine to the newest ring snapshot at or before
+/// `current_frame - frames`. Fails without mutating anything when the ring
+/// holds too little history (or the load itself fails, in which case popped
+/// snapshots are rolled back into the ring).
+priv fn live_rewind(mut machine: LiveMachine, frames: u32) -> bool {
+    if frames == 0 || machine.ring.count == 0 {
+        return false
+    }
+    let target = machine.frame - std.num.min(frames, machine.frame)
+    let mut_oldest_frame = 0u32
+    if rewind_oldest(machine.ring) is Option.Some(oldest_state) {
+        mut_oldest_frame = state_frame_of(oldest_state)
+    } else {
+        return false
+    }
+    if mut_oldest_frame > target {
+        return false
+    }
+    let mut_popped = Vec.new<Vec<u8>>()
+    loop {
+        if machine.ring.count <= 1 {
+            break
+        }
+        let peeked = rewind_peek(machine.ring)
+        if peeked is Option.Some(s) {
+            if state_frame_of(s) <= target {
+                break
+            }
+            if rewind_pop(mut machine.ring) is Option.Some(popped) {
+                mut_popped.push(popped)
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    let target_blob = rewind_peek(machine.ring)
+    if target_blob is Option.None {
+        live_rewind_restore(mut machine, mut mut_popped)
+        return false
+    }
+    if target_blob is Option.Some(s) {
+        if state_frame_of(s) >= machine.frame {
+            live_rewind_restore(mut machine, mut mut_popped)
+            return false
+        }
+        return try {
+            live_load_ring(mut machine, move s, true)?
+            true
+        } catch {
+            StateError.Truncated => {
+                live_rewind_restore(mut machine, mut mut_popped)
+                false
+            },
+            StateError.BadMagic => {
+                live_rewind_restore(mut machine, mut mut_popped)
+                false
+            },
+            StateError.UnknownVersion => {
+                live_rewind_restore(mut machine, mut mut_popped)
+                false
+            },
+            StateError.RomMismatch => {
+                live_rewind_restore(mut machine, mut mut_popped)
+                false
+            },
+            StateError.Corrupt => {
+                live_rewind_restore(mut machine, mut mut_popped)
+                false
+            },
+        }
+    }
+    live_rewind_restore(mut machine, mut mut_popped)
+    false
+}
+
+priv fn live_rewind_restore(mut machine: LiveMachine, mut popped: Vec<Vec<u8>>) {
+    loop {
+        if popped.len() == 0 {
+            break
+        }
+        let last = popped.len() - 1
+        let state = std.Vec.take(mut popped, last) ?? Vec.new<u8>()
+        rewind_push(mut machine.ring, move state)
+    }
 }
 
 priv fn live_rgb(machine: LiveMachine) -> Vec<u8> {
@@ -110,6 +224,10 @@ priv fn live_save(machine: LiveMachine) -> Vec<u8> {
 }
 
 priv fn live_load(mut machine: LiveMachine, move data: Vec<u8>) -> () fails { StateError } {
+    live_load_ring(mut machine, move data, false)?
+}
+
+priv fn live_load_ring(mut machine: LiveMachine, move data: Vec<u8>, keep_ring: bool) -> () fails { StateError } {
     let bus = machine.bus.clone()
     let loaded = state_load(move data, move bus)?
     machine.cpu = loaded.cpu
@@ -118,6 +236,9 @@ priv fn live_load(mut machine: LiveMachine, move data: Vec<u8>) -> () fails { St
     machine.frame = loaded.frame
     machine.pal = machine.region_sel is RegionSelect.Pal
     machine.japan = machine.region_sel is RegionSelect.NtscJ
+    if !(keep_ring) {
+        machine.ring = rewind_new(120, 33_554_432)
+    }
 }
 
 /// Step N 68000 instructions while keeping the VDP, Z80, and audio clocks moving.
@@ -127,15 +248,23 @@ priv fn live_step_instructions(mut machine: LiveMachine, count: u32) {
         if mut_left == 0 {
             break
         }
-        let line_end = ((machine.bus.vdp.master / MCYCLES_PER_LINE) + 1) * MCYCLES_PER_LINE
         let frame_cycles = machine.bus.vdp.lines_per_frame.to_u32() * MCYCLES_PER_LINE
-        genesis_run_68k_until(mut machine.bus, mut machine.cpu, line_end)
-        genesis_run_z80_until(mut machine.bus, line_end)
+        live_apply_spans(mut machine)
+        genesis_run_68k_until(mut machine.bus, mut machine.cpu, machine.bus.vdp.master.wrapping_add(1))
+        genesis_run_z80_until(mut machine.bus, machine.bus.vdp.master)
         mut_left = mut_left - 1
         if machine.bus.vdp.master >= frame_cycles {
-            audio_end_frame(mut machine.bus.audio, machine.bus.vdp.mcycles_vdp, mut machine.bus.ym, mut machine.bus.psg)
+            audio_end_frame(mut machine.bus.audio, frame_cycles, mut machine.bus.ym, mut machine.bus.psg)
+            if machine.bus.fm_busy_until > frame_cycles {
+                machine.bus.fm_busy_until = machine.bus.fm_busy_until - frame_cycles
+            } else {
+                machine.bus.fm_busy_until = 0
+            }
             genesis_adjust_frame_cycles(mut machine.bus, mut machine.cpu)
             machine.frame += 1
+            if (machine.frame % 2) == 0 {
+                rewind_push(mut machine.ring, state_save(machine.cpu, machine.bus, machine.region_sel, machine.frame))
+            }
         } else if (machine.bus.vdp.v_counter < machine.bus.vdp.viewport_h) && vdp_display_on(machine.bus.vdp) {
             vdp_render_line(mut machine.bus.vdp, machine.bus.vdp.v_counter)
         }

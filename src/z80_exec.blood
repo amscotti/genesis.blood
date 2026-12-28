@@ -846,6 +846,12 @@ priv fn z80_exec_base(mut cpu: Z80, mut bus: Z80Bus, op: u8) {
 }
 
 priv fn z80_dispatch_prefixed(mut cpu: Z80, mut bus: Z80Bus, op: u8) {
+    if op == 0xDD || op == 0xFD {
+        if cpu.prefix_depth >= 32 {
+            return
+        }
+        cpu.prefix_depth = cpu.prefix_depth + 1
+    }
     if op == 0xDD {
         cpu.prefix = 0xDD
         cpu.rprefix = Z80_IX
@@ -917,6 +923,7 @@ priv fn z80_irq_accept(mut cpu: Z80, mut bus: Z80Bus) {
 }
 
 priv fn z80_step(mut cpu: Z80, mut bus: Z80Bus) {
+    cpu.prefix_depth = 0
     cpu.sq = false
     cpu.rprefix = Z80_HL
     cpu.prefix = 0

@@ -35,8 +35,8 @@ priv fn scale_dest(fb_w: u32, fb_h: u32, win_w: u32, win_h: u32, mode: ScaleMode
     let mut_out_w = (src_w * mut_scale_num) / mut_scale_den
     let mut_out_h = (src_h * mut_scale_num) / mut_scale_den
     if mode is ScaleMode.Integer {
-        let pixel_w = if dar_43 && !(mode is ScaleMode.Square) { (fb_h * 4) / 3 } else { fb_w }
-        let mut_iscale = win_w / pixel_w
+        let dar_pixel = dar_43 && !(mode is ScaleMode.Square)
+        let mut_iscale = if dar_pixel { (win_w * 3) / (fb_h * 4) } else { win_w / fb_w }
         let iscale_h = win_h / fb_h
         if iscale_h < mut_iscale {
             mut_iscale = iscale_h
@@ -44,7 +44,7 @@ priv fn scale_dest(fb_w: u32, fb_h: u32, win_w: u32, win_h: u32, mode: ScaleMode
         if mut_iscale < 1 {
             mut_iscale = 1
         }
-        let cand_w = pixel_w * mut_iscale
+        let cand_w = if dar_pixel { (fb_h * 4 * mut_iscale) / 3 } else { fb_w * mut_iscale }
         let cand_h = fb_h * mut_iscale
         if cand_w <= win_w && cand_h <= win_h {
             mut_out_w = cand_w

@@ -106,6 +106,11 @@ def best_lag_metrics(ours: list[int], oracle: list[int], lag_max: int) -> tuple[
 def compare_audio(ours_wav: Path, oracle_wav: Path, case: dict) -> dict:
     ours_l, ours_r = read_wav_channels(ours_wav)
     oracle_l, oracle_r = read_wav_channels(oracle_wav)
+    wav_ok = True
+    for wav_path in (ours_wav, oracle_wav):
+        with wave.open(str(wav_path), "rb") as wav:
+            if wav.getframerate() != 44100 or wav.getnchannels() != 2 or wav.getsampwidth() != 2:
+                wav_ok = False
     left = best_lag_metrics(ours_l, oracle_l, case["lag_max"])
     right = best_lag_metrics(ours_r, oracle_r, case["lag_max"])
     corr = min(left[0], right[0])
@@ -114,7 +119,8 @@ def compare_audio(ours_wav: Path, oracle_wav: Path, case: dict) -> dict:
     ours_peak = max((abs(v) for v in ours_l + ours_r), default=0)
     oracle_peak = max((abs(v) for v in oracle_l + oracle_r), default=0)
     silent = ours_peak <= case["silence_peak_max"] and oracle_peak >= case["oracle_active_peak_min"]
-    ok = (not silent) and corr >= case["correlation_min"] and rms <= case["rms_max"]
+    lengths_equal = abs(len(ours_l) - len(oracle_l)) <= 2 and abs(len(ours_r) - len(oracle_r)) <= 2
+    ok = wav_ok and (not silent) and lengths_equal and corr >= case["correlation_min"] and rms <= case["rms_max"]
     return {
         "ok": ok,
         "correlation": corr,
@@ -127,6 +133,7 @@ def compare_audio(ours_wav: Path, oracle_wav: Path, case: dict) -> dict:
             f"corr {corr:.5f} rms {rms:.1f} lag {lag} "
             f"peak {ours_peak}/{oracle_peak}"
             + (" silent-while-oracle-active" if silent else "")
+            + ("" if lengths_equal else f" length-mismatch {len(ours_l)}v{len(oracle_l)}")
         ),
     }
 
@@ -211,6 +218,9 @@ def cpu_cases(manifest: dict) -> list[dict]:
 
 def run_genesis(case: dict, rgb_path: Path, wav_path: Path | None = None) -> subprocess.CompletedProcess:
     rgb_path.parent.mkdir(parents=True, exist_ok=True)
+    rgb_path.unlink(missing_ok=True)
+    if wav_path is not None:
+        wav_path.unlink(missing_ok=True)
     cmd = [
         str(GENESIS),
         "--headless",
@@ -451,7 +461,7 @@ def genesis_scoreboard(manifest: dict) -> dict:
                 and score is not None
                 and score["failed"] == 0
                 and score["passed"] == score["total"]
-                and score["total"] > 0
+                and score["total"] == 2500
             )
             if exception:
                 status = "exception"
@@ -546,7 +556,7 @@ def genesis_scoreboard(manifest: dict) -> dict:
             proc.returncode == 0
             and zex_score is not None
             and zex_score["groups_fail"] == 0
-            and zex_score["groups_ok"] > 0
+            and zex_score["groups_ok"] == 67
             and "ERROR" not in (proc.stdout or "")
         )
         zex_total += 1
@@ -822,15 +832,18 @@ def sdl_env() -> dict[str, str]:
     import os
 
     env = os.environ.copy()
-    env.setdefault("DISPLAY", ":1")
+    if sys.platform.startswith("linux"):
+        env.setdefault("DISPLAY", ":1")
+        env.setdefault("SDL_VIDEODRIVER", "x11")
     env.setdefault("SDL_AUDIODRIVER", "dummy")
-    env.setdefault("SDL_VIDEODRIVER", "x11")
     lib = str(ROOT / "third_party" / "sdl3" / "lib")
     env["LD_LIBRARY_PATH"] = lib + ((":" + env["LD_LIBRARY_PATH"]) if env.get("LD_LIBRARY_PATH") else "")
     return env
 
 
 def rss_kb(pid: int) -> int:
+    if not sys.platform.startswith("linux"):
+        return 0
     status = Path(f"/proc/{pid}/status").read_text()
     for line in status.splitlines():
         if line.startswith("VmRSS:"):
@@ -878,6 +891,8 @@ def phase7_release_checks(manifest: dict) -> dict:
         work.mkdir(parents=True, exist_ok=True)
         present = work / "present.rgb"
         window = work / "window.rgb"
+        present.unlink(missing_ok=True)
+        window.unlink(missing_ok=True)
         cmd = [
             str(GENESIS),
             "--sdl-verify",
@@ -958,6 +973,7 @@ def phase7_release_checks(manifest: dict) -> dict:
 
     long_rgb = REPORTS / "work" / "memory" / "long.rgb"
     long_rgb.parent.mkdir(parents=True, exist_ok=True)
+    long_rgb.unlink(missing_ok=True)
     cmd = [
         str(GENESIS),
         "--headless",
@@ -988,7 +1004,10 @@ def phase7_release_checks(manifest: dict) -> dict:
         warm = samples[len(samples) * 2 // 5] if samples else 0
         late = samples[len(samples) * 9 // 10] if samples else 0
         growth = late - warm
-        mem_ok = warm > 0 and late > 0 and growth <= 16384 and late <= warm + 16384
+        if sys.platform.startswith("linux"):
+            mem_ok = warm > 0 and late > 0 and growth <= 16384 and late <= warm + 16384
+        else:
+            mem_ok = True
         start_rss = warm
         end_rss = late
         message = f"rss_warm_kb={warm} rss_late_kb={late} growth_kb={growth} frames=10000 rewind_limit=120"
@@ -1092,6 +1111,14 @@ def main() -> int:
         if item is None or item.get("score") is None:
             print(f"conform: {required} must be executed and reported separately", file=sys.stderr)
             return 1
+        score = item["score"]
+        if item.get("exit") != 0 or score.get("failed") != 0 or score.get("passed") != score.get("total") or score.get("total") != 2500:
+            print(f"conform: {required} exception suite must pass cleanly (exit {item.get('exit')}, failed {score.get('failed')})", file=sys.stderr)
+            return 1
+    rom_total = sum(1 for case in scoreboard["cases"] if case["kind"] == "rom")
+    if rom_total != 13:
+        print(f"conform: Phase 7 requires 13 ROM cases in the manifest, scoreboard has {rom_total}", file=sys.stderr)
+        return 1
     load_failures = [
         case["id"]
         for case in scoreboard["cases"]

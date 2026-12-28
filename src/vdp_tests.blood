@@ -235,3 +235,110 @@ test "shadow and highlight color rules expand CRAM through the RGB565 pipeline" 
     assert shadow.1 < normal.1
     assert highlight.1 > normal.1
 }
+
+priv fn vdp_test_fill_tile(mut vdp: Vdp, tile: u16, byte: u8) {
+    let base = (tile * 32).to_u64()
+    let mut_i = 0u64
+    loop {
+        if mut_i >= 32 {
+            break
+        }
+        vdp.vram[base + mut_i] = byte
+        mut_i += 1
+    }
+}
+
+test "Plane B fine horizontal scroll draws the partial column at shift minus sixteen" {
+    let mut_vdp = vdp_test_ready()
+    vdp_test_fill_tile(mut mut_vdp, 1, 0x11)
+    vdp_test_fill_tile(mut mut_vdp, 2, 0x22)
+    vdp_test_fill_tile(mut mut_vdp, 7, 0x77)
+    vdp_reg_write(mut mut_vdp, 4, 7)
+    vdp_reg_write(mut mut_vdp, 13, 8)
+    vdp_vram_set_word(mut mut_vdp, mut_vdp.hscb + 2, 0x0004)
+    vdp_vram_set_word(mut mut_vdp, 0xE000 + 60, 2)
+    vdp_vram_set_word(mut mut_vdp, 0xE000 + 62, 2)
+    vdp_vram_set_word(mut mut_vdp, 0xE000, 1)
+    vdp_vram_set_word(mut mut_vdp, 0xE000 + 2, 7)
+    vdp_render_plane_b(mut mut_vdp, 0, 0, false)
+    assert mut_vdp.linebuf_b[0x20] == 2
+    assert mut_vdp.linebuf_b[0x23] == 2
+    assert mut_vdp.linebuf_b[0x24] == 1
+    assert mut_vdp.linebuf_b[0x2C] == 7
+}
+
+test "Plane A fine horizontal scroll partial column is not overwritten by the main column" {
+    let mut_vdp = vdp_test_ready()
+    vdp_test_fill_tile(mut mut_vdp, 1, 0x11)
+    vdp_test_fill_tile(mut mut_vdp, 2, 0x22)
+    vdp_reg_write(mut mut_vdp, 2, 0x38)
+    vdp_reg_write(mut mut_vdp, 13, 8)
+    vdp_vram_set_word(mut mut_vdp, mut_vdp.hscb, 0x0004)
+    vdp_vram_set_word(mut mut_vdp, 0xE000 + 60, 2)
+    vdp_vram_set_word(mut mut_vdp, 0xE000 + 62, 2)
+    vdp_vram_set_word(mut mut_vdp, 0xE000, 1)
+    vdp_render_plane_a(mut mut_vdp, 0, 0, 0, 20, false)
+    assert mut_vdp.linebuf_a[0x20] == 2
+    assert mut_vdp.linebuf_a[0x24] == 1
+}
+
+test "vertical-scroll partial column uses the shared combined scroll value in H40" {
+    let mut_vdp = vdp_test_ready()
+    vdp_test_fill_tile(mut mut_vdp, 0, 0x11)
+    mut_vdp.vram[16] = 0x44
+    mut_vdp.vram[17] = 0x44
+    mut_vdp.vram[18] = 0x44
+    mut_vdp.vram[19] = 0x44
+    vdp_reg_write(mut mut_vdp, 4, 7)
+    vdp_reg_write(mut mut_vdp, 13, 8)
+    vdp_vram_set_word(mut mut_vdp, mut_vdp.hscb + 2, 0x0004)
+    vdp_vram_set_word(mut mut_vdp, 0xE000 + 60, 0)
+    vdp_vram_set_word(mut mut_vdp, 0xE000 + 62, 0)
+    vdp_vsram_set_word(mut mut_vdp, 76, 10)
+    vdp_vsram_set_word(mut mut_vdp, 78, 20)
+    vdp_render_plane_b_vs(mut mut_vdp, 0, 0, false)
+    assert mut_vdp.linebuf_b[0x20] == 1
+}
+
+test "shadow-highlight sprites merge through a sprite buffer so the first sprite wins" {
+    let mut_vdp = vdp_test_ready()
+    vdp_reg_write(mut mut_vdp, 12, 0x89)
+    vdp_reg_write(mut mut_vdp, 5, 0x7E)
+    vdp_apply_width(mut mut_vdp)
+    vdp_test_fill_tile(mut mut_vdp, 1, 0x11)
+    vdp_test_fill_tile(mut mut_vdp, 2, 0x22)
+    vdp_sat_set_word(mut mut_vdp, 0, 0x81)
+    vdp_sat_set_word(mut mut_vdp, 2, 1)
+    vdp_vram_set_word(mut mut_vdp, mut_vdp.satb + 4, 0x8001)
+    vdp_vram_set_word(mut mut_vdp, mut_vdp.satb + 6, 0x90)
+    vdp_sat_set_word(mut mut_vdp, 8, 0x81)
+    vdp_sat_set_word(mut mut_vdp, 10, 0)
+    vdp_vram_set_word(mut mut_vdp, mut_vdp.satb + 12, 0x8002)
+    vdp_vram_set_word(mut mut_vdp, mut_vdp.satb + 14, 0x90)
+    vdp_parse_satb(mut mut_vdp, 0)
+    vdp_clear_linebufs(mut mut_vdp)
+    vdp_render_obj(mut mut_vdp, 1)
+    assert mut_vdp.linebuf_b[0x30] == 0x41
+}
+
+test "interlace mode 2 renders the odd doubled line" {
+    let mut_vdp = vdp_test_ready()
+    mut_vdp.im2 = true
+    mut_vdp.odd_frame = true
+    let mut_i = 0u64
+    loop {
+        if mut_i >= 64 {
+            break
+        }
+        mut_vdp.vram[mut_i] = 0x11
+        mut_i += 1
+    }
+    mut_vdp.vram[4] = 0x22
+    mut_vdp.vram[5] = 0x22
+    mut_vdp.vram[6] = 0x22
+    mut_vdp.vram[7] = 0x22
+    vdp_reg_write(mut mut_vdp, 4, 7)
+    vdp_reg_write(mut mut_vdp, 2, 0x38)
+    vdp_render_line(mut mut_vdp, 0)
+    assert mut_vdp.linebuf_b[0x20] == 2
+}

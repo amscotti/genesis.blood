@@ -2,7 +2,7 @@
 
 *A Sega Genesis / Mega Drive emulator written in Blood*
 
-genesis.blood is a Sega Genesis / Mega Drive emulator written in Blood 0.0.23. It ships as `genesis`, with an SDL3 3.4.22 desktop front end and a headless MCP server for observation and control.
+genesis.blood is a Sega Genesis / Mega Drive emulator written in Blood 0.0.25. It ships as `genesis`, with an SDL3 3.4.22 desktop front end and a headless MCP server for observation and control.
 
 ## Spec-first conformance
 
@@ -19,15 +19,25 @@ Development is milestone-gated. Each phase ends with a committed scoreboard, so 
 
 The full plan, including architecture, pinned oracle and suite checksums, phases, validation criteria, and definitions of done, is in [DEV_PLAN.md](DEV_PLAN.md).
 
+## Requirements
+
+- Blood 0.0.25 (`./tools/install-blood.sh` installs the pinned, checksum-verified release into `~/.local/share/blood/0.0.25`; `./dev` finds it there or on `PATH`)
+- A C compiler/clang, `cmake`, and `make` (to build the pinned SDL 3.4.22 into `third_party/sdl3` on first use)
+- `curl` (toolchain and SDL downloads), `python3` (conformance runner, bench, packaging)
+- For `./dev test` on a headless Linux host: `xvfb` (the driver starts Xvfb on `:99` when no display is set); on macOS a normal desktop session is enough
+- macOS is Apple Silicon only (Blood 0.0.25 has no Intel Mac archive); Linux needs the Blood 0.0.25 glibc baseline or newer
+
 ## Workflow
 
-Blood 0.0.23 is pinned in `package.blood`. `./tools/install-blood.sh` installs that release after checking `SHA256SUMS.txt`. SDL 3.4.22 is fetched, SHA-256-verified, and installed into `third_party/sdl3` by `./tools/install-sdl3.sh` when `./dev` needs it. The `./dev` driver runs the same commands locally and in CI:
+Blood 0.0.25 is pinned in `package.blood`. `./tools/install-blood.sh` installs that release after checking `SHA256SUMS.txt`. SDL 3.4.22 is fetched, SHA-256-verified, and installed into `third_party/sdl3` by `./tools/install-sdl3.sh` when `./dev` needs it. The `./dev` driver runs the same commands locally and in CI:
 
-- `./dev check`, `./dev test`, `./dev lint`, `./dev format`
+- `./dev check`, `./dev test`, `./dev lint`, `./dev format` (with no test filter, `test` also builds the binary and runs the CLI/MCP integration suites in `tests/`)
 - `./dev build` produces `build/genesis`
-- `./dev oracle` builds the pinned Genesis Plus GX oracle and fetches every manifest suite. `av-test-roms` is built with the SHA-256-pinned `m68k-elf` toolchain named in `conformance/manifest.toml`. The three ROM binaries are verified against that manifest and are never committed.
+- `./dev bench` runs a synthetic ROM headless (default 10000 frames) and reports fps, framebuffer/WRAM CRCs, and determinism
+- `./dev package <archive-name>` builds a distributable archive with bundled SDL3 plus `SHA256SUMS.txt` (see `tools/package-release.sh`)
+- `./dev oracle` builds the pinned Genesis Plus GX oracle and fetches every manifest suite. `av-test-roms` is built with the SHA-256-pinned `m68k-elf` toolchain named in `conformance/manifest.toml` (Linux toolchain archives; on macOS install `m68k-elf-gcc` or run conformance on Linux). The three ROM binaries are verified against that manifest and are never committed.
 - `./dev conform` writes the phase scoreboard
-- `./dev screenshots` writes 3x-upscaled side-by-side comparison PNGs, including MCP screenshot and SDL3 present captures
+- `./dev screenshots` writes 3x-upscaled side-by-side comparison PNGs, including MCP screenshot and SDL3 present captures; it exits nonzero when any compared frame differs
 
 ## Running genesis
 
@@ -37,8 +47,10 @@ Blood 0.0.23 is pinned in `package.blood`. `./tools/install-blood.sh` installs t
 
 `./build/genesis <rom>` opens the SDL3 desktop window. The window is resizable, F11 toggles fullscreen, F2 cycles integer and aspect-preserving scaling, and F3 switches 4:3 display-aspect correction versus square pixels. Keyboard and SDL3 gamepads map to 3-button and 6-button joypads through `controls.json`. Drop a `.md`, `.bin`, `.gen`, or `.zip` ROM onto the window, or press O to open the file dialog. Stereo 44,100 Hz audio plays through a bounded SDL3 queue. `--region auto|ntsc-u|ntsc-j|pal` selects the console region. `--sdl-verify N --present PATH --window PATH` presents N frames, reads back the presented RGB888 framebuffer from the SDL renderer, and writes the window capture.
 
-`./build/genesis --headless --region auto|ntsc-u|ntsc-j|pal --frames N --checkpoint N --rgb PATH --wav PATH` loads a `.md`, `.bin`, `.gen`, or single-ROM `.zip` cartridge, runs the YM7101, YM2612, SN76489, and joypads through the checkpoint frame, and writes an RGB888 framebuffer plus a 44,100 Hz stereo 16-bit WAV capture. `--press FRAME:MASK` and `--press2 FRAME:MASK` hold libretro joypad bits from that frame, matching the oracle. `--pad 3|6` forces a 3-button or 6-button pad. `--save-state PATH` writes a versioned `.bgen` snapshot, `--load-state PATH` restores one, and `--rewind N` restores an earlier frame from a bounded ring.
+`./build/genesis --headless --region auto|ntsc-u|ntsc-j|pal --frames N --checkpoint N --rgb PATH --wav PATH` loads a `.md`, `.bin`, `.gen`, or single-ROM `.zip` cartridge, runs the YM7101, YM2612, SN76489, and joypads through the checkpoint frame, and writes an RGB888 framebuffer plus a 44,100 Hz stereo 16-bit WAV capture. The stats block ends with `frame_crc32`, `wram_crc32`, and `elapsed_ns` lines that scripts can parse. `--press FRAME:MASK` and `--press2 FRAME:MASK` hold libretro joypad bits from that frame, matching the oracle. `--input FILE` plays a script of `START-END BUTTON...` spans (optionally `P1:`/`P2:`-prefixed, `#` comments allowed) for deterministic replay. Span frame numbers are absolute machine frames (1-based): after `--load-state`, spans continue from the restored frame counter, so author them accordingly (unlike `--press`, which latches from the given frame onward). `--pad 3|6` forces a 3-button or 6-button pad. `--save-state PATH` writes a versioned `.bgen` snapshot (format v2: ROM CRC32 identity plus a whole-blob CRC32), `--load-state PATH` restores one, and `--rewind N` restores an earlier frame from a bounded ring. `genesis --info ROM` prints the parsed cartridge header summary without running it.
 
-`./build/genesis --mcp` serves Model Context Protocol JSON-RPC on standard input and output, using either newline-delimited messages or `Content-Length` framing. The tools are `genesis_load`, `genesis_reset`, `genesis_step`, `genesis_input`, `genesis_read_memory`, `genesis_write_memory`, `genesis_screenshot`, `genesis_audio_capture`, and `genesis_state`.
+The desktop window keeps a bounded rewind ring (F9 steps back about two seconds; scale/aspect/fullscreen choices and the last ROM persist in `$XDG_CONFIG_HOME/genesis.blood/settings.json`, falling back to `~/.config/genesis.blood/settings.json`).
 
-Interleaved `.smd` images, empty or multi-ROM archives, unsupported hardware, and unknown `.bgen` versions fail loudly.
+`./build/genesis --mcp` serves Model Context Protocol JSON-RPC on standard input and output, using either newline-delimited messages or `Content-Length` framing. The tools are `genesis_load`, `genesis_status`, `genesis_debug_state`, `genesis_rewind`, `genesis_reset`, `genesis_step`, `genesis_input`, `genesis_read_memory`, `genesis_write_memory`, `genesis_screenshot`, `genesis_audio_capture`, and `genesis_state`.
+
+Interleaved `.smd` images, empty or multi-ROM archives, unsupported hardware, unknown `.bgen` versions, corrupt `.bgen` payloads, and battery saves whose size does not match the cartridge fail loudly. Usage errors (bad flags, duplicate options, missing values) exit 2; runtime failures exit 1.

@@ -37,12 +37,12 @@ test "failed persist before rename never truncates an existing sav" {
         let next = Vec.filled(16, 0x11u8)
         let aborted = try {
             persist_sav("keep.sav", next.view_of(), true)?
-            true
+            0u32
         } catch {
-            PersistError.AbortedBeforeRename => false,
-            std.sys.IoError { .. } => false,
+            PersistError.AbortedBeforeRename => 1u32,
+            std.sys.IoError { .. } => 0u32,
         }
-        assert aborted == false
+        assert aborted == 1
         let after = std.sys.Fs.read("keep.sav")?
         assert after.len() == 16
         assert after[0] == 0x5A
@@ -66,6 +66,25 @@ test "SRAM sav is restored when the cartridge is loaded again" {
         persist_sav_atomic(cart.save_path, cart_battery_bytes(cart).view_of())?
         let restored = load_cartridge_path("game.md")?
         assert cart_read8(restored, 0x200001) == 0x3C
+    }
+}
+
+test "live machine persists dirty battery storage to the sav file" {
+    provide { std.sys.MemFs } {
+        let rom = synthetic_rom_sized(0x200000)?
+        write_sram_header(mut rom, 0xF8, 0x20, 0x200001, 0x2000FF)?
+        std.sys.Fs.write("live.md", rom)?
+        let cart = load_cartridge_path("live.md")?
+        let mut_machine = live_boot(move cart, RegionSelect.NtscU, -1, "live.md")
+        cart_write8(mut mut_machine.bus.cart, 0x200001, 0x3C)
+        assert cart_battery_dirty(mut_machine.bus.cart)
+        live_persist_battery(mut mut_machine)?
+        assert !(cart_battery_dirty(mut_machine.bus.cart))
+        let saved = std.sys.Fs.read("live.sav")?
+        assert saved[0] == 0x3C
+        let mut_clean = mut_machine
+        live_persist_battery(mut mut_clean)?
+        assert !(std.sys.Fs.exists("live.sav.tmp")?)
     }
 }
 

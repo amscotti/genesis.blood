@@ -1,0 +1,130 @@
+namespace genesis
+
+priv struct SettingsState {
+    scale_name: str
+    dar: bool
+    fullscreen: bool
+    last_rom: str
+}
+
+priv fn settings_default() -> SettingsState {
+    SettingsState {
+        scale_name: "integer"
+        dar: true
+        fullscreen: false
+        last_rom: ""
+    }
+}
+
+priv fn settings_path() -> str needs { std.sys.Env } {
+    settings_path_from(std.sys.Env.var("XDG_CONFIG_HOME"), std.sys.Env.var("HOME"))
+}
+
+/// Pure path selection (property-tested): absolute XDG wins; any non-empty
+/// HOME (even relative) falls back to ~/.config; otherwise ./settings.json.
+priv fn settings_path_from(xdg: Option<str>, home: Option<str>) -> str {
+    if xdg is Option.Some(v) {
+        if v.starts_with("/") {
+            return "${v}/genesis.blood/settings.json"
+        }
+    }
+    if home is Option.Some(v) {
+        if !(v.is_empty()) {
+            return "${v}/.config/genesis.blood/settings.json"
+        }
+    }
+    "settings.json"
+}
+
+priv fn settings_load(path: str) -> SettingsState needs { std.sys.Fs, std.sys.Stdio } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !(exists) {
+        return settings_default()
+    }
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        let valid_json = json_valid(text)
+        if !(valid_json) {
+            std.sys.Stdio.eprintln("genesis: cannot parse settings file: $path (using defaults)")
+            return settings_default()
+        }
+        let parsed = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+        let last_rom = json_str_or(parsed, "last_rom", "")
+        let scale_raw = json_str_or(parsed, "scale", "integer")
+        let scale_name = if scale_raw == "aspect" || scale_raw == "square" { scale_raw } else { "integer" }
+        SettingsState {
+            scale_name
+            dar: json_u64_or(parsed, "dar", 1) != 0
+            fullscreen: json_u64_or(parsed, "fullscreen", 0) != 0
+            last_rom
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("genesis: cannot read settings file: $path (using defaults)")
+            settings_default()
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("genesis: cannot parse settings file: $path (using defaults)")
+            settings_default()
+        },
+    }
+}
+
+priv fn settings_save(path: str, settings: SettingsState) -> () needs { std.sys.Fs } fails { std.sys.IoError, PersistError } {
+    let parent_opt: Option<str> = try {
+        Option.Some(std.path.parent(path)?)
+    } catch {
+        std.NotFound => Option.None,
+    }
+    if parent_opt is Option.Some(parent) {
+        if !(parent.is_empty()) {
+            let _made = try {
+                std.sys.Fs.make_dir_all(parent)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    }
+    let scale_name = settings.scale_name
+    let dar_num = if settings.dar { 1u64 } else { 0u64 }
+    let fs_num = if settings.fullscreen { 1u64 } else { 0u64 }
+    let text = "{\"scale\":\"$scale_name\",\"dar\":$dar_num,\"fullscreen\":$fs_num,\"last_rom\":\"${json_escape(settings.last_rom)}\"}"
+    persist_sav_atomic(path, std.bytes.of_str(text).view_of())?
+}
+
+priv fn settings_save_quiet(path: str, settings: SettingsState) needs { std.sys.Fs, std.sys.Stdio } {
+    let _ok = try {
+        settings_save(path, settings)?
+        true
+    } catch {
+        PersistError.AbortedBeforeRename => {
+            std.sys.Stdio.eprintln("genesis: cannot save settings file: $path")
+            false
+        },
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("genesis: cannot save settings file: $path")
+            false
+        },
+    }
+}
+
+priv fn absolute_path(path: str) -> str needs { std.sys.Env } {
+    absolute_path_from(path, std.sys.Env.var("PWD"))
+}
+
+priv fn absolute_path_from(path: str, pwd: Option<str>) -> str {
+    if path.starts_with("/") {
+        return path.clone()
+    }
+    if pwd is Option.Some(d) {
+        if !(d.is_empty()) {
+            return std.path.join(d, path)
+        }
+    }
+    path.clone()
+}

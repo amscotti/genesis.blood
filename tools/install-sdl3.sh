@@ -14,7 +14,7 @@ BUILD="${ROOT}/third_party/sdl3-build"
 
 mkdir -p "${CACHE}" "${PREFIX}"
 
-if [[ -f "${PREFIX}/lib/libSDL3.so" || -f "${PREFIX}/lib/libSDL3.a" ]] && [[ -f "${PREFIX}/include/SDL3/SDL.h" ]]; then
+if [[ -f "${PREFIX}/lib/libSDL3.so" || -f "${PREFIX}/lib/libSDL3.dylib" || -f "${PREFIX}/lib/libSDL3.a" ]] && [[ -f "${PREFIX}/include/SDL3/SDL.h" ]]; then
   if [[ -f "${PREFIX}/VERSION" ]] && [[ "$(cat "${PREFIX}/VERSION")" == "${VERSION}" ]]; then
     echo "${PREFIX}"
     exit 0
@@ -46,7 +46,8 @@ cmake -S "${SRC}" -B "${BUILD}" \
   -DSDL_TESTS=OFF \
   -DSDL_TEST_LIBRARY=OFF \
   -DSDL_EXAMPLES=OFF
-cmake --build "${BUILD}" -j"$(nproc)"
+jobs="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+cmake --build "${BUILD}" -j"${jobs}"
 cmake --install "${BUILD}"
 printf '%s\n' "${VERSION}" > "${PREFIX}/VERSION"
 echo "${PREFIX}"

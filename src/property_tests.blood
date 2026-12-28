@@ -1,0 +1,969 @@
+namespace genesis
+
+@tag("property")
+test "zip archives round-trip drawn payloads" {
+    verify.property(name: "zip_roundtrip", seed: 41u64, trials: 60u64, shrink_replays: 128u64) { mut t =>
+        let len = t.pick(301u64)
+        let payload = Vec.with_capacity<u8>(len)
+        let mut_i = 0u64
+        loop {
+            if mut_i >= len {
+                break
+            }
+            payload.push(std.Draw.draw<u8>(mut t))
+            mut_i += 1
+        }
+        let deflate = t.pick(2u64) == 1u64
+        let names = ["game.md"]
+        let payloads = [payload.clone()]
+        let archive = zip_build(names, payloads, deflate)
+        let extracted: Option<ZipRom> = try {
+            Option.Some(zip_extract_rom(archive.view_of())?)
+        } catch {
+            ZipError.Truncated => Option.None,
+            ZipError.Malformed => Option.None,
+            ZipError.Unsupported => Option.None,
+            ZipError.CrcMismatch => Option.None,
+            ZipError.TooLarge => Option.None,
+            std.Malformed { .. } => Option.None,
+        }
+        if extracted is Option.Some(rom) {
+            bytes_eq(rom.bytes, payload)
+        } else {
+            false
+        }
+    }
+}
+
+// --- Rewind ring model checking -------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+priv struct RingModel {
+    cap: u32
+}
+
+@derive(Eq, Hash)
+priv struct RingState {
+    items: Vec<u8>
+    last: i32
+}
+
+@derive(Copy, Eq, Hash)
+priv enum RingAct {
+    Push { value: u8 }
+    Pop
+}
+
+impl verify.Named<RingAct> for RingModel {
+    fn action_name(_m: Self, a: RingAct) -> str {
+        match a {
+            RingAct.Push { value } => "push ${value}",
+            RingAct.Pop => "pop",
+        }
+    }
+}
+
+impl verify.Model<RingState, RingAct> for RingModel {
+    fn init(_m: Self, mut out: Vec<RingState>) {
+        out.push(RingState { items: [], last: -1 })
+    }
+    fn actions(m: Self, s: RingState, mut out: Vec<RingAct>) {
+        for v in 0..3u8 {
+            out.push(RingAct.Push { value: v })
+        }
+        out.push(RingAct.Pop)
+    }
+    fn step(m: Self, s: RingState, a: RingAct) -> Option<RingState> {
+        match a {
+            RingAct.Push { value } => {
+                let mut_items = s.items.clone()
+                mut_items.push(value)
+                loop {
+                    if mut_items.len() <= m.cap.to_u64() {
+                        break
+                    }
+                    mut_items = mut_items.slice(1, mut_items.len())
+                }
+                Option.Some(RingState { items: mut_items, last: -1 })
+            },
+            RingAct.Pop => {
+                if s.items.len() == 0 {
+                    Option.Some(RingState { items: s.items.clone(), last: -1 })
+                } else {
+                    let last_idx = s.items.len() - 1
+                    let popped = s.items[last_idx].to_i32()
+                    Option.Some(RingState { items: s.items.slice(0, last_idx), last: popped })
+                }
+            },
+        }
+    }
+    fn check(_m: Self, s: RingState, mut _broken: Vec<verify.FailureId>) {}
+}
+
+priv struct RingSut {
+    ring: RewindRing
+    last: i32
+}
+
+impl verify.Sut<RingState, RingAct> for RingSut {
+    fn reset(mut sut: Self) {
+        sut.ring = rewind_new(3, 1024)
+        sut.last = -1
+    }
+    fn apply(mut sut: Self, a: RingAct) -> () fails { verify.Refused } {
+        sut.last = -1
+        match a {
+            RingAct.Push { value } => {
+                rewind_push(mut sut.ring, Vec.filled(1, value))
+            },
+            RingAct.Pop => {
+                if rewind_pop(mut sut.ring) is Option.Some(popped) {
+                    if popped.len() > 0 {
+                        sut.last = popped[0].to_i32()
+                    }
+                }
+            },
+        }
+        ()
+    }
+    fn observe(sut: Self) -> RingState {
+        let cap = sut.ring.slots.len()
+        let mut_items = Vec.new<u8>()
+        let mut_i = 0u64
+        loop {
+            if mut_i >= sut.ring.count {
+                break
+            }
+            let idx = (sut.ring.head + cap - sut.ring.count + mut_i) % cap
+            if sut.ring.slots[idx] is Option.Some(state) {
+                if state.len() > 0 {
+                    mut_items.push(state[0])
+                }
+            }
+            mut_i += 1
+        }
+        RingState { items: mut_items, last: sut.last }
+    }
+}
+
+@tag("property")
+test "rewind ring conforms to its model exhaustively" {
+    let sp = verify.spec<RingModel, RingState, RingAct>(RingModel { cap: 3 })
+    let space = sp.explore(.{ name: "rewind_ring" })
+    let mut_sut = RingSut { ring: rewind_new(3, 1024), last: -1 }
+    sp.conform(space, mut mut_sut, .{ name: "rewind_ring" })
+}
+
+// --- PNG round-trip --------------------------------------------------------------
+
+priv fn png_test_inflate_rgb(png: Vec<u8>) -> Option<Vec<u8>> {
+    if png.len() < 45 {
+        return Option.None
+    }
+    let mut_pos = 8u64
+    let mut_width = 0u64
+    let mut_height = 0u64
+    let mut_idat = Vec.new<u8>()
+    let mut_seen_iend = false
+    loop {
+        if mut_pos + 12 > png.len() {
+            return Option.None
+        }
+        let len64 = png[mut_pos].to_u64() << 24 | png[mut_pos + 1].to_u64() << 16 | png[mut_pos + 2].to_u64() << 8 | png[mut_pos + 3].to_u64()
+        let tag0 = png[mut_pos + 4]
+        let tag1 = png[mut_pos + 5]
+        let tag2 = png[mut_pos + 6]
+        let tag3 = png[mut_pos + 7]
+        let data_at = mut_pos + 8
+        if data_at + len64 + 4 > png.len() {
+            return Option.None
+        }
+        let stored_crc = png[data_at + len64].to_u32() << 24 | png[data_at + len64 + 1].to_u32() << 16 | png[data_at + len64 + 2].to_u32() << 8 | png[data_at + len64 + 3].to_u32()
+        let mut_crc_src = Vec.with_capacity<u8>(4 + len64)
+        crc_src_push4(mut mut_crc_src, tag0, tag1, tag2, tag3)
+        let mut_i = 0u64
+        loop {
+            if mut_i >= len64 {
+                break
+            }
+            crc_src_push1(mut mut_crc_src, png[data_at + mut_i])
+            mut_i += 1
+        }
+        if crc32_bytes(mut_crc_src) != stored_crc {
+            return Option.None
+        }
+        if tag0 == 0x49 && tag3 == 0x52 {
+            mut_width = png[data_at].to_u64() << 24 | png[data_at + 1].to_u64() << 16 | png[data_at + 2].to_u64() << 8 | png[data_at + 3].to_u64()
+            mut_height = png[data_at + 4].to_u64() << 24 | png[data_at + 5].to_u64() << 16 | png[data_at + 6].to_u64() << 8 | png[data_at + 7].to_u64()
+            if png[data_at + 8] != 8 || png[data_at + 9] != 2 {
+                return Option.None
+            }
+        } else if tag0 == 0x49 && tag1 == 0x44 && tag2 == 0x41 && tag3 == 0x54 {
+            let mut_j = 0u64
+            loop {
+                if mut_j >= len64 {
+                    break
+                }
+                mut_idat.push(png[data_at + mut_j])
+                mut_j += 1
+            }
+        } else if tag0 == 0x49 && tag1 == 0x45 && tag2 == 0x4E && tag3 == 0x44 {
+            mut_seen_iend = true
+        }
+        mut_pos = data_at + len64 + 4
+        if mut_seen_iend {
+            break
+        }
+    }
+    if !(mut_seen_iend) || mut_width == 0 || mut_height == 0 {
+        return Option.None
+    }
+    let raw: Option<Vec<u8>> = try {
+        Option.Some(std.compress.deflate.inflate_zlib(mut_idat.view_of(), std.compress.deflate.Options { max_out: (mut_width * 3 + 1) * mut_height })?)
+    } catch {
+        std.compress.deflate.Error.Malformed => Option.None,
+        std.compress.deflate.Error.Truncated => Option.None,
+        std.compress.deflate.Error.OutputTooLarge => Option.None,
+        std.compress.deflate.Error.ChecksumMismatch => Option.None,
+        std.compress.deflate.Error.BlockLimit => Option.None,
+        std.compress.deflate.Error.UnsupportedDictionary => Option.None,
+    }
+    if raw is Option.Some(data) {
+        let stride = mut_width * 3
+        if data.len() != (stride + 1) * mut_height {
+            return Option.None
+        }
+        let mut_out = Vec.with_capacity<u8>(stride * mut_height)
+        let mut_y = 0u64
+        loop {
+            if mut_y >= mut_height {
+                break
+            }
+            if data[mut_y * (stride + 1)] != 0 {
+                return Option.None
+            }
+            let mut_x = 0u64
+            loop {
+                if mut_x >= stride {
+                    break
+                }
+                mut_out.push(data[mut_y * (stride + 1) + 1 + mut_x])
+                mut_x += 1
+            }
+            mut_y += 1
+        }
+        return Option.Some(mut_out)
+    }
+    Option.None
+}
+
+priv fn crc_src_push4(mut v: Vec<u8>, a: u8, b: u8, c: u8, d: u8) {
+    v.push(a)
+    v.push(b)
+    v.push(c)
+    v.push(d)
+}
+
+priv fn crc_src_push1(mut v: Vec<u8>, a: u8) {
+    v.push(a)
+}
+
+
+@tag("property")
+test "PNG encoder round-trips drawn RGB images with valid chunk CRCs" {
+    verify.property(name: "png_roundtrip", seed: 97u64, trials: 40u64, shrink_replays: 128u64) { mut t =>
+        let w = t.pick(8u64) + 1
+        let h = t.pick(8u64) + 1
+        let rgb = Vec.with_capacity<u8>(w * h * 3)
+        let mut_i = 0u64
+        loop {
+            if mut_i >= w * h * 3 {
+                break
+            }
+            rgb.push(std.Draw.draw<u8>(mut t))
+            mut_i += 1
+        }
+        let png = png_encode_rgb(rgb, w.to_u32(), h.to_u32())
+        if png_test_inflate_rgb(png) is Option.Some(back) {
+            bytes_eq(back, rgb)
+        } else {
+            false
+        }
+    }
+}
+
+// --- Settings round-trip ----------------------------------------------------------
+
+@tag("property")
+test "settings survive a save/load round trip" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        verify.property(name: "settings_roundtrip", seed: 7u64, trials: 40u64, shrink_replays: 128u64) { mut t =>
+            let scale_names = ["integer", "aspect", "square"]
+            let scale_name = scale_names[t.pick(3u64)].clone()
+            let dar = t.pick(2u64) == 1u64
+            let fullscreen = t.pick(2u64) == 1u64
+            let pool = "abcXYZ019/.-_\"\\ "
+            let mut_rom: str = ""
+            let rom_len = t.pick(12u64)
+            let mut_i = 0u64
+            loop {
+                if mut_i >= rom_len {
+                    break
+                }
+                let ch: view str = pool[t.pick(pool.len())..]
+                let one: view str = ch[..1]
+                mut_rom.push(one)
+                mut_i += 1
+            }
+            let original = SettingsState {
+                scale_name
+                dar
+                fullscreen
+                last_rom: mut_rom
+            }
+            let saved = try {
+                settings_save("settings.json", original)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+                PersistError.AbortedBeforeRename => false,
+            }
+            if !(saved) {
+                return false
+            }
+            let loaded = settings_load("settings.json")
+            loaded.scale_name == original.scale_name
+                && loaded.dar == original.dar
+                && loaded.fullscreen == original.fullscreen
+                && loaded.last_rom == original.last_rom
+        }
+    }
+}
+
+// --- SRAM lane model --------------------------------------------------------------
+
+priv fn sram_model_index(lames: u8, addr: u32, start: u32) -> Option<u64> {
+    let off = addr - start
+    if lames == 0 {
+        Option.Some(off.to_u64())
+    } else if lames == 1 {
+        if (addr & 1) == 1 { Option.Some((off / 2).to_u64()) } else { Option.None }
+    } else if (addr & 1) == 0 {
+        Option.Some((off / 2).to_u64())
+    } else {
+        Option.None
+    }
+}
+
+@tag("property")
+test "SRAM byte lanes match a simple index model" {
+    verify.property(name: "sram_lanes", seed: 1234u64, trials: 40u64, shrink_replays: 128u64) { mut t =>
+        let lane = t.pick(3u64)
+        let mut_base = try {
+            synthetic_rom_sized(0x200000)?
+        } catch {
+            std.NotFound => Vec.new<u8>(),
+        }
+        if mut_base.is_empty() {
+            return false
+        }
+        let flags: u8 = if lane == 0 { 0xE0 } else if lane == 1 { 0xF8 } else { 0xF0 }
+        let hdr_ok = try {
+            write_sram_header(mut mut_base, flags, 0x20, 0x200000, 0x2000FF)?
+            true
+        } catch {
+            std.NotFound => false,
+        }
+        if !(hdr_ok) {
+            return false
+        }
+        let mut_cart = cartridge_blank()
+        let cart_ok = try {
+            mut_cart = cartridge_from_rom(mut_base)?
+            true
+        } catch {
+            CartridgeError.TooSmall => false,
+            CartridgeError.TooLarge => false,
+            CartridgeError.OddSize => false,
+            CartridgeError.BadHeader => false,
+            CartridgeError.UnsupportedHardware => false,
+            CartridgeError.InterleavedSmd => false,
+            CartridgeError.BadSavSize => false,
+        }
+        if !(cart_ok) {
+            return false
+        }
+        let mut_model = Vec.filled(128, 0u8)
+        let image = mut_cart.sram.clone()
+        mut_model = image
+        let mut_ok = true
+        let mut_i = 0u64
+        loop {
+            if mut_i >= 60 {
+                break
+            }
+            let addr = 0x200000u32 + t.pick(256u64).to_u32()
+            let value = std.Draw.draw<u8>(mut t)
+            cart_write8(mut mut_cart, addr, value)
+            if sram_model_index(lane.to_u8(), addr, 0x200000) is Option.Some(idx) {
+                let _old = std.Vec.replace(mut mut_model, idx, value) ?? 0u8
+            }
+            let got = cart_read8(mut_cart, addr)
+            let want = match sram_model_index(lane.to_u8(), addr, 0x200000) {
+                Option.Some(idx) => mut_model[idx],
+                Option.None => mut_cart.sram[0],
+            }
+            if sram_model_index(lane.to_u8(), addr, 0x200000) is Option.Some(_) {
+                if got != want {
+                    mut_ok = false
+                }
+            }
+            mut_i += 1
+        }
+        mut_ok
+    }
+}
+
+// --- PSG accumulator conservation ---------------------------------------------------
+
+@tag("property")
+test "PSG segment averaging conserves total energy across split syncs" {
+    verify.property(name: "psg_conservation", seed: 555u64, trials: 40u64, shrink_replays: 128u64) { mut t =>
+        let divider = t.uint_span(1u64, 300u64)
+        let att = t.pick(16u64)
+        let total = 240_000u64
+        let mut_a = psg_new()
+        psg_write(mut mut_a, 0, 0x80 | (divider & 0xF).to_u8())
+        psg_write(mut mut_a, 0, ((divider >> 4) & 0x3F).to_u8())
+        psg_write(mut mut_a, 0, 0x90 | att.to_u8())
+        let _avg_a = psg_run_until(mut mut_a, total.to_u32())
+        let total_a = mut_a.avg_l
+        let mut_b = psg_new()
+        psg_write(mut mut_b, 0, 0x80 | (divider & 0xF).to_u8())
+        psg_write(mut mut_b, 0, ((divider >> 4) & 0x3F).to_u8())
+        psg_write(mut mut_b, 0, 0x90 | att.to_u8())
+        let mut_b_total = 0i64
+        let mut_at = 0u64
+        loop {
+            if mut_at >= total {
+                break
+            }
+            let step = t.pick(50_000u64) + 1
+            let next = if mut_at + step > total { total } else { mut_at + step }
+            let _s = psg_run_until(mut mut_b, next.to_u32())
+            let piece = psg_take_average(mut mut_b)
+            mut_b_total = mut_b_total + (piece.0.to_i64() * ((next - mut_at).to_i64()))
+            mut_at = next
+        }
+        let diff = total_a - mut_b_total
+        let bound = total.to_i64() * 2 + 16
+        diff <= bound && diff >= (0i64 - bound)
+    }
+}
+
+// --- MCP session sequence model -----------------------------------------------------
+
+priv fn mcp_test_frame(reply: str) -> i32 {
+    let at: Option<u64> = try {
+        Option.Some(reply.find("frame=")?)
+    } catch {
+        std.NotFound => Option.None,
+    }
+    if at is Option.Some(start) {
+        let digits: view str = reply[start + 6..]
+        let mut_end = 0u64
+        loop {
+            if mut_end >= digits.len() {
+                break
+            }
+            let ch: view str = digits[mut_end..mut_end + 1]
+            if ch >= "0" && ch <= "9" {
+                mut_end += 1
+            } else {
+                break
+            }
+        }
+        if mut_end == 0 {
+            return -1
+        }
+        let num: view str = digits[..mut_end]
+        if parse_u32(num.to_owned()) is Option.Some(v) {
+            return v.to_i32()
+        }
+    }
+    -1
+}
+
+@tag("property")
+test "MCP random action sequences keep frame accounting" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        verify.property(name: "mcp_sequences", seed: 2024u64, trials: 25u64, shrink_replays: 128u64) { mut t =>
+            let rom: Option<Vec<u8>> = try {
+                Option.Some(phase6_rom()?)
+            } catch {
+                std.NotFound => Option.None,
+            }
+            if rom is Option.None {
+                return false
+            }
+            let rom_bytes = if rom is Option.Some(r) { r } else { Vec.new<u8>() }
+            let wrote = try {
+                std.sys.Fs.write("game.md", rom_bytes)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !(wrote) {
+                return false
+            }
+            let mut_session = mcp_session_new([], [])
+            let load_reply = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_load\",\"arguments\":{\"path\":\"game.md\"}}}")
+            if load_reply.contains("isError\":true") {
+                return false
+            }
+            let mut_model_frame = 0i32
+            let mut_ok = true
+            let mut_i = 0u64
+            loop {
+                if mut_i >= 30 {
+                    break
+                }
+                let action = t.pick(6u64)
+                if action == 0 {
+                    let n = t.pick(5u64)
+                    let reply = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_step\",\"arguments\":{\"frames\":$n}}}")
+                    if reply.contains("isError\":true") {
+                        mut_ok = false
+                    }
+                    mut_model_frame = mut_model_frame + (if n == 0 { 1i32 } else { n.to_i32() })
+                } else if action == 1 {
+                    let _reply = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_reset\",\"arguments\":{}}}")
+                    mut_model_frame = 0
+                } else if action == 2 {
+                    let port = t.pick(2u64)
+                    let buttons = t.pick(65536u64)
+                    let reply = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_input\",\"arguments\":{\"port\":$port,\"buttons\":$buttons}}}")
+                    if reply.contains("isError\":true") {
+                        mut_ok = false
+                    }
+                } else if action == 3 {
+                    let reply = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_step\",\"arguments\":{\"frames\":\"bad\"}}}")
+                    if !(reply.contains("isError\":true")) {
+                        mut_ok = false
+                    }
+                } else if action == 4 {
+                    let addr = t.pick(65536u64)
+                    let reply = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_read_memory\",\"arguments\":{\"address\":$addr,\"length\":4}}}")
+                    if reply.contains("isError\":true") {
+                        mut_ok = false
+                    }
+                } else {
+                    let reply = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_input\",\"arguments\":{\"port\":257,\"buttons\":1}}}")
+                    if !(reply.contains("isError\":true")) {
+                        mut_ok = false
+                    }
+                }
+                let status = mcp_handle_line(mut mut_session, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"genesis_status\",\"arguments\":{}}}")
+                if mcp_test_frame(status) != mut_model_frame {
+                    mut_ok = false
+                }
+                mut_i += 1
+            }
+            mut_ok
+        }
+    }
+}
+
+// --- CRC32 differential ------------------------------------------------------------
+
+@tag("property")
+test "hand-rolled PNG CRC32 agrees with std.hash.crc32" {
+    verify.property(name: "crc32_differential", seed: 777u64, trials: 60u64, shrink_replays: 128u64) { mut t =>
+        let len = t.pick(257u64)
+        let data = Vec.with_capacity<u8>(len)
+        let mut_i = 0u64
+        loop {
+            if mut_i >= len {
+                break
+            }
+            data.push(std.Draw.draw<u8>(mut t))
+            mut_i += 1
+        }
+        crc32_bytes(data) == std.hash.crc32(data.view_of())
+    }
+}
+
+// --- Header field decode model -----------------------------------------------------
+
+@tag("property")
+test "header numeric fields decode exactly the drawn values" {
+    verify.property(name: "header_fields", seed: 31337u64, trials: 40u64, shrink_replays: 128u64) { mut t =>
+        let rom_start = std.Draw.draw<u32>(mut t)
+        let rom_end = std.Draw.draw<u32>(mut t)
+        let ram_start = std.Draw.draw<u32>(mut t)
+        let ram_end = std.Draw.draw<u32>(mut t)
+        let sram_start = std.Draw.draw<u32>(mut t)
+        let sram_end = std.Draw.draw<u32>(mut t)
+        let mut_rom: Vec<u8> = try {
+            synthetic_rom_sized(1024)?
+        } catch {
+            std.NotFound => Vec.new<u8>(),
+        }
+        if mut_rom.is_empty() {
+            return false
+        }
+        let poked = try {
+            write_u32_be(mut mut_rom, 416, rom_start)?
+            write_u32_be(mut mut_rom, 420, rom_end)?
+            write_u32_be(mut mut_rom, 424, ram_start)?
+            write_u32_be(mut mut_rom, 428, ram_end)?
+            write_u32_be(mut mut_rom, 436, sram_start)?
+            write_u32_be(mut mut_rom, 440, sram_end)?
+            true
+        } catch {
+            std.NotFound => false,
+        }
+        if !(poked) {
+            return false
+        }
+        let parsed: Option<Header> = try {
+            Option.Some(parse_header(mut_rom.view_of())?)
+        } catch {
+            HeaderError.TooSmall => Option.None,
+            HeaderError.BadConsole => Option.None,
+            std.Malformed { .. } => Option.None,
+        }
+        if parsed is Option.Some(header) {
+            header.rom_start == rom_start
+                && header.rom_end == rom_end
+                && header.ram_start == ram_start
+                && header.ram_end == ram_end
+                && header.sram_start == sram_start
+                && header.sram_end == sram_end
+        } else {
+            false
+        }
+    }
+}
+
+// --- BadSavSize boundaries -----------------------------------------------------------
+
+@tag("property")
+test "battery save size mismatches fail loudly and exact sizes load" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        verify.property(name: "bad_sav_size", seed: 4242u64, trials: 30u64, shrink_replays: 128u64) { mut t =>
+            let rom: Option<Vec<u8>> = try {
+                Option.Some(synthetic_rom_sized(0x200000)?)
+            } catch {
+                std.NotFound => Option.None,
+            }
+            if rom is Option.None {
+                return false
+            }
+            let mut_rom = if rom is Option.Some(r) { r } else { Vec.new<u8>() }
+            let hdr_ok = try {
+                write_sram_header(mut mut_rom, 0xF8, 0x20, 0x200001, 0x2000FF)?
+                true
+            } catch {
+                std.NotFound => false,
+            }
+            if !(hdr_ok) {
+                return false
+            }
+            let expected = 128u64
+            let case_pick = t.pick(4u64)
+            let sav_len = if case_pick == 0 {
+                expected - 1
+            } else if case_pick == 1 {
+                expected
+            } else if case_pick == 2 {
+                expected + 1
+            } else {
+                t.pick(300u64)
+            }
+            let wrote_rom = try {
+                std.sys.Fs.write("game.md", mut_rom)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !(wrote_rom) {
+                return false
+            }
+            let mut_sav = Vec.filled(sav_len, 0x11u8)
+            if sav_len > 0 {
+                let _f = std.Vec.replace(mut mut_sav, 0, 0xA5u8) ?? 0u8
+            }
+            let wrote_sav = try {
+                if case_pick == 3 && sav_len == 9999 {
+                    true
+                } else {
+                    std.sys.Fs.write("game.sav", mut_sav)?
+                    true
+                }
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !(wrote_sav) {
+                return false
+            }
+            let code = try {
+                let cart = load_cartridge_path("game.md")?
+                if cart.sram.len() > 0 && cart.sram[0] == 0xA5 { 1u32 } else { 0u32 }
+            } catch {
+                LoadFailure.Cart(CartridgeError.BadSavSize) => 2u32,
+                LoadFailure.Load(_) => 3u32,
+                LoadFailure.Cart(_) => 4u32,
+                LoadFailure.Io { .. } => 5u32,
+            }
+            if case_pick == 1 {
+                code == 1u32
+            } else {
+                code == 2u32
+            }
+        }
+    }
+}
+
+// --- Input script generation model ---------------------------------------------------
+
+@tag("property")
+test "generated input scripts parse back to the drawn spans" {
+    verify.property(name: "input_script", seed: 60606u64, trials: 40u64, shrink_replays: 128u64) { mut t =>
+        let names = ["UP", "DOWN", "LEFT", "RIGHT", "A", "B", "C", "X", "Y", "Z", "START", "MODE"]
+        let bits = [0x0010u16, 0x0020u16, 0x0040u16, 0x0080u16, 0x0002u16, 0x0001u16, 0x0100u16, 0x0400u16, 0x0200u16, 0x0800u16, 0x0008u16, 0x0004u16]
+        let mut_text: str = "# generated\n"
+        let mut_expect0 = Vec.new<InputSpan>()
+        let mut_expect1 = Vec.new<InputSpan>()
+        let span_count = t.pick(4u64)
+        let mut_s = 0u64
+        let mut_ok = true
+        loop {
+            if mut_s >= span_count {
+                break
+            }
+            let player = t.pick(2u64)
+            let start = (t.pick(50u64) + 1).to_u32()
+            let end = start + t.pick(11u64).to_u32()
+            let mut_bits = t.pick(4096u64).to_u32()
+            if mut_bits == 0 {
+                mut_bits = 1
+            }
+            let mut_mask = 0u16
+            let mut_line: str = ""
+            if player == 1 {
+                mut_line.push("P2:")
+            } else if t.pick(2u64) == 1u64 {
+                mut_line.push("P1:")
+            }
+            mut_line.push("$start-$end")
+            let mut_b = 0u64
+            loop {
+                if mut_b >= 12 {
+                    break
+                }
+                if (mut_bits & (1u32 << mut_b.to_u32())) != 0 {
+                    mut_mask = mut_mask | bits[mut_b]
+                    let sep = if mut_b == 0 { " " } else {
+                        let s_pick = t.pick(3u64)
+                        if s_pick == 0 { " " } else if s_pick == 1 { "  " } else { "\t" }
+                    }
+                    mut_line.push(sep)
+                    let nm = names[mut_b]
+                    if t.pick(2u64) == 1u64 {
+                        mut_line.push(std.text.ascii_lower_str(nm))
+                    } else {
+                        mut_line.push(nm)
+                    }
+                }
+                mut_b += 1
+            }
+            if t.pick(3u64) == 0u64 {
+                mut_line.push(" # note")
+            }
+            mut_text.push(mut_line)
+            mut_text.push("\n")
+            let span = InputSpan { start, end, mask: mut_mask }
+            if player == 1 {
+                mut_expect1.push(span)
+            } else {
+                mut_expect0.push(span)
+            }
+            mut_s += 1
+        }
+        if parse_input_script(mut_text) is Option.Some(pair) {
+            if pair.0.len() != mut_expect0.len() || pair.1.len() != mut_expect1.len() {
+                mut_ok = false
+            } else {
+                let mut_j = 0u64
+                loop {
+                    if mut_j >= mut_expect0.len() {
+                        break
+                    }
+                    if !(pair.0[mut_j] == mut_expect0[mut_j]) {
+                        mut_ok = false
+                    }
+                    mut_j += 1
+                }
+                let mut_k = 0u64
+                loop {
+                    if mut_k >= mut_expect1.len() {
+                        break
+                    }
+                    if !(pair.1[mut_k] == mut_expect1[mut_k]) {
+                        mut_ok = false
+                    }
+                    mut_k += 1
+                }
+            }
+            mut_ok
+        } else {
+            false
+        }
+    }
+}
+
+// --- Settings path model ---------------------------------------------------------------
+
+@tag("property")
+test "settings path selection matches the XDG/HOME model" {
+    verify.property(name: "settings_path", seed: 8181u64, trials: 60u64, shrink_replays: 128u64) { mut t =>
+        let pool: Vec<Option<str>> = [Option.None, Option.Some(""), Option.Some("relative"), Option.Some("/abs"), Option.Some("/abs/")]
+        let xdg = pool[t.pick(5u64)].clone()
+        let home = pool[t.pick(5u64)].clone()
+        let mut_expected = "settings.json"
+        if xdg is Option.Some(v) {
+            if v.starts_with("/") {
+                mut_expected = "${v}/genesis.blood/settings.json"
+            }
+        }
+        if mut_expected == "settings.json" {
+            if home is Option.Some(v) {
+                if !(v.is_empty()) {
+                    mut_expected = "${v}/.config/genesis.blood/settings.json"
+                }
+            }
+        }
+        settings_path_from(xdg, home) == mut_expected
+    }
+}
+
+// --- Power-cycle invariants --------------------------------------------------------------
+
+@tag("property")
+test "power cycle preserves battery bytes and resets runtime state" {
+    verify.property(name: "power_cycle", seed: 99u64, trials: 40u64, shrink_replays: 128u64) { mut t =>
+        let mut_rom: Vec<u8> = try {
+            synthetic_rom_sized(0x200000)?
+        } catch {
+            std.NotFound => Vec.new<u8>(),
+        }
+        if mut_rom.is_empty() {
+            return false
+        }
+        let hdr_ok = try {
+            write_sram_header(mut mut_rom, 0xF8, 0x20, 0x200001, 0x2000FF)?
+            true
+        } catch {
+            std.NotFound => false,
+        }
+        if !(hdr_ok) {
+            return false
+        }
+        let mut_cart = cartridge_blank()
+        let cart_ok = try {
+            mut_cart = cartridge_from_rom(mut_rom)?
+            true
+        } catch {
+            CartridgeError.TooSmall => false,
+            CartridgeError.TooLarge => false,
+            CartridgeError.OddSize => false,
+            CartridgeError.BadHeader => false,
+            CartridgeError.UnsupportedHardware => false,
+            CartridgeError.InterleavedSmd => false,
+            CartridgeError.BadSavSize => false,
+        }
+        if !(cart_ok) {
+            return false
+        }
+        let addr = 0x200001u32 + (t.pick(64u64).to_u32() * 2)
+        let value = std.Draw.draw<u8>(mut t)
+        cart_write8(mut mut_cart, addr, value)
+        mut_cart.banks[0] = std.Draw.draw<u8>(mut t)
+        mut_cart.sram_locked = true
+        mut_cart.sram_dirty = true
+        cart_power_cycle(mut mut_cart)
+        mut_cart.banks[0] == 0
+            && !(mut_cart.sram_locked)
+            && !(mut_cart.sram_dirty)
+            && mut_cart.sram_enabled
+            && cart_read8(mut_cart, addr) == value
+    }
+}
+
+// --- Live rewind semantics ---------------------------------------------------------------
+
+@tag("property")
+test "live rewind lands on the modeled snapshot or fails atomically" {
+    verify.property(name: "live_rewind", seed: 2718u64, trials: 30u64, shrink_replays: 128u64) { mut t =>
+        let rom: Option<Vec<u8>> = try {
+            Option.Some(phase6_counting_rom()?)
+        } catch {
+            std.NotFound => Option.None,
+        }
+        if rom is Option.None {
+            return false
+        }
+        let rom_bytes = if rom is Option.Some(r) { r } else { Vec.new<u8>() }
+        let mut_machine = live_boot(cartridge_from_rom(rom_bytes.clone())?, RegionSelect.NtscU, -1, "")
+        let mut_oracle = Vec.new<Vec<u8>>()
+        mut_oracle.push(Vec.new<u8>())
+        let steps = (t.pick(12u64) + 1).to_u32()
+        let mut_f = 0u32
+        loop {
+            if mut_f >= steps {
+                break
+            }
+            live_step_frame(mut mut_machine)
+            mut_oracle.push(live_save(mut_machine))
+            mut_f += 1
+        }
+        let current = mut_machine.frame
+        let before = live_save(mut_machine)
+        let back = t.pick(30u64).to_u32()
+        let rewound = live_rewind(mut mut_machine, back)
+        if back == 0 {
+            return !rewound && mut_machine.frame == current
+        }
+        let target = current - std.num.min(back, current)
+        let mut_oldest: Option<u32> = Option.None
+        let mut_expected: Option<u32> = Option.None
+        let mut_s = 2u32
+        loop {
+            if mut_s > current {
+                break
+            }
+            if mut_oldest is Option.None {
+                mut_oldest = Option.Some(mut_s)
+            }
+            if mut_s <= target {
+                mut_expected = Option.Some(mut_s)
+            }
+            mut_s += 2
+        }
+        if mut_oldest is Option.None {
+            return !rewound && mut_machine.frame == current
+        }
+        let oldest_frame = if mut_oldest is Option.Some(v) { v } else { 0u32 }
+        if oldest_frame > target {
+            return !rewound && mut_machine.frame == current && bytes_eq(live_save(mut_machine), before)
+        }
+        if mut_expected is Option.Some(expected_frame) {
+            rewound
+                && mut_machine.frame == expected_frame
+                && bytes_eq(live_save(mut_machine), mut_oracle[expected_frame.to_u64()])
+        } else {
+            false
+        }
+    }
+}

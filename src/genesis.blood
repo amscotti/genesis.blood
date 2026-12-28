@@ -53,13 +53,26 @@ priv fn z80_genesis_read(mut bus: Z80Bus, addr: u16) -> u8 {
     if addr < 0x8000 {
         if addr >= 0x7F00 {
             z80_genesis_bus_wait(mut bus)
+            let master = (bus.genesis_tstates * 15).to_u32()
+            return match addr & 0xFD {
+                0x00 => (vdp_data_read(mut bus.genesis_vdp) >> 8).to_u8(),
+                0x01 => (vdp_data_read(mut bus.genesis_vdp) & 0xFF).to_u8(),
+                0x04 => ((vdp_status_read(mut bus.genesis_vdp, master) >> 8) & 3).to_u8() | 0xFC,
+                0x05 => (vdp_status_read(mut bus.genesis_vdp, master) & 0xFF).to_u8(),
+                0x08 | 0x0C => (vdp_hvc_read(bus.genesis_vdp, master) >> 8).to_u8(),
+                0x09 | 0x0D => (vdp_hvc_read(bus.genesis_vdp, master) & 0xFF).to_u8(),
+                _ => 0xFF,
+            }
         }
         return 0xFF
     }
     z80_genesis_bus_wait(mut bus)
     let mapped = bus.genesis_bank | (addr.to_u32() & 0x7FFF)
-    if mapped < bus.genesis_rom.len().to_u32() {
-        return bus.genesis_rom[mapped.to_u64()]
+    if mapped < 0x400000 {
+        if bus.genesis_rom.is_empty() {
+            return 0xFF
+        }
+        return bus.genesis_rom[(mapped.to_u64() % bus.genesis_rom.len())]
     }
     if mapped >= 0xE00000 && mapped < 0x1000000 {
         return 0xFF
@@ -82,10 +95,22 @@ priv fn z80_genesis_write(mut bus: Z80Bus, addr: u16, value: u8) {
     }
     if addr >= 0x7F00 && addr < 0x8000 {
         z80_genesis_bus_wait(mut bus)
-        if (addr & 0xFF) == 0x11 {
-            z80_genesis_audio_sync(mut bus)
-            let master = (bus.genesis_tstates * 15).to_u32()
-            psg_write(mut bus.genesis_psg, master, value)
+        let word = (value.to_u16() << 8) | value.to_u16()
+        match addr & 0xFC {
+            0x00 => {
+                vdp_data_write(mut bus.genesis_vdp, word)
+            },
+            0x04 => {
+                let _kick = vdp_ctrl_write(mut bus.genesis_vdp, word)
+            },
+            0x10 | 0x14 => {
+                if (addr & 1) != 0 {
+                    z80_genesis_audio_sync(mut bus)
+                    let master = (bus.genesis_tstates * 15).to_u32()
+                    psg_write(mut bus.genesis_psg, master, value)
+                }
+            },
+            _ => {},
         }
     }
     if addr >= 0x8000 {

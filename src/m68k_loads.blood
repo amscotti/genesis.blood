@@ -191,9 +191,6 @@ priv fn m68k_op_moveq(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails 
 
 priv fn m68k_op_movem(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails { GroupZero } {
     let size: u64 = if (opcode & 0x40) != 0 { 4 } else { 2 }
-    if size == 4 {
-        cpu.refresh_skip = true
-    }
     let kind = ea_kind(opcode & 0x3F)
     let register = opcode & 7
     let mask = m68k_extension(mut cpu, mut bus)?
@@ -248,6 +245,9 @@ priv fn m68k_op_movem(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails 
             }
             continue(index + 1, address)
         }
+        if size == 4 {
+            cpu.refresh_skip = true
+        }
         return
     }
     if kind == EA_PRE {
@@ -273,6 +273,9 @@ priv fn m68k_op_movem(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails 
             }
             continue(bit + 1, address)
         }
+        if size == 4 {
+            cpu.refresh_skip = true
+        }
         return
     }
     let address0 = m68k_ea_address(mut cpu, mut bus, kind, register, 2)?
@@ -292,6 +295,9 @@ priv fn m68k_op_movem(mut cpu: M68k, mut bus: M68kBus, opcode: u16) -> () fails 
             continue(index + 1, u32_add(address, size.to_u32()))
         }
         continue(index + 1, address)
+    }
+    if size == 4 {
+        cpu.refresh_skip = true
     }
 }
 

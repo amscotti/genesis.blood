@@ -20,11 +20,11 @@ priv fn vdp_tile_pixel(vdp: Vdp, name: u16, row: u16, col: u16, hflip: bool, vfl
     }
 }
 
-priv fn vdp_name_offset(size: u8, v_line: u16, column: u8, hflip: bool, vflip: bool) -> u16 {
+priv fn vdp_name_offset(size: u8, v_line: u16, column: u8, hflip: bool, vflip: bool, im2: bool) -> u16 {
     let width = ((size >> 2) & 3).to_u16()
     let height = (size & 3).to_u16()
     let mut_vcol = column.to_u16()
-    let mut_vrow = v_line >> 3
+    let mut_vrow = if im2 { v_line >> 4 } else { v_line >> 3 }
     if hflip {
         mut_vcol = width - mut_vcol
     }
@@ -165,8 +165,8 @@ priv fn vdp_merge_bgobj_ste(bx: u8, sx: u8) -> u8 {
     mut_c
 }
 
-priv fn vdp_draw_plane_tile(mut vdp: Vdp, dest_a: bool, x: u16, attr: u16, row: u16, im2: bool) {
-    let name = attr & 0x07FF
+priv fn vdp_draw_plane_tile(mut vdp: Vdp, dest_a: bool, x: i32, attr: u16, row: u16, im2: bool) {
+    let name = if im2 { attr & 0x03FF } else { attr & 0x07FF }
     let hflip = (attr & 0x0800) != 0
     let vflip = (attr & 0x1000) != 0
     let pal = ((attr >> 13) & 3).to_u8()
@@ -178,18 +178,21 @@ priv fn vdp_draw_plane_tile(mut vdp: Vdp, dest_a: bool, x: u16, attr: u16, row: 
             break
         }
         let pix = vdp_tile_pixel(vdp, name, row, mut_col, hflip, vflip, im2)
-        let value = if pix == 0 { 0u8 } else { atex | pix }
-        let idx = (0x20 + x + mut_col).to_u64()
-        if dest_a {
-            vdp.linebuf_a[idx] = value
-        } else {
-            vdp.linebuf_b[idx] = value
+        let value = atex | pix
+        let idx_i = 0x20 + x + mut_col.to_i32()
+        if idx_i >= 0 && idx_i < 384 {
+            let idx = idx_i.to_u64()
+            if dest_a {
+                vdp.linebuf_a[idx] = value
+            } else {
+                vdp.linebuf_b[idx] = value
+            }
         }
         mut_col += 1
     }
 }
 
-priv fn vdp_draw_column(mut vdp: Vdp, dest_a: bool, x: u16, attr_pair_addr: u16, row: u16, im2: bool) {
+priv fn vdp_draw_column(mut vdp: Vdp, dest_a: bool, x: i32, attr_pair_addr: u16, row: u16, im2: bool) {
     let attr0 = vdp_vram_word(vdp, attr_pair_addr)
     let attr1 = vdp_vram_word(vdp, attr_pair_addr + 2)
     vdp_draw_plane_tile(mut vdp, dest_a, x, attr0, row, im2)
@@ -208,8 +211,8 @@ priv fn vdp_clear_linebufs(mut vdp: Vdp) {
     }
 }
 
-priv fn vdp_render_plane_b(mut vdp: Vdp, line: u16, im2: bool) {
-    let hscroll_addr = vdp.hscb + ((line & vdp.hscroll_mask.to_u16()) << 2)
+priv fn vdp_render_plane_b(mut vdp: Vdp, line: u16, orig_line: u16, im2: bool) {
+    let hscroll_addr = vdp.hscb + ((orig_line & vdp.hscroll_mask.to_u16()) << 2)
     let xscroll = vdp_vram_word(vdp, hscroll_addr + 2)
     let yscroll = if (vdp.regs[11] & 0x04) != 0 {
         if vdp_h40(vdp) {
@@ -223,16 +226,15 @@ priv fn vdp_render_plane_b(mut vdp: Vdp, line: u16, im2: bool) {
     let shift = xscroll & 0x0F
     let pf_col = vdp.playfield_col_mask.to_u16()
     let mut_index = pf_col + 1 - ((xscroll >> 4) & pf_col)
-    let row_mask = vdp.playfield_row_mask
+    let row_mask = if im2 { (vdp.playfield_row_mask << 1) | 1 } else { vdp.playfield_row_mask }
     let mut_v_line = (line + yscroll) & row_mask
-    let nt_row = vdp.ntbb + (((mut_v_line >> 3) << vdp.playfield_shift) & 0x1FC0)
+    let nt_row = vdp.ntbb + ((((if im2 { mut_v_line >> 4 } else { mut_v_line >> 3 })) << vdp.playfield_shift) & 0x1FC0)
     let pix_row = if im2 { mut_v_line & 15 } else { mut_v_line & 7 }
     let end = vdp.viewport_w >> 4
-    let mut_dst_x = if shift != 0 { shift } else { 0 }
+    let mut_dst_x = shift.to_i32()
     if shift != 0 {
         let attr_addr = nt_row + (((mut_index - 1) & pf_col) << 2)
-        vdp_draw_column(mut vdp, false, mut_dst_x, attr_addr, pix_row, im2)
-        mut_dst_x = mut_dst_x + 16
+        vdp_draw_column(mut vdp, false, mut_dst_x - 16, attr_addr, pix_row, im2)
     }
     let mut_column = 0u16
     loop {
@@ -244,6 +246,14 @@ priv fn vdp_render_plane_b(mut vdp: Vdp, line: u16, im2: bool) {
         mut_index += 1
         mut_dst_x += 16
         mut_column += 1
+    }
+}
+
+priv fn vdp_vs_partial_yscroll(vdp: Vdp) -> u16 {
+    if vdp_h40(vdp) {
+        vdp_vsram_word(vdp, 76) & vdp_vsram_word(vdp, 78)
+    } else {
+        0
     }
 }
 
@@ -256,22 +266,22 @@ priv fn vdp_vs_yscroll(vdp: Vdp, plane_b: bool, column: u16) -> u16 {
     }
 }
 
-priv fn vdp_render_plane_b_vs(mut vdp: Vdp, line: u16, im2: bool) {
-    let hscroll_addr = vdp.hscb + ((line & vdp.hscroll_mask.to_u16()) << 2)
+priv fn vdp_render_plane_b_vs(mut vdp: Vdp, line: u16, orig_line: u16, im2: bool) {
+    let hscroll_addr = vdp.hscb + ((orig_line & vdp.hscroll_mask.to_u16()) << 2)
     let xscroll = vdp_vram_word(vdp, hscroll_addr + 2)
     let shift = xscroll & 0x0F
     let pf_col = vdp.playfield_col_mask.to_u16()
     let mut_index = pf_col + 1 - ((xscroll >> 4) & pf_col)
     let end = vdp.viewport_w >> 4
-    let mut_dst_x = if shift != 0 { shift } else { 0 }
+    let mut_dst_x = shift.to_i32()
     if shift != 0 {
-        let yscroll = vdp_vs_yscroll(vdp, true, 0)
-        let mut_v_line = (line + yscroll) & vdp.playfield_row_mask
-        let nt_row = vdp.ntbb + (((mut_v_line >> 3) << vdp.playfield_shift) & 0x1FC0)
+        let yscroll = vdp_vs_partial_yscroll(vdp)
+        let row_mask = if im2 { (vdp.playfield_row_mask << 1) | 1 } else { vdp.playfield_row_mask }
+        let mut_v_line = (line + yscroll) & row_mask
+        let nt_row = vdp.ntbb + ((((if im2 { mut_v_line >> 4 } else { mut_v_line >> 3 })) << vdp.playfield_shift) & 0x1FC0)
         let pix_row = if im2 { mut_v_line & 15 } else { mut_v_line & 7 }
         let attr_addr = nt_row + (((mut_index - 1) & pf_col) << 2)
-        vdp_draw_column(mut vdp, false, mut_dst_x, attr_addr, pix_row, im2)
-        mut_dst_x += 16
+        vdp_draw_column(mut vdp, false, mut_dst_x - 16, attr_addr, pix_row, im2)
     }
     let mut_column = 0u16
     loop {
@@ -279,8 +289,9 @@ priv fn vdp_render_plane_b_vs(mut vdp: Vdp, line: u16, im2: bool) {
             break
         }
         let yscroll = vdp_vs_yscroll(vdp, true, mut_column)
-        let mut_v_line = (line + yscroll) & vdp.playfield_row_mask
-        let nt_row = vdp.ntbb + (((mut_v_line >> 3) << vdp.playfield_shift) & 0x1FC0)
+        let row_mask = if im2 { (vdp.playfield_row_mask << 1) | 1 } else { vdp.playfield_row_mask }
+        let mut_v_line = (line + yscroll) & row_mask
+        let nt_row = vdp.ntbb + ((((if im2 { mut_v_line >> 4 } else { mut_v_line >> 3 })) << vdp.playfield_shift) & 0x1FC0)
         let pix_row = if im2 { mut_v_line & 15 } else { mut_v_line & 7 }
         let attr_addr = nt_row + ((mut_index & pf_col) << 2)
         vdp_draw_column(mut vdp, false, mut_dst_x, attr_addr, pix_row, im2)
@@ -290,22 +301,21 @@ priv fn vdp_render_plane_b_vs(mut vdp: Vdp, line: u16, im2: bool) {
     }
 }
 
-priv fn vdp_render_plane_a(mut vdp: Vdp, line: u16, start: u16, end: u16, im2: bool) {
-    let hscroll_addr = vdp.hscb + ((line & vdp.hscroll_mask.to_u16()) << 2)
+priv fn vdp_render_plane_a(mut vdp: Vdp, line: u16, orig_line: u16, start: u16, end: u16, im2: bool) {
+    let hscroll_addr = vdp.hscb + ((orig_line & vdp.hscroll_mask.to_u16()) << 2)
     let xscroll = vdp_vram_word(vdp, hscroll_addr)
     let yscroll = vdp_vsram_word(vdp, 0)
     let shift = xscroll & 0x0F
     let pf_col = vdp.playfield_col_mask.to_u16()
     let mut_index = pf_col + start + 1 - ((xscroll >> 4) & pf_col)
-    let mut_v_line = (line + yscroll) & vdp.playfield_row_mask
-    let nt_row = vdp.ntab + (((mut_v_line >> 3) << vdp.playfield_shift) & 0x1FC0)
+    let row_mask = if im2 { (vdp.playfield_row_mask << 1) | 1 } else { vdp.playfield_row_mask }
+    let mut_v_line = (line + yscroll) & row_mask
+    let nt_row = vdp.ntab + ((((if im2 { mut_v_line >> 4 } else { mut_v_line >> 3 })) << vdp.playfield_shift) & 0x1FC0)
     let pix_row = if im2 { mut_v_line & 15 } else { mut_v_line & 7 }
-    let mut_dst_x = (start << 4) + shift
     if shift != 0 {
         let fetch = if start != 0 { mut_index } else { mut_index - 1 }
         let attr_addr = nt_row + ((fetch & pf_col) << 2)
-        vdp_draw_column(mut vdp, true, mut_dst_x, attr_addr, pix_row, im2)
-        mut_dst_x += 16
+        vdp_draw_column(mut vdp, true, ((start.to_i32() << 4) + shift.to_i32()) - 16, attr_addr, pix_row, im2)
     }
     let mut_column = start
     loop {
@@ -313,26 +323,27 @@ priv fn vdp_render_plane_a(mut vdp: Vdp, line: u16, start: u16, end: u16, im2: b
             break
         }
         let attr_addr = nt_row + ((mut_index & pf_col) << 2)
-        vdp_draw_column(mut vdp, true, (mut_column << 4) + shift, attr_addr, pix_row, im2)
+        vdp_draw_column(mut vdp, true, (mut_column.to_i32() << 4) + shift.to_i32(), attr_addr, pix_row, im2)
         mut_index += 1
         mut_column += 1
     }
 }
 
-priv fn vdp_render_plane_a_vs(mut vdp: Vdp, line: u16, start: u16, end: u16, im2: bool) {
-    let hscroll_addr = vdp.hscb + ((line & vdp.hscroll_mask.to_u16()) << 2)
+priv fn vdp_render_plane_a_vs(mut vdp: Vdp, line: u16, orig_line: u16, start: u16, end: u16, im2: bool) {
+    let hscroll_addr = vdp.hscb + ((orig_line & vdp.hscroll_mask.to_u16()) << 2)
     let xscroll = vdp_vram_word(vdp, hscroll_addr)
     let shift = xscroll & 0x0F
     let pf_col = vdp.playfield_col_mask.to_u16()
     let mut_index = pf_col + start + 1 - ((xscroll >> 4) & pf_col)
     if shift != 0 {
-        let yscroll = vdp_vs_yscroll(vdp, false, start)
-        let mut_v_line = (line + yscroll) & vdp.playfield_row_mask
-        let nt_row = vdp.ntab + (((mut_v_line >> 3) << vdp.playfield_shift) & 0x1FC0)
+        let yscroll = vdp_vs_partial_yscroll(vdp)
+        let row_mask = if im2 { (vdp.playfield_row_mask << 1) | 1 } else { vdp.playfield_row_mask }
+        let mut_v_line = (line + yscroll) & row_mask
+        let nt_row = vdp.ntab + ((((if im2 { mut_v_line >> 4 } else { mut_v_line >> 3 })) << vdp.playfield_shift) & 0x1FC0)
         let pix_row = if im2 { mut_v_line & 15 } else { mut_v_line & 7 }
         let fetch = if start != 0 { mut_index } else { mut_index - 1 }
         let attr_addr = nt_row + ((fetch & pf_col) << 2)
-        vdp_draw_column(mut vdp, true, (start << 4) + shift, attr_addr, pix_row, im2)
+        vdp_draw_column(mut vdp, true, ((start.to_i32() << 4) + shift.to_i32()) - 16, attr_addr, pix_row, im2)
     }
     let mut_column = start
     loop {
@@ -340,11 +351,12 @@ priv fn vdp_render_plane_a_vs(mut vdp: Vdp, line: u16, start: u16, end: u16, im2
             break
         }
         let yscroll = vdp_vs_yscroll(vdp, false, mut_column)
-        let mut_v_line = (line + yscroll) & vdp.playfield_row_mask
-        let nt_row = vdp.ntab + (((mut_v_line >> 3) << vdp.playfield_shift) & 0x1FC0)
+        let row_mask = if im2 { (vdp.playfield_row_mask << 1) | 1 } else { vdp.playfield_row_mask }
+        let mut_v_line = (line + yscroll) & row_mask
+        let nt_row = vdp.ntab + ((((if im2 { mut_v_line >> 4 } else { mut_v_line >> 3 })) << vdp.playfield_shift) & 0x1FC0)
         let pix_row = if im2 { mut_v_line & 15 } else { mut_v_line & 7 }
         let attr_addr = nt_row + ((mut_index & pf_col) << 2)
-        vdp_draw_column(mut vdp, true, (mut_column << 4) + shift, attr_addr, pix_row, im2)
+        vdp_draw_column(mut vdp, true, (mut_column.to_i32() << 4) + shift.to_i32(), attr_addr, pix_row, im2)
         mut_index += 1
         mut_column += 1
     }
@@ -352,7 +364,7 @@ priv fn vdp_render_plane_a_vs(mut vdp: Vdp, line: u16, start: u16, end: u16, im2
 
 priv fn vdp_render_window(mut vdp: Vdp, line: u16, start: u16, end: u16, im2: bool) {
     let shift_w = 6 + (vdp.regs[12] & 1).to_u16()
-    let nt_row = vdp.ntwb | ((line >> 3) << shift_w)
+    let nt_row = vdp.ntwb | (((if im2 { line >> 4 } else { line >> 3 })) << shift_w)
     let pix_row = if im2 { line & 15 } else { line & 7 }
     let mut_column = start
     loop {
@@ -360,7 +372,7 @@ priv fn vdp_render_window(mut vdp: Vdp, line: u16, start: u16, end: u16, im2: bo
             break
         }
         let attr_addr = nt_row + (mut_column << 2)
-        vdp_draw_column(mut vdp, true, mut_column << 4, attr_addr, pix_row, im2)
+        vdp_draw_column(mut vdp, true, mut_column.to_i32() << 4, attr_addr, pix_row, im2)
         mut_column += 1
     }
 }
@@ -368,17 +380,26 @@ priv fn vdp_render_window(mut vdp: Vdp, line: u16, start: u16, end: u16, im2: bo
 priv fn vdp_render_bg(mut vdp: Vdp, line: u16) {
     vdp_clear_linebufs(mut vdp)
     let im2 = vdp.im2
+    let adj_line = if im2 {
+        (line << 1) + if vdp.odd_frame { 1u16 } else { 0u16 }
+    } else {
+        line
+    }
     let vs = (vdp.regs[11] & 0x04) != 0
     if vs {
-        vdp_render_plane_b_vs(mut vdp, line, im2)
+        vdp_render_plane_b_vs(mut vdp, adj_line, line, im2)
     } else {
-        vdp_render_plane_b(mut vdp, line, im2)
+        vdp_render_plane_b(mut vdp, adj_line, line, im2)
     }
-    let a_line = (vdp.regs[18] & 0x1F).to_u16() << 3
+    let a_line = if im2 {
+        (vdp.regs[18] & 0x1F).to_u16() << 4
+    } else {
+        (vdp.regs[18] & 0x1F).to_u16() << 3
+    }
     let w_down = (vdp.regs[18] >> 7) & 1
     let mut_a = 0u16
     let mut_w = 0u16
-    if w_down == (if line >= a_line { 1u8 } else { 0u8 }) {
+    if w_down == (if adj_line >= a_line { 1u8 } else { 0u8 }) {
         mut_a = 0
         mut_w = 1
     } else {
@@ -387,15 +408,15 @@ priv fn vdp_render_bg(mut vdp: Vdp, line: u16) {
     }
     if mut_a != 0 {
         if vs {
-            vdp_render_plane_a_vs(mut vdp, line, vdp.clip_a.left, vdp.clip_a.right, im2)
+            vdp_render_plane_a_vs(mut vdp, adj_line, line, vdp.clip_a.left, vdp.clip_a.right, im2)
         } else {
-            vdp_render_plane_a(mut vdp, line, vdp.clip_a.left, vdp.clip_a.right, im2)
+            vdp_render_plane_a(mut vdp, adj_line, line, vdp.clip_a.left, vdp.clip_a.right, im2)
         }
     }
     if mut_w != 0 {
         let start = if mut_a != 0 { vdp.clip_w.left } else { 0 }
         let end = if mut_a != 0 { vdp.clip_w.right } else { vdp.viewport_w >> 4 }
-        vdp_render_window(mut vdp, line, start, end, im2)
+        vdp_render_window(mut vdp, adj_line, start, end, im2)
     }
     let ste = (vdp.regs[12] & 0x08) != 0
     let mut_x = 0u16
@@ -420,7 +441,11 @@ priv fn vdp_parse_satb(mut vdp: Vdp, line: i32) {
     let mut_link = 0u16
     let mut_count = 0u8
     let mut_parsed = 0u16
-    let target_line = line + 0x81
+    let target_line = if vdp.im2 {
+        ((line + 0x81) << 1) + if vdp.odd_frame { 1 } else { 0 }
+    } else {
+        line + 0x81
+    }
     let next = ((line + 1) & 1) == 1
     if next {
         vdp.obj1 = []
@@ -432,10 +457,14 @@ priv fn vdp_parse_satb(mut vdp: Vdp, line: i32) {
             break
         }
         let sat_byte = mut_link << 1
-        let ypos = vdp_sat_word(vdp, sat_byte) & 0x1FF
+        let ypos = vdp_sat_word(vdp, sat_byte) & if vdp.im2 { 0x3FF } else { 0x1FF }
         if target_line >= ypos.to_i32() {
             let size = (vdp_sat_word(vdp, sat_byte + 2) >> 8).to_u8()
-            let height = 8 + ((size & 3).to_u16() << 3)
+            let height = if vdp.im2 {
+                16 + ((size & 3).to_u16() << 4)
+            } else {
+                8 + ((size & 3).to_u16() << 3)
+            }
             let row = (target_line - ypos.to_i32()).to_u16()
             if row < height {
                 if mut_count == max {
@@ -469,11 +498,33 @@ priv fn vdp_parse_satb(mut vdp: Vdp, line: i32) {
     }
 }
 
+priv fn vdp_merge_obj_ste(mut vdp: Vdp) {
+    let mut_x = 0u16
+    loop {
+        if mut_x >= vdp.viewport_w {
+            break
+        }
+        let idx = (0x20 + mut_x).to_u64()
+        vdp.linebuf_b[idx] = vdp_merge_bgobj_ste(vdp.linebuf_b[idx], vdp.linebuf_a[idx])
+        mut_x += 1
+    }
+}
+
 priv fn vdp_render_obj(mut vdp: Vdp, line: u16) {
     let odd = (line & 1) != 0
     let count = if odd { vdp.obj_count1 } else { vdp.obj_count0 }
     let ste = (vdp.regs[12] & 0x08) != 0
     let im2 = vdp.im2
+    if ste {
+        let mut_c = 0u64
+        loop {
+            if mut_c >= 384 {
+                break
+            }
+            vdp.linebuf_a[mut_c] = 0
+            mut_c += 1
+        }
+    }
     let mut_i = 0u8
     let mut_pixelcount = 0u16
     let mut_masked = false
@@ -493,7 +544,7 @@ priv fn vdp_render_obj(mut vdp: Vdp, line: u16) {
         mut_pixelcount += width
         if (mut_xpos + width.to_i32()) > 0 && mut_xpos < vdp.viewport_w.to_i32() && !(mut_masked) {
             let atex = ((obj.attr >> 9) & 0x70).to_u8()
-            let name = obj.attr & 0x07FF
+            let name = if im2 { obj.attr & 0x03FF } else { obj.attr & 0x07FF }
             let hflip = (obj.attr & 0x0800) != 0
             let vflip = (obj.attr & 0x1000) != 0
             let mut_draw_w = width
@@ -507,8 +558,8 @@ priv fn vdp_render_obj(mut vdp: Vdp, line: u16) {
                 if mut_column >= tiles {
                     break
                 }
-                let name_off = vdp_name_offset(obj.size, v_line, mut_column.to_u8(), hflip, vflip)
-                let tile = (name + name_off) & 0x07FF
+                let name_off = vdp_name_offset(obj.size, v_line, mut_column.to_u8(), hflip, vflip, im2)
+                let tile = if im2 { (name + name_off) & 0x03FF } else { (name + name_off) & 0x07FF }
                 let pix_row = if im2 { v_line & 15 } else { v_line & 7 }
                 let mut_px = 0u16
                 loop {
@@ -520,18 +571,25 @@ priv fn vdp_render_obj(mut vdp: Vdp, line: u16) {
                         let pix = vdp_tile_pixel(vdp, tile, pix_row, mut_px, hflip, vflip, im2)
                         if pix != 0 {
                             let idx = (0x20 + screen_x.to_u16()).to_u64()
-                            let bg = vdp.linebuf_b[idx]
                             let sx = atex | pix
-                            let merged = if ste {
-                                vdp_merge_bgobj_ste(bg, sx)
+                            if ste {
+                                let existing = vdp.linebuf_a[idx]
+                                if (existing & 0x80) != 0 {
+                                    vdp.spr_col = true
+                                    vdp.status = vdp.status | 0x20
+                                }
+                                if (existing & 0x0F) == 0 {
+                                    vdp.linebuf_a[idx] = sx | 0x80
+                                }
                             } else {
-                                vdp_merge_bgobj(bg, sx)
+                                let bg = vdp.linebuf_b[idx]
+                                let merged = vdp_merge_bgobj(bg, sx)
+                                if (bg & 0x80) != 0 && pix != 0 {
+                                    vdp.spr_col = true
+                                    vdp.status = vdp.status | 0x20
+                                }
+                                vdp.linebuf_b[idx] = merged
                             }
-                            if (bg & 0x80) != 0 && pix != 0 {
-                                vdp.spr_col = true
-                                vdp.status = vdp.status | 0x20
-                            }
-                            vdp.linebuf_b[idx] = merged
                         }
                     }
                     mut_px += 1
@@ -541,9 +599,15 @@ priv fn vdp_render_obj(mut vdp: Vdp, line: u16) {
         }
         if mut_pixelcount >= max_pixels {
             vdp.spr_ovr = mut_pixelcount >= vdp.viewport_w
+            if ste {
+                vdp_merge_obj_ste(mut vdp)
+            }
             return
         }
         mut_i += 1
+    }
+    if ste {
+        vdp_merge_obj_ste(mut vdp)
     }
     vdp.spr_ovr = false
 }

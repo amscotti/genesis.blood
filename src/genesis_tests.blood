@@ -110,6 +110,37 @@ test "master-clock scheduler advances 68000 and Z80 with integer ratios" {
     assert (0 + 1 + 6 + z80_total) * 15 + machine.z80_debt == machine.master
 }
 
+test "Z80 bank window reads back work RAM written through the window" {
+    let bus = z80_bus_suite(false)
+    bus.kind = Z80BusKind.Genesis
+    bus.genesis_zram = Vec.filled(8_192, 0u8)
+    bus.genesis_rom = Vec.filled(4_194_304, 0u8)
+    bus.genesis_wram = Vec.filled(65_536, 0u8)
+    bus.genesis_bank = 0xFF8000
+    z80_genesis_write(mut bus, 0x8010, 0xA7)
+    assert bus.genesis_wram[0x8010] == 0xA7
+    assert z80_genesis_read(mut bus, 0x8010) == 0xFF
+}
+
+test "byte RESET release also resets the YM2612 and FM busy state" {
+    let mut_bus = bus_genesis(cartridge_blank(), false, false, -1)
+    mut_bus.ym.dacen = 1
+    mut_bus.ym.dacout = 1234
+    mut_bus.fm_busy_until = 9999
+    genesis_write8(mut mut_bus, 0xA11200, 0x01)
+    assert mut_bus.ym.dacen == 0
+    assert mut_bus.fm_busy_until == 0
+}
+
+test "byte writes to mapper registers reach the cartridge" {
+    let rom = synthetic_rom_sized(0x300000)?
+    write_sram_header(mut rom, 0xF8, 0x20, 0x200001, 0x2000FF)?
+    let mut_bus = bus_genesis(cartridge_from_rom(move rom)?, false, false, -1)
+    assert !(mut_bus.cart.sram_enabled)
+    genesis_write8(mut mut_bus, 0xA130F1, 0x01)
+    assert mut_bus.cart.sram_enabled
+}
+
 test "VBlank asserts Z80 INT for one scanline" {
     let machine = genesis_new()
     machine.line = 223

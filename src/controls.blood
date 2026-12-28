@@ -31,6 +31,7 @@ priv struct ControlMap {
     hot_aspect: i32
     hot_open: i32
     hot_reset: i32
+    hot_rewind: i32
     hot_quit: i32
     pad_up: i32
     pad_down: i32
@@ -65,24 +66,8 @@ priv fn scancode_from_name(name: str) -> i32 {
     else if name == "Y" { 28 } else if name == "Z" { 29 }
     else if name == "Return" { 40 } else if name == "Escape" { 41 } else if name == "Backspace" { 42 }
     else if name == "RShift" { 229 } else if name == "F2" { 59 } else if name == "F3" { 60 }
-    else if name == "F5" { 62 } else if name == "F11" { 68 } else if name == "O" { 18 }
+    else if name == "F5" { 62 } else if name == "F9" { 66 } else if name == "F12" { 69 } else if name == "F11" { 68 } else if name == "O" { 18 }
     else { 0 }
-}
-
-priv fn json_str_or(cur: std.json.Cursor, key: str, fallback: str) -> str {
-    try {
-        cur.str_or(key, fallback)?
-    } catch {
-        std.json.Bad { .. } => fallback,
-    }
-}
-
-priv fn json_u64_or(cur: std.json.Cursor, key: str, fallback: u64) -> u64 {
-    try {
-        cur.u64_or(key, fallback)?
-    } catch {
-        std.json.Bad { .. } => fallback,
-    }
 }
 
 priv fn controls_default() -> ControlMap {
@@ -117,6 +102,7 @@ priv fn controls_default() -> ControlMap {
         hot_aspect: 60
         hot_open: 18
         hot_reset: 62
+        hot_rewind: 66
         hot_quit: 41
         pad_up: 8
         pad_down: 9
@@ -137,11 +123,7 @@ priv fn controls_from_json(text: str) -> ControlMap {
     let mut_map = controls_default()
     let parsed = std.json.Cursor.new(std.bytes.of_str(text).view_of())
     mut_map.pad_six = json_u64_or(parsed, "pad", 6) != 3
-    let kb = try {
-        parsed.field("keyboard")?
-    } catch {
-        std.json.Bad { .. } => parsed,
-    }
+    let kb = json_field_or_self(parsed, "keyboard")
     mut_map.key_up = scancode_from_name(json_str_or(kb, "up", "Up"))
     mut_map.key_down = scancode_from_name(json_str_or(kb, "down", "Down"))
     mut_map.key_left = scancode_from_name(json_str_or(kb, "left", "Left"))
@@ -154,11 +136,7 @@ priv fn controls_from_json(text: str) -> ControlMap {
     mut_map.key_y = scancode_from_name(json_str_or(kb, "y", "W"))
     mut_map.key_z = scancode_from_name(json_str_or(kb, "z", "E"))
     mut_map.key_mode = scancode_from_name(json_str_or(kb, "mode", "Backspace"))
-    let kb2 = try {
-        parsed.field("keyboard2")?
-    } catch {
-        std.json.Bad { .. } => parsed,
-    }
+    let kb2 = json_field_or_self(parsed, "keyboard2")
     mut_map.key2_up = scancode_from_name(json_str_or(kb2, "up", "I"))
     mut_map.key2_down = scancode_from_name(json_str_or(kb2, "down", "K"))
     mut_map.key2_left = scancode_from_name(json_str_or(kb2, "left", "J"))
@@ -171,22 +149,15 @@ priv fn controls_from_json(text: str) -> ControlMap {
     mut_map.key2_y = scancode_from_name(json_str_or(kb2, "y", "T"))
     mut_map.key2_z = scancode_from_name(json_str_or(kb2, "z", "Y"))
     mut_map.key2_mode = scancode_from_name(json_str_or(kb2, "mode", "U"))
-    let hot = try {
-        parsed.field("hotkeys")?
-    } catch {
-        std.json.Bad { .. } => parsed,
-    }
+    let hot = json_field_or_self(parsed, "hotkeys")
     mut_map.hot_fullscreen = scancode_from_name(json_str_or(hot, "fullscreen", "F11"))
     mut_map.hot_scale = scancode_from_name(json_str_or(hot, "scale", "F2"))
     mut_map.hot_aspect = scancode_from_name(json_str_or(hot, "aspect", "F3"))
     mut_map.hot_open = scancode_from_name(json_str_or(hot, "open", "O"))
     mut_map.hot_reset = scancode_from_name(json_str_or(hot, "reset", "F5"))
+    mut_map.hot_rewind = scancode_from_name(json_str_or(hot, "rewind", "F9"))
     mut_map.hot_quit = scancode_from_name(json_str_or(hot, "quit", "Escape"))
-    let gp = try {
-        parsed.field("gamepad")?
-    } catch {
-        std.json.Bad { .. } => parsed,
-    }
+    let gp = json_field_or_self(parsed, "gamepad")
     mut_map.pad_up = raw_pad_from_name(json_str_or(gp, "up", "DpadUp"))
     mut_map.pad_down = raw_pad_from_name(json_str_or(gp, "down", "DpadDown"))
     mut_map.pad_left = raw_pad_from_name(json_str_or(gp, "left", "DpadLeft"))
@@ -223,15 +194,29 @@ priv fn controls_map_gamepad(raw: i32, map: ControlMap) -> u16 {
     mut_bits
 }
 
-priv fn controls_load(path: str) -> ControlMap needs { std.sys.Fs } {
-    try {
-        if !(std.sys.Fs.exists(path)?) {
-            return controls_default()
+priv fn controls_load(path: str) -> ControlMap needs { std.sys.Fs, std.sys.Stdio } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !(exists) {
+        if path != "controls.json" {
+            std.sys.Stdio.eprintln("genesis: controls file not found: $path (using defaults)")
         }
+        return controls_default()
+    }
+    try {
         controls_from_json(std.sys.Fs.read_text(path)?)
     } catch {
-        std.sys.IoError { .. } => controls_default(),
-        std.Malformed { .. } => controls_default(),
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("genesis: cannot read controls file: $path (using defaults)")
+            controls_default()
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("genesis: cannot parse controls file: $path (using defaults)")
+            controls_default()
+        },
     }
 }
 

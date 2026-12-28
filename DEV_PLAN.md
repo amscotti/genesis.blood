@@ -2,6 +2,11 @@
 
 *A Sega Genesis / Mega Drive emulator written in Blood*
 
+> Historical plan: Phases 0–7 have shipped (see `RESULTS.md` for the current
+> curated status and `conformance/reports/phase-*.md` for per-phase evidence).
+> The unchecked boxes below are the original acceptance criteria, kept as the
+> spec of record rather than a live checklist.
+
 ## Product Idea
 
 genesis.blood is a hardware-accurate emulator of the Sega Genesis / Mega Drive (NTSC and PAL), written in Blood 0.0.23 and shipped as the command-line program `genesis`. It loads cartridge images (`.md`, `.bin`, `.gen`, and `.zip` archives that contain one of those), runs the Motorola 68000 main CPU alongside the Zilog Z80 sound coprocessor with real bus arbitration, the YM7101 Video Display Processor (VDP), the Yamaha YM2612 6-channel FM/DAC synthesizer, the Texas Instruments SN76489 Programmable Sound Generator (PSG), cartridge mappers and battery-backed storage, and 3-button and 6-button joypads, and presents the picture and stereo sound through an SDL3 desktop window. The same core also runs headless, and a Model Context Protocol (MCP) server lets an AI client observe and control that headless machine: load a ROM, step frames or instructions, press buttons, read memory, capture screenshots and audio, and save or restore state.

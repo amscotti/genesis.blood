@@ -61,13 +61,48 @@ priv fn sav_path_for_rom(rom_path: str) -> str {
     stem
 }
 
-priv fn load_sav_if_present(path: str, expected: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn load_sav_if_present(path: str, expected: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, CartridgeError } {
     if !(std.sys.Fs.exists(path)?) {
         return Option.None
     }
     let data = std.sys.Fs.read(path)?
     if data.len() != expected {
-        return Option.None
+        fail CartridgeError.BadSavSize
     }
     Option.Some(data)
+}
+
+/// Persist battery-backed storage when the cartridge changed since the last save.
+priv fn live_persist_battery(mut machine: LiveMachine) -> () needs { std.sys.Fs } fails { std.sys.IoError, PersistError } {
+    if cart_battery_dirty(machine.bus.cart) {
+        persist_sav_atomic(machine.bus.cart.save_path, cart_battery_bytes(machine.bus.cart).view_of())?
+        cart_mark_battery_clean(mut machine.bus.cart)
+    }
+}
+
+/// Power-cycle in memory: reuse the loaded cartridge (and its battery RAM)
+/// instead of re-reading the ROM image from disk.
+priv fn live_reset(mut machine: LiveMachine) needs { std.sys.Fs } fails { std.sys.IoError, PersistError } {
+    live_persist_battery(mut machine)?
+    let path = machine.cart_path.clone()
+    let cart = std.mem.replace(mut machine.bus.cart, cartridge_blank())
+    let mut_cart = cart
+    cart_power_cycle(mut mut_cart)
+    let booted = live_boot(move mut_cart, machine.region_sel, machine.six_override, path)
+    machine.cpu = booted.cpu
+    machine.bus = booted.bus
+    machine.ring = booted.ring
+    machine.frame = 0
+}
+
+
+/// Quiet battery persist for frontends: returns false instead of failing.
+priv fn persist_battery_quiet(mut machine: LiveMachine) -> bool needs { std.sys.Fs } {
+    try {
+        live_persist_battery(mut machine)?
+        true
+    } catch {
+        PersistError.AbortedBeforeRename => false,
+        std.sys.IoError { .. } => false,
+    }
 }
